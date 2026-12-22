@@ -169,6 +169,76 @@ local function rule_matches(m, ctx, is_allow)
     return true
 end
 
+local function compiled_domain_match(compiled, value_lower)
+    if not value_lower or value_lower == "" then return false end
+    local kind = compiled.kind
+    if kind == "exact" then
+        return value_lower == compiled.value
+    elseif kind == "suffix" then
+        local vl = #value_lower
+        local cl = compiled.len
+        if cl > vl then return false end
+        return string.sub(value_lower, vl - cl + 1) == compiled.value
+    elseif kind == "any" then
+        return true
+    end
+    return false
+end
+
+local function compiled_path_match(compiled, value)
+    if type(value) ~= "string" then return false end
+    local kind = compiled.kind
+    if kind == "exact" then
+        return value == compiled.value
+    elseif kind == "prefix" then
+        return string.sub(value, 1, compiled.len) == compiled.value
+    end
+    return false
+end
+
+local function compiled_port_scheme_match(compiled, dst_port, scheme_norm)
+    local kind = compiled.kind
+    if kind == "tuples" then
+        if not scheme_norm or not dst_port then return false end
+        local tuples = compiled.tuples
+        for i = 1, #tuples do
+            local t = tuples[i]
+            if t.port == dst_port and t.scheme == scheme_norm then
+                return true
+            end
+        end
+        return false
+    elseif kind == "any" then
+        return true
+    elseif kind == "scheme" then
+        return scheme_norm ~= nil and scheme_norm == compiled.scheme
+    end
+    return false
+end
+
+local function compiled_rule_matches(cm, ctx)
+    if cm == nil then return false end
+
+    if cm.sni ~= nil then
+        if not compiled_domain_match(cm.sni, ctx.sni_lower) then return false end
+    end
+    if cm.host ~= nil then
+        if not compiled_domain_match(cm.host, ctx.host_lower) then return false end
+    end
+    if cm.methods ~= nil then
+        if cm.methods == false or not ctx.method or not cm.methods[ctx.method] then
+            return false
+        end
+    end
+    if cm.path ~= nil then
+        if not compiled_path_match(cm.path, ctx.path) then return false end
+    end
+    if not compiled_port_scheme_match(cm.port_scheme, ctx.dst_port, ctx.scheme_norm) then
+        return false
+    end
+    return true
+end
+
 -- ---------- injection ----------
 
 -- Render a secret value into a header string by replacing "${SECRET}"
@@ -307,10 +377,15 @@ end
 
 local function build_ctx()
     local dst_ip = ngx.var.server_addr
+    local sni = ngx.var.ssl_server_name    -- nil for :8080 plain HTTP
+    local host = host_without_port(ngx.var.http_host)
+    local scheme = ngx.var.scheme
     return {
         sandbox_ip   = ngx.var.remote_addr,
-        sni          = ngx.var.ssl_server_name,    -- nil for :8080 plain HTTP
-        host         = host_without_port(ngx.var.http_host),
+        sni          = sni,
+        sni_lower    = lower(sni),
+        host         = host,
+        host_lower   = lower(host),
         method       = ngx.var.request_method,
         path         = ngx.var.uri,
         dst_ip       = dst_ip,
@@ -321,7 +396,8 @@ local function build_ctx()
         -- by rule_matches() to enforce match.port constraints on rules that
         -- pin to a custom port (e.g. tcp/8443 for an internal API).
         dst_port     = tonumber(ngx.var.server_port),
-        scheme       = ngx.var.scheme,
+        scheme       = scheme,
+        scheme_norm  = port_scheme.normalize_scheme(scheme),
     }
 end
 
@@ -482,9 +558,9 @@ function _M.decide()
         return deny("no_remote_addr", decision)
     end
 
-    local p, perr = policy.get(ctx.sandbox_ip)
+    local p, compiled, perr = policy.get_compiled(ctx.sandbox_ip)
     if perr then
-        ngx.log(ngx.ERR, "[access] policy.get failed for ",
+        ngx.log(ngx.ERR, "[access] policy.get_compiled failed for ",
                           tostring(ctx.sandbox_ip), ": ", perr)
         decision.security_event = true
         return deny("policy_lookup_error", decision)
@@ -496,12 +572,12 @@ function _M.decide()
 
     decision.policy_id = p.policy_id
 
-    for _, r in ipairs(p.rules or {}) do
-        if rule_matches(r.match, ctx, r.action ~= nil and r.action.allow == true) then
-            decision.rule_id     = r.id
-            decision.audit_level = (r.action and r.action.audit) or "metadata"
-            decision.inject      = r.action and r.action.inject  -- consumed in Pγ
-            if r.action and r.action.allow == true then
+    for _, cr in ipairs(compiled or {}) do
+        if compiled_rule_matches(cr.match, ctx) then
+            decision.rule_id     = cr.id
+            decision.audit_level = cr.audit_level
+            decision.inject      = cr.inject  -- consumed in Pγ
+            if cr.is_allow then
                 return allow(decision)
             else
                 return deny("rule_deny", decision)

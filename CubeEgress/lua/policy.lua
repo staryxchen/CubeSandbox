@@ -24,28 +24,81 @@ local port_scheme = require "port_scheme"
 local _M = {}
 
 local STORE = "policy_store"
+local META_STORE = "meta_store"
+local VERSION_PREFIX = "pver:"
+local LOCAL_CACHE_SIZE = 2048
 local INDEX_KEY = "__index__"
 local INDEX_LOCK_KEY = "__index_lock__"
 local INDEX_LOCK_TIMEOUT_MS = 1000
 
 local MAX_L7_PORTS_PER_HOST = 8
 
+-- ---------- worker-local cache ----------
+
+local function new_plain_cache(max_items)
+    local store = {}
+    local count = 0
+    return {
+        get = function(_, k)
+            return store[k]
+        end,
+        set = function(_, k, v)
+            if store[k] == nil and v ~= nil then
+                if count >= max_items then
+                    store = {}
+                    count = 0
+                end
+                count = count + 1
+            elseif store[k] ~= nil and v == nil then
+                count = count - 1
+            end
+            store[k] = v
+        end,
+        delete = function(_, k)
+            if store[k] ~= nil then
+                store[k] = nil
+                count = count - 1
+            end
+        end,
+        flush_all = function(_)
+            store = {}
+            count = 0
+        end,
+    }
+end
+
+local function new_local_cache(max_items)
+    local ok, lrucache = pcall(require, "resty.lrucache")
+    if ok and lrucache then
+        local c, err = lrucache.new(max_items)
+        if c then return c end
+        if ngx and ngx.log then
+            ngx.log(ngx.WARN, "policy lrucache.new failed, using table fallback: ", tostring(err))
+        end
+    end
+    return new_plain_cache(max_items)
+end
+
+local local_cache = new_local_cache(LOCAL_CACHE_SIZE)
+
 -- ---------- validation ----------
 
 -- IPv4 dotted-quad. No IPv6 for now.
 local IPV4_PATTERN = "^([0-9]+)%.([0-9]+)%.([0-9]+)%.([0-9]+)$"
 
+local function is_valid_octet(octet)
+    -- Disallow leading zeros to avoid "010" looking like 8 vs 10.
+    if #octet > 1 and string.byte(octet, 1) == 48 then return false end
+    local n = tonumber(octet)
+    return n ~= nil and n >= 0 and n <= 255
+end
+
 local function is_valid_sandbox_ip(s)
     if type(s) ~= "string" then return false end
     local a, b, c, d = string.match(s, IPV4_PATTERN)
     if not a then return false end
-    for _, octet in ipairs({a, b, c, d}) do
-        local n = tonumber(octet)
-        if not n or n < 0 or n > 255 then return false end
-        -- Disallow leading zeros to avoid "010" looking like 8 vs 10.
-        if #octet > 1 and string.sub(octet, 1, 1) == "0" then return false end
-    end
-    return true
+    return is_valid_octet(a) and is_valid_octet(b)
+        and is_valid_octet(c) and is_valid_octet(d)
 end
 
 -- Strict IPv4 (+optional /prefix) parse, mirroring Go's netip acceptance:
@@ -328,15 +381,143 @@ local function index_remove(sandbox_ip)
     end)
 end
 
--- ---------- public CRUD ----------
+-- ---------- compiled rule matchers ----------
 
--- list_ips() -> table of sandbox_ip strings (no values)
-function _M.list_ips()
-    return read_index()
+local function compile_domain(pattern)
+    if pattern == nil then return nil end
+    if type(pattern) ~= "string" then
+        return { kind = "never" }
+    end
+    local p = string.lower(pattern)
+    local star = p
+    if string.sub(star, -1) == "." then
+        star = string.sub(star, 1, -2)
+    end
+    if star == "*" then
+        return { kind = "any" }
+    end
+    if string.sub(p, 1, 2) == "*." and #p > 2 then
+        local suffix = string.sub(p, 2)
+        return { kind = "suffix", value = suffix, len = #suffix }
+    end
+    return { kind = "exact", value = p }
 end
 
--- get(sandbox_ip) -> (policy_table | nil, err)
-function _M.get(sandbox_ip)
+local function compile_methods(methods)
+    if methods == nil then return nil end
+    if type(methods) ~= "table" then return false end
+    local set = {}
+    for _, mm in ipairs(methods) do
+        if type(mm) == "string" then
+            set[string.upper(mm)] = true
+        end
+    end
+    return set
+end
+
+local function compile_path(pattern)
+    if pattern == nil then return nil end
+    if type(pattern) ~= "string" then
+        return { kind = "never" }
+    end
+    if string.sub(pattern, -1) == "*" then
+        local prefix = string.sub(pattern, 1, -2)
+        return { kind = "prefix", value = prefix, len = #prefix }
+    end
+    return { kind = "exact", value = pattern }
+end
+
+local function compile_port_scheme(port_value, scheme_value, is_allow)
+    if is_allow then
+        local tuples = port_scheme.expand(port_value, scheme_value)
+        if not tuples then
+            return { kind = "never" }
+        end
+        return { kind = "tuples", tuples = tuples }
+    end
+
+    -- Deny semantics mirror port_scheme.matches_deny.
+    if port_value ~= nil then
+        local tuples = port_scheme.expand(port_value, scheme_value)
+        if not tuples then
+            return { kind = "never" }
+        end
+        return { kind = "tuples", tuples = tuples }
+    end
+    local scheme, serr = port_scheme.normalize_scheme(scheme_value)
+    if serr then
+        return { kind = "never" }
+    end
+    if scheme == nil then
+        return { kind = "any" }
+    end
+    return { kind = "scheme", scheme = scheme }
+end
+
+local function compile_policy(p)
+    local compiled = {}
+    if type(p) ~= "table" or type(p.rules) ~= "table" then
+        return compiled
+    end
+    for i, r in ipairs(p.rules) do
+        local is_allow = (r.action ~= nil and r.action.allow == true)
+        local cm = nil
+        if type(r.match) == "table" then
+            local m = r.match
+            cm = {
+                sni         = compile_domain(m.sni),
+                host        = compile_domain(m.host),
+                methods     = compile_methods(m.method),
+                path        = compile_path(m.path),
+                port_scheme = compile_port_scheme(m.port, m.scheme, is_allow),
+            }
+        end
+        compiled[i] = {
+            id          = r.id,
+            is_allow    = is_allow,
+            audit_level = (r.action and r.action.audit) or "metadata",
+            inject      = r.action and r.action.inject,
+            match       = cm,
+        }
+    end
+    return compiled
+end
+
+-- ---------- versioned cache helpers ----------
+
+local function meta_dict()
+    return ngx and ngx.shared and ngx.shared[META_STORE] or nil
+end
+
+local function read_version(sandbox_ip)
+    local meta = meta_dict()
+    if not meta then return nil end
+    return meta:get(VERSION_PREFIX .. sandbox_ip)
+end
+
+local function bump_version(sandbox_ip)
+    local meta = meta_dict()
+    if not meta then
+        local_cache:delete(sandbox_ip)
+        return nil
+    end
+    local ver_key = VERSION_PREFIX .. sandbox_ip
+    local ver, err = meta:incr(ver_key, 1, 0)
+    if not ver then
+        if ngx and ngx.log then
+            ngx.log(ngx.ERR, "policy version incr failed for ", sandbox_ip,
+                             ": ", tostring(err), "; bypassing worker cache")
+        end
+        -- Delete the version key so other workers observe nil and bypass their
+        -- local cache rather than serving stale policies.
+        meta:delete(ver_key)
+        local_cache:delete(sandbox_ip)
+        return nil
+    end
+    return ver
+end
+
+local function get_uncached(sandbox_ip)
     if not is_valid_sandbox_ip(sandbox_ip) then
         return nil, "invalid sandbox_ip"
     end
@@ -347,6 +528,63 @@ function _M.get(sandbox_ip)
         return nil, "policy decode failed (corrupt entry)"
     end
     return p, nil
+end
+
+local function get_entry(sandbox_ip)
+    if not is_valid_sandbox_ip(sandbox_ip) then
+        return nil, "invalid sandbox_ip"
+    end
+    local ver = read_version(sandbox_ip)
+    if ver ~= nil then
+        local cached = local_cache:get(sandbox_ip)
+        if cached and cached.version == ver then
+            return cached, nil
+        end
+    else
+        local_cache:delete(sandbox_ip)
+    end
+
+    local raw = shared():get(sandbox_ip)
+    if not raw then
+        -- Skip caching nil lookups so unknown IPs cannot evict active policies.
+        local_cache:delete(sandbox_ip)
+        return nil, nil
+    end
+    local p = cjson.decode(raw)
+    if type(p) ~= "table" then
+        local_cache:delete(sandbox_ip)
+        return nil, "policy decode failed (corrupt entry)"
+    end
+    local entry = {
+        version  = ver,
+        policy   = p,
+        compiled = compile_policy(p),
+    }
+    if ver ~= nil then
+        local_cache:set(sandbox_ip, entry)
+    end
+    return entry, nil
+end
+
+-- ---------- public CRUD ----------
+
+-- list_ips() -> table of sandbox_ip strings (no values)
+function _M.list_ips()
+    return read_index()
+end
+
+-- get(sandbox_ip) -> (policy_table | nil, err)
+function _M.get(sandbox_ip)
+    local entry, err = get_entry(sandbox_ip)
+    if not entry then return nil, err end
+    return entry.policy, nil
+end
+
+-- get_compiled(sandbox_ip) -> (policy_table | nil, compiled_rules | nil, err)
+function _M.get_compiled(sandbox_ip)
+    local entry, err = get_entry(sandbox_ip)
+    if not entry then return nil, nil, err end
+    return entry.policy, entry.compiled, nil
 end
 
 -- put(sandbox_ip, policy_table) -> (true | nil, err)
@@ -378,6 +616,14 @@ function _M.put(sandbox_ip, policy)
     if not encoded then return nil, "policy encode failed" end
     local set_ok, set_err = shared():set(sandbox_ip, encoded)
     if not set_ok then return nil, "shared_dict set: " .. tostring(set_err) end
+    local ver = bump_version(sandbox_ip)
+    if ver ~= nil then
+        local_cache:set(sandbox_ip, {
+            version  = ver,
+            policy   = policy,
+            compiled = compile_policy(policy),
+        })
+    end
     local _, idx_err = index_add(sandbox_ip)
     if idx_err then
         -- Best-effort: data is in store but index is stale. Surface it.
@@ -392,6 +638,8 @@ function _M.delete(sandbox_ip)
         return nil, "invalid sandbox_ip"
     end
     shared():delete(sandbox_ip)
+    local_cache:delete(sandbox_ip)
+    bump_version(sandbox_ip)
     local _, idx_err = index_remove(sandbox_ip)
     if idx_err then
         ngx.log(ngx.ERR, "policy index_remove failed for ", sandbox_ip, ": ", idx_err)
@@ -403,7 +651,9 @@ end
 -- Insert or replace a single rule by its id; preserves rule order
 -- (replace in place; new rules append). The whole policy is re-validated.
 function _M.patch(sandbox_ip, rule)
-    local p, err = _M.get(sandbox_ip)
+    -- Read uncached JSON so mutating p.rules never corrupts the worker cache
+    -- if subsequent validation in put() fails.
+    local p, err = get_uncached(sandbox_ip)
     if err then return nil, err end
     if not p then return nil, "policy not found" end
     if type(rule) ~= "table" or type(rule.id) ~= "string" then
