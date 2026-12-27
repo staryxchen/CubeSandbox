@@ -381,6 +381,10 @@ fn serve_stream(
     match negotiated {
         Ok(Some(neg)) => {
             set_socket_timeout(stream.as_raw_fd(), 0);
+            if let Err(err) = crate::frontend::nonblock::set_nonblocking(stream.as_raw_fd()) {
+                observe::warn(format_args!("set nonblocking failed: {err}"));
+                return;
+            }
             if let Err(err) = pool.register(stream, neg) {
                 observe::warn(format_args!("register connection failed: {err}"));
             }
@@ -877,6 +881,245 @@ mod tests {
             h.join().expect("nbd burst client panicked");
         }
         drop(server);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn nbd_go(addr: SocketAddr, export: &str) -> std::net::TcpStream {
+        use super::super::protocol::NBD_OPT_GO;
+
+        let mut sock = std::net::TcpStream::connect(addr).unwrap();
+        let mut hdr = [0u8; 18];
+        read_exact(&mut sock, &mut hdr);
+        assert_eq!(u64::from_be_bytes(hdr[0..8].try_into().unwrap()), NBD_MAGIC);
+        let cflags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+        sock.write_all(&cflags.to_be_bytes()).unwrap();
+
+        let name = export.as_bytes();
+        let mut go_data = Vec::with_capacity(6 + name.len());
+        go_data.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        go_data.extend_from_slice(name);
+        go_data.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut opt = [0u8; 16];
+        opt[0..8].copy_from_slice(&NBD_NEW_VERSION.to_be_bytes());
+        opt[8..12].copy_from_slice(&NBD_OPT_GO.to_be_bytes());
+        opt[12..16].copy_from_slice(&(go_data.len() as u32).to_be_bytes());
+        sock.write_all(&opt).unwrap();
+        sock.write_all(&go_data).unwrap();
+
+        loop {
+            let mut oh = [0u8; 20];
+            read_exact(&mut sock, &mut oh);
+            let reply = u32::from_be_bytes(oh[12..16].try_into().unwrap());
+            let len = u32::from_be_bytes(oh[16..20].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                read_exact(&mut sock, &mut body);
+            }
+            if reply == NBD_REP_ACK {
+                break;
+            }
+        }
+        sock
+    }
+
+    fn encode_nbd_req(cmd: u16, handle: u64, off: u64, len: u32) -> [u8; 28] {
+        use super::super::protocol::NBD_REQUEST_MAGIC;
+
+        let mut req = [0u8; 28];
+        req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+        req[6..8].copy_from_slice(&cmd.to_be_bytes());
+        req[8..16].copy_from_slice(&handle.to_be_bytes());
+        req[16..24].copy_from_slice(&off.to_be_bytes());
+        req[24..28].copy_from_slice(&len.to_be_bytes());
+        req
+    }
+
+    fn recv_nbd_reply(sock: &mut std::net::TcpStream) -> (u32, u64) {
+        use super::super::protocol::NBD_SIMPLE_REPLY_MAGIC;
+
+        let mut rep = [0u8; 16];
+        read_exact(sock, &mut rep);
+        assert_eq!(
+            u32::from_be_bytes(rep[0..4].try_into().unwrap()),
+            NBD_SIMPLE_REPLY_MAGIC
+        );
+        (
+            u32::from_be_bytes(rep[4..8].try_into().unwrap()),
+            u64::from_be_bytes(rep[8..16].try_into().unwrap()),
+        )
+    }
+
+    #[test]
+    fn nbd_stalled_clients_do_not_starve_healthy_client() {
+        use super::super::protocol::{NBD_CMD_READ, NBD_CMD_WRITE};
+
+        let root = PathBuf::from(format!(
+            "/tmp/cubestor-nbd-stall-iso-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        local::create(&root, "disk", 4 * 1024 * 1024, 0, 4096).unwrap();
+        let backend = LocalBackend::open(&root, false).unwrap();
+        let server = NbdServer::start(
+            NbdConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 4,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .unwrap();
+        let addr = server.listen_addr();
+
+        // 2 clients send partial 28-byte headers and stall (exceeds worker count with the 2 below).
+        let mut partial_clients = Vec::new();
+        for i in 0..2u64 {
+            let mut sock = nbd_go(addr, "disk");
+            let hdr = encode_nbd_req(NBD_CMD_READ, 100 + i, 0, 4096);
+            sock.write_all(&hdr[..11]).unwrap();
+            partial_clients.push(sock);
+        }
+
+        // 2 clients stop reading responses and send large read requests to fill send buffers.
+        let mut unread_clients = Vec::new();
+        for i in 0..2u64 {
+            let mut sock = nbd_go(addr, "disk");
+            let rcvbuf: libc::c_int = 4096;
+            unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&rcvbuf as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+            for seq in 0..16u64 {
+                let hdr = encode_nbd_req(NBD_CMD_READ, 200 + i * 100 + seq, 0, 65536);
+                sock.write_all(&hdr).unwrap();
+            }
+            unread_clients.push(sock);
+        }
+        thread::sleep(Duration::from_millis(50));
+
+        // Healthy client must complete writes and reads promptly despite 4 stalled clients on a 2-thread pool.
+        let started = Instant::now();
+        let mut healthy = nbd_go(addr, "disk");
+        healthy
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        for iter in 0..8u64 {
+            let payload: Vec<u8> = (0..16384)
+                .map(|b| (b as u8).wrapping_add(iter as u8))
+                .collect();
+            let off = iter * 16384;
+            let whdr = encode_nbd_req(NBD_CMD_WRITE, iter * 2 + 1, off, payload.len() as u32);
+            healthy.write_all(&whdr).unwrap();
+            healthy.write_all(&payload).unwrap();
+            assert_eq!(recv_nbd_reply(&mut healthy), (0, iter * 2 + 1));
+
+            let rhdr = encode_nbd_req(NBD_CMD_READ, iter * 2 + 2, off, payload.len() as u32);
+            healthy.write_all(&rhdr).unwrap();
+            assert_eq!(recv_nbd_reply(&mut healthy), (0, iter * 2 + 2));
+            let mut got = vec![0u8; payload.len()];
+            read_exact(&mut healthy, &mut got);
+            assert_eq!(got, payload);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "healthy NBD client stalled: {:?}",
+            started.elapsed()
+        );
+
+        let shutdown_start = Instant::now();
+        server.shutdown();
+        assert!(
+            shutdown_start.elapsed() < Duration::from_secs(2),
+            "NBD shutdown stalled with active slow clients: {:?}",
+            shutdown_start.elapsed()
+        );
+        drop(partial_clients);
+        drop(unread_clients);
+        drop(healthy);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nbd_fragmented_requests_and_epollout_drain_preserve_data() {
+        use super::super::protocol::{NBD_CMD_READ, NBD_CMD_WRITE};
+
+        let root = PathBuf::from(format!("/tmp/cubestor-nbd-frag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        local::create(&root, "disk", 2 * 1024 * 1024, 0, 4096).unwrap();
+        let backend = LocalBackend::open(&root, false).unwrap();
+        let server = NbdServer::start(
+            NbdConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                threads: Some(1),
+                conn_batch: 4,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .unwrap();
+        let addr = server.listen_addr();
+
+        let mut sock = nbd_go(addr, "disk");
+        sock.set_nodelay(true).unwrap();
+
+        // Send a 16 KiB write header + payload in tiny fragments.
+        let write_data: Vec<u8> = (0..16384).map(|i| ((i * 13) ^ (i >> 4)) as u8).collect();
+        let whdr = encode_nbd_req(NBD_CMD_WRITE, 1, 0, write_data.len() as u32);
+        let mut frame = Vec::with_capacity(28 + write_data.len());
+        frame.extend_from_slice(&whdr);
+        frame.extend_from_slice(&write_data);
+        for chunk in frame.chunks(5) {
+            sock.write_all(chunk).unwrap();
+            if chunk.len() == 5 && (chunk[0] & 0x3f) == 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(recv_nbd_reply(&mut sock), (0, 1));
+
+        // Shrink client receive buffer and pipeline 64 x 16 KiB reads (1 MiB total)
+        // to exercise EPOLLOUT queuing and ordered draining.
+        let rcvbuf: libc::c_int = 4096;
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&rcvbuf as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        for i in 0..64u64 {
+            let rhdr = encode_nbd_req(NBD_CMD_READ, 10 + i, 0, write_data.len() as u32);
+            // Fragment the first read header too.
+            if i == 0 {
+                for b in rhdr.chunks(3) {
+                    sock.write_all(b).unwrap();
+                    thread::sleep(Duration::from_millis(1));
+                }
+            } else {
+                sock.write_all(&rhdr).unwrap();
+            }
+        }
+        for i in 0..64u64 {
+            assert_eq!(recv_nbd_reply(&mut sock), (0, 10 + i));
+            let mut got = vec![0u8; write_data.len()];
+            read_exact(&mut sock, &mut got);
+            assert_eq!(got, write_data, "mismatch on pipelined read {i}");
+        }
+
+        drop(sock);
+        server.shutdown();
         let _ = fs::remove_dir_all(&root);
     }
 }

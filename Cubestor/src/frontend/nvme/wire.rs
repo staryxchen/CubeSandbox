@@ -21,6 +21,7 @@ use std::os::fd::RawFd;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use crate::frontend::nonblock::{try_recv, RecvOutcome};
 use crate::io_util::poll_readable_until;
 
 pub const ICREQ: u8 = 0x0;
@@ -82,6 +83,138 @@ pub enum Pdu {
         length: u32,
     },
     Term,
+}
+
+pub(crate) enum PduReadResult {
+    Pdu(Pdu),
+    WouldBlock { progressed: bool },
+    Eof,
+}
+
+/// Incremental non-blocking NVMe/TCP PDU reader.
+///
+/// Keeps header bytes in a fixed 128-byte inline array and only allocates a
+/// payload `Vec<u8>` when `plen > hlen`.
+pub(crate) struct PduReader {
+    header: [u8; 128],
+    header_len: usize,
+    header_filled: usize,
+    data: Vec<u8>,
+    data_filled: usize,
+}
+
+impl PduReader {
+    pub(crate) fn new() -> Self {
+        Self {
+            header: [0u8; 128],
+            header_len: 0,
+            header_filled: 0,
+            data: Vec::new(),
+            data_filled: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_partial(&self) -> bool {
+        self.header_filled > 0 || self.header_len > 0
+    }
+
+    pub(crate) fn try_read(&mut self, fd: RawFd, max_transfer: usize) -> io::Result<PduReadResult> {
+        let mut progressed = false;
+
+        if self.header_len == 0 {
+            while self.header_filled < 8 {
+                match try_recv(fd, &mut self.header[self.header_filled..8])? {
+                    RecvOutcome::Read(n) => {
+                        self.header_filled += n;
+                        progressed = true;
+                    }
+                    RecvOutcome::WouldBlock => {
+                        return Ok(PduReadResult::WouldBlock { progressed });
+                    }
+                    RecvOutcome::Eof => {
+                        if self.header_filled == 0 && !progressed {
+                            return Ok(PduReadResult::Eof);
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "connection closed mid-header",
+                        ));
+                    }
+                }
+            }
+            let flags = self.header[1];
+            let hlen = self.header[2] as usize;
+            let plen = u32::from_le_bytes([
+                self.header[4],
+                self.header[5],
+                self.header[6],
+                self.header[7],
+            ]) as usize;
+            if flags & 0x3 != 0 {
+                return Err(proto("digest flag set"));
+            }
+            let max_plen = max_transfer.max(MAX_TRANSFER).saturating_add(128);
+            if !(8..=128).contains(&hlen) || plen < hlen || plen > max_plen {
+                return Err(proto("bad PDU lengths"));
+            }
+            self.header_len = hlen;
+            let data_len = plen - hlen;
+            self.data.clear();
+            if data_len > 0 {
+                self.data
+                    .try_reserve_exact(data_len)
+                    .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "pdu alloc failed"))?;
+                self.data.resize(data_len, 0);
+            }
+            self.data_filled = 0;
+        }
+
+        while self.header_filled < self.header_len {
+            match try_recv(fd, &mut self.header[self.header_filled..self.header_len])? {
+                RecvOutcome::Read(n) => {
+                    self.header_filled += n;
+                    progressed = true;
+                }
+                RecvOutcome::WouldBlock => {
+                    return Ok(PduReadResult::WouldBlock { progressed });
+                }
+                RecvOutcome::Eof => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed mid-header",
+                    ));
+                }
+            }
+        }
+
+        while self.data_filled < self.data.len() {
+            match try_recv(fd, &mut self.data[self.data_filled..])? {
+                RecvOutcome::Read(n) => {
+                    self.data_filled += n;
+                    progressed = true;
+                }
+                RecvOutcome::WouldBlock => {
+                    return Ok(PduReadResult::WouldBlock { progressed });
+                }
+                RecvOutcome::Eof => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed mid-payload",
+                    ));
+                }
+            }
+        }
+
+        let hlen = self.header_len;
+        let pdu_type = self.header[0];
+        let flags = self.header[1];
+        let data = std::mem::take(&mut self.data);
+        self.header_len = 0;
+        self.header_filled = 0;
+        self.data_filled = 0;
+        parse_pdu(pdu_type, flags, &self.header[..hlen], data).map(PduReadResult::Pdu)
+    }
 }
 
 pub fn read_pdu(fd: RawFd) -> io::Result<Pdu> {
@@ -274,31 +407,41 @@ pub fn send_icresp(fd: RawFd, maxdata: u32) -> io::Result<()> {
     send_all(fd, &buf)
 }
 
-pub fn send_capsule(fd: RawFd, cqe: &[u8; 16]) -> io::Result<()> {
+pub(crate) fn encode_capsule(cqe: &[u8; 16]) -> [u8; 24] {
     let mut buf = [0u8; 24];
     buf[0] = CAPSULE_RESP;
     buf[2] = 24;
     buf[4..8].copy_from_slice(&24u32.to_le_bytes());
     buf[8..24].copy_from_slice(cqe);
+    buf
+}
+
+pub fn send_capsule(fd: RawFd, cqe: &[u8; 16]) -> io::Result<()> {
+    let buf = encode_capsule(cqe);
     send_all(fd, &buf)
 }
 
-pub fn send_c2h(fd: RawFd, cid: u16, offset: u32, data: &[u8], last: bool) -> io::Result<()> {
+pub(crate) fn encode_c2h_header(cid: u16, offset: u32, len: usize, last: bool) -> [u8; 24] {
     let mut hdr = [0u8; 24];
     hdr[0] = C2H_DATA;
     hdr[1] = if last { DATA_LAST } else { 0 };
     hdr[2] = 24;
     hdr[3] = 24;
-    let plen = 24 + data.len() as u32;
+    let plen = 24 + len as u32;
     hdr[4..8].copy_from_slice(&plen.to_le_bytes());
     hdr[8..10].copy_from_slice(&cid.to_le_bytes());
     hdr[12..16].copy_from_slice(&offset.to_le_bytes());
-    hdr[16..20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    hdr[16..20].copy_from_slice(&(len as u32).to_le_bytes());
+    hdr
+}
+
+pub fn send_c2h(fd: RawFd, cid: u16, offset: u32, data: &[u8], last: bool) -> io::Result<()> {
+    let hdr = encode_c2h_header(cid, offset, data.len(), last);
     send_all(fd, &hdr)?;
     send_all(fd, data)
 }
 
-pub fn send_r2t(fd: RawFd, cid: u16, ttag: u16, offset: u32, length: u32) -> io::Result<()> {
+pub(crate) fn encode_r2t(cid: u16, ttag: u16, offset: u32, length: u32) -> [u8; 24] {
     let mut buf = [0u8; 24];
     buf[0] = R2T;
     buf[2] = 24;
@@ -307,6 +450,11 @@ pub fn send_r2t(fd: RawFd, cid: u16, ttag: u16, offset: u32, length: u32) -> io:
     buf[10..12].copy_from_slice(&ttag.to_le_bytes());
     buf[12..16].copy_from_slice(&offset.to_le_bytes());
     buf[16..20].copy_from_slice(&length.to_le_bytes());
+    buf
+}
+
+pub fn send_r2t(fd: RawFd, cid: u16, ttag: u16, offset: u32, length: u32) -> io::Result<()> {
+    let buf = encode_r2t(cid, ttag, offset, length);
     send_all(fd, &buf)
 }
 

@@ -15,6 +15,7 @@
 
 mod defer;
 pub mod nbd;
+pub(crate) mod nonblock;
 pub mod nvme;
 pub mod ublk;
 

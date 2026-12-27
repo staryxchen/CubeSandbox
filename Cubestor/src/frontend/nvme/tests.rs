@@ -682,3 +682,252 @@ fn c_str(raw: &[u8]) -> String {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     String::from_utf8_lossy(&raw[..end]).into_owned()
 }
+
+#[test]
+fn nvme_stalled_clients_do_not_starve_healthy_client() {
+    use std::io::Write;
+    use std::time::Instant;
+
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-stall-iso-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk", 8 * 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(2),
+            conn_batch: 4,
+            readonly: false,
+            io_queues: 8,
+            max_io_size: None,
+        },
+        std::sync::Arc::new(backend),
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    // Set up controller with 5 I/O queues (4 stalled + 1 healthy) on a 2-thread pool.
+    let admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 2);
+    let _ = set_feature(&admin, 3, 0x07, 5);
+
+    // 2 I/O connections send only 4 bytes of an 8-byte PDU common header and stall.
+    let mut partial_ios = Vec::new();
+    for qid in 1..=2u16 {
+        let mut io = TcpStream::connect(addr).unwrap();
+        arm(&io);
+        connect_queue(&io, &nqn, qid, cntlid, 10 + qid);
+        io.write_all(&[wire::CAPSULE_CMD, 0, 72, 0]).unwrap();
+        partial_ios.push(io);
+    }
+
+    // 2 I/O connections stop reading responses and flood 64 KiB reads to fill send buffers.
+    let mut unread_ios = Vec::new();
+    for qid in 3..=4u16 {
+        let io = TcpStream::connect(addr).unwrap();
+        arm(&io);
+        connect_queue(&io, &nqn, qid, cntlid, 20 + qid);
+        let rcvbuf: libc::c_int = 4096;
+        unsafe {
+            libc::setsockopt(
+                io.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&rcvbuf as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let nlb = (65536u32 / 512) - 1;
+        for seq in 0..16u16 {
+            let mut sqe = [0u8; 64];
+            sqe[0] = 0x02;
+            sqe[1] = 0x40;
+            sqe[2..4].copy_from_slice(&(100 + seq).to_le_bytes());
+            sqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+            sqe[32..36].copy_from_slice(&65536u32.to_le_bytes());
+            sqe[39] = wire::SGL_TRANSPORT;
+            sqe[48..52].copy_from_slice(&nlb.to_le_bytes());
+            wire::send_capsule_cmd(io.as_raw_fd(), &sqe, &[]).unwrap();
+        }
+        unread_ios.push(io);
+    }
+    thread::sleep(Duration::from_millis(50));
+
+    // Healthy I/O queue must complete inline writes, R2T writes, and reads promptly.
+    let started = Instant::now();
+    let healthy = TcpStream::connect(addr).unwrap();
+    arm(&healthy);
+    healthy
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    connect_queue(&healthy, &nqn, 5, cntlid, 30);
+
+    for iter in 0..6u16 {
+        let inline_data: Vec<u8> = (0..4096)
+            .map(|b| (b as u8).wrapping_add(iter as u8))
+            .collect();
+        let slba = u64::from(iter) * 8;
+        write_inline(&healthy, 200 + iter * 3, slba, &inline_data);
+        assert_eq!(read_lba(&healthy, 201 + iter * 3, slba, 4096), inline_data);
+
+        let r2t_data: Vec<u8> = (0..16384)
+            .map(|b| ((b * 7) as u8).wrapping_add(iter as u8))
+            .collect();
+        let r2t_slba = 256 + u64::from(iter) * 32;
+        write_r2t(&healthy, 202 + iter * 3, r2t_slba, &r2t_data);
+        assert_eq!(
+            read_lba(&healthy, 300 + iter, r2t_slba, r2t_data.len()),
+            r2t_data
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "healthy NVMe client stalled: {:?}",
+        started.elapsed()
+    );
+
+    let shutdown_start = Instant::now();
+    server.shutdown();
+    assert!(
+        shutdown_start.elapsed() < Duration::from_secs(2),
+        "NVMe shutdown stalled with active slow clients: {:?}",
+        shutdown_start.elapsed()
+    );
+    drop(partial_ios);
+    drop(unread_ios);
+    drop(healthy);
+    drop(admin);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn nvme_fragmented_pdus_and_epollout_drain_preserve_data() {
+    use std::io::Write;
+
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-frag-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk", 4 * 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(1),
+            conn_batch: 4,
+            readonly: false,
+            io_queues: 1,
+            max_io_size: None,
+        },
+        std::sync::Arc::new(backend),
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    let admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 2);
+    let _ = set_feature(&admin, 3, 0x07, 1);
+
+    let mut io = TcpStream::connect(addr).unwrap();
+    arm(&io);
+    connect_queue(&io, &nqn, 1, cntlid, 4);
+
+    // Build a 16 KiB R2T write command and send both CapsuleCmd and H2CData in tiny fragments.
+    let write_data: Vec<u8> = (0..16384).map(|i| ((i * 19) ^ (i >> 3)) as u8).collect();
+    let nlb = (write_data.len() as u32 / 512) - 1;
+    let mut sqe = [0u8; 64];
+    sqe[0] = 0x01;
+    sqe[1] = 0x40;
+    sqe[2..4].copy_from_slice(&10u16.to_le_bytes());
+    sqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+    sqe[32..36].copy_from_slice(&(write_data.len() as u32).to_le_bytes());
+    sqe[39] = wire::SGL_TRANSPORT;
+    sqe[48..52].copy_from_slice(&nlb.to_le_bytes());
+
+    let mut cap = [0u8; 72];
+    cap[0] = wire::CAPSULE_CMD;
+    cap[2] = 72;
+    cap[4..8].copy_from_slice(&72u32.to_le_bytes());
+    cap[8..72].copy_from_slice(&sqe);
+    for chunk in cap.chunks(5) {
+        io.write_all(chunk).unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    let ttag = match wire::read_pdu(io.as_raw_fd()).unwrap() {
+        Pdu::R2t {
+            cid: 10,
+            ttag,
+            offset: 0,
+            length,
+        } => {
+            assert_eq!(length as usize, write_data.len());
+            ttag
+        }
+        other => panic!("expected R2T, got {other:?}"),
+    };
+
+    let mut h2c = Vec::with_capacity(24 + write_data.len());
+    let mut h2c_hdr = [0u8; 24];
+    h2c_hdr[0] = wire::H2C_DATA;
+    h2c_hdr[1] = wire::DATA_LAST;
+    h2c_hdr[2] = 24;
+    h2c_hdr[3] = 24;
+    h2c_hdr[4..8].copy_from_slice(&((24 + write_data.len()) as u32).to_le_bytes());
+    h2c_hdr[8..10].copy_from_slice(&10u16.to_le_bytes());
+    h2c_hdr[10..12].copy_from_slice(&ttag.to_le_bytes());
+    h2c_hdr[16..20].copy_from_slice(&(write_data.len() as u32).to_le_bytes());
+    h2c.extend_from_slice(&h2c_hdr);
+    h2c.extend_from_slice(&write_data);
+    for chunk in h2c.chunks(13) {
+        io.write_all(chunk).unwrap();
+    }
+    assert_eq!(recv(&io).status, 0);
+
+    // Shrink client receive buffer and pipeline 64 x 16 KiB reads (1 MiB total)
+    // to exercise EPOLLOUT queuing and ordered C2H + CQE draining.
+    let rcvbuf: libc::c_int = 4096;
+    unsafe {
+        libc::setsockopt(
+            io.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&rcvbuf as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    for i in 0..64u16 {
+        let mut rsqe = [0u8; 64];
+        rsqe[0] = 0x02;
+        rsqe[1] = 0x40;
+        rsqe[2..4].copy_from_slice(&(100 + i).to_le_bytes());
+        rsqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+        rsqe[32..36].copy_from_slice(&(write_data.len() as u32).to_le_bytes());
+        rsqe[39] = wire::SGL_TRANSPORT;
+        rsqe[48..52].copy_from_slice(&nlb.to_le_bytes());
+        wire::send_capsule_cmd(io.as_raw_fd(), &rsqe, &[]).unwrap();
+    }
+    for i in 0..64u16 {
+        let reply = recv(&io);
+        assert_eq!(reply.status, 0, "read {i} failed");
+        assert_eq!(reply.data, write_data, "data mismatch on read {i}");
+    }
+
+    drop(io);
+    drop(admin);
+    server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}

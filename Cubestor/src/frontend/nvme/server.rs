@@ -373,6 +373,10 @@ fn handshake(
     }
     queue.sqhd = sqhd;
     set_timeout(fd, 0);
+    if let Err(err) = stream.set_nonblocking(true) {
+        abandon(target, &queue);
+        return Err(err);
+    }
     // SAFETY: `stream.into_raw_fd()` transfers unique ownership of the open socket fd.
     let owned = unsafe { OwnedFd::from_raw_fd(stream.into_raw_fd()) };
     if let Err(err) = pool.register(owned, Arc::clone(target), queue.clone()) {

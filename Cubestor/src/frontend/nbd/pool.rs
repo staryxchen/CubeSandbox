@@ -16,19 +16,26 @@
 //! Shared `epoll` + `EPOLLONESHOT` worker pool with atomic kref-style
 //! connection refcounting (zero per-request pool mutex contention).
 
-use std::io::{self, IoSlice, Read, Write};
+use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use super::protocol::{
-    finish_request, read_request_into, FinishStatus, NegotiatedExport, ParsedRequest,
-    ReadRequestOutcome, TransmissionState, NBD_CMD_READ, NBD_CMD_WRITE,
+    execute_request, send_reply_with, HeaderOutcome, NegotiatedExport, ParsedRequest,
+    TransmissionState, MAX_REQUEST_SIZE, NBD_CMD_READ, NBD_CMD_WRITE,
 };
 use crate::core::Extent;
 use crate::frontend::defer::TimerWheel;
-use crate::io_util::{lock_unpoison, read_unpoison, write_unpoison, AlignedBuf};
+use crate::frontend::nonblock::{
+    set_nonblocking, try_recv, PoolLimits, RecvOutcome, SendError, SendQueue, StallTimerAction,
+    StallTracker,
+};
+use crate::io_util::{
+    lock_unpoison, read_unpoison, should_log_rate_limited, write_unpoison, AlignedBuf,
+};
 use crate::observe;
 use crate::ratelimit::DeferGuard;
 
@@ -47,55 +54,232 @@ fn split_token(token: u64) -> (usize, u64) {
     ((token as u32) as usize, token >> 32)
 }
 
-struct FdIo(RawFd);
+enum NbdReadState {
+    Header {
+        buf: [u8; 28],
+        filled: usize,
+    },
+    WritePayload {
+        req: ParsedRequest,
+        buf: AlignedBuf,
+        filled: usize,
+    },
+    SkipPayload {
+        req: ParsedRequest,
+        remaining: usize,
+    },
+}
 
-impl Read for FdIo {
+enum NbdReadStep {
+    Request {
+        req: ParsedRequest,
+        payload_buf: Option<AlignedBuf>,
+        progressed: bool,
+    },
+    WouldBlock {
+        progressed: bool,
+    },
+    ClientDone,
+    Dead,
+}
+
+impl NbdReadState {
+    fn new() -> Self {
+        Self::Header {
+            buf: [0u8; 28],
+            filled: 0,
+        }
+    }
+
     #[inline]
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // SAFETY: `buf` is a valid mutable byte slice; `self.0` is an open connection socket fd.
-        let rc = unsafe { libc::read(self.0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(rc as usize)
+    fn is_partial(&self) -> bool {
+        match self {
+            Self::Header { filled, .. } => *filled > 0,
+            Self::WritePayload { .. } | Self::SkipPayload { .. } => true,
+        }
+    }
+
+    fn try_read(
+        &mut self,
+        fd: RawFd,
+        state: &TransmissionState,
+        scratch: &mut Scratch,
+    ) -> NbdReadStep {
+        if state.is_dead() || state.client_done.load(Ordering::Acquire) {
+            return NbdReadStep::ClientDone;
+        }
+        let mut progressed = false;
+        loop {
+            match self {
+                Self::Header { buf, filled } => {
+                    while *filled < 28 {
+                        match try_recv(fd, &mut buf[*filled..]) {
+                            Ok(RecvOutcome::Read(n)) => {
+                                *filled += n;
+                                progressed = true;
+                            }
+                            Ok(RecvOutcome::WouldBlock) => {
+                                return NbdReadStep::WouldBlock { progressed };
+                            }
+                            Ok(RecvOutcome::Eof) => {
+                                if *filled == 0 && !progressed {
+                                    state.client_done.store(true, Ordering::Release);
+                                    return NbdReadStep::ClientDone;
+                                }
+                                state.mark_dead();
+                                return NbdReadStep::Dead;
+                            }
+                            Err(_) => {
+                                state.mark_dead();
+                                return NbdReadStep::Dead;
+                            }
+                        }
+                    }
+                    let hdr = *buf;
+                    *self = Self::new();
+                    let mut req = match state.parse_request_header(&hdr) {
+                        HeaderOutcome::Request(req) => req,
+                        HeaderOutcome::ClientDone => return NbdReadStep::ClientDone,
+                        HeaderOutcome::Dead => return NbdReadStep::Dead,
+                    };
+                    if req.pre_error == 0 && req.cmd == NBD_CMD_READ {
+                        if scratch.get(req.count as usize).is_none() {
+                            req.pre_error = libc::ENOMEM;
+                        }
+                        return NbdReadStep::Request {
+                            req,
+                            payload_buf: None,
+                            progressed: true,
+                        };
+                    }
+                    if req.cmd != NBD_CMD_WRITE {
+                        return NbdReadStep::Request {
+                            req,
+                            payload_buf: None,
+                            progressed: true,
+                        };
+                    }
+                    // NBD_CMD_WRITE: fast-path read directly into worker scratch.
+                    if req.pre_error == 0 {
+                        if let Some(dst) = scratch.get(req.count as usize) {
+                            let mut off = 0usize;
+                            let mut blocked = false;
+                            while off < dst.len() {
+                                match try_recv(fd, &mut dst[off..]) {
+                                    Ok(RecvOutcome::Read(n)) => {
+                                        off += n;
+                                        progressed = true;
+                                    }
+                                    Ok(RecvOutcome::WouldBlock) => {
+                                        blocked = true;
+                                        break;
+                                    }
+                                    Ok(RecvOutcome::Eof) | Err(_) => {
+                                        state.mark_dead();
+                                        return NbdReadStep::Dead;
+                                    }
+                                }
+                            }
+                            if !blocked {
+                                return NbdReadStep::Request {
+                                    req,
+                                    payload_buf: None,
+                                    progressed: true,
+                                };
+                            }
+                            if let Some(mut pbuf) = AlignedBuf::try_new(req.count as usize) {
+                                pbuf[..off].copy_from_slice(&dst[..off]);
+                                *self = Self::WritePayload {
+                                    req,
+                                    buf: pbuf,
+                                    filled: off,
+                                };
+                                return NbdReadStep::WouldBlock { progressed };
+                            }
+                            req.pre_error = libc::ENOMEM;
+                            if req.count as usize > MAX_REQUEST_SIZE * 2 {
+                                state.mark_dead();
+                                return NbdReadStep::Dead;
+                            }
+                            *self = Self::SkipPayload {
+                                req,
+                                remaining: (req.count as usize).saturating_sub(off),
+                            };
+                            return NbdReadStep::WouldBlock { progressed };
+                        }
+                        req.pre_error = libc::ENOMEM;
+                    }
+                    if req.count as usize > MAX_REQUEST_SIZE * 2 {
+                        state.mark_dead();
+                        return NbdReadStep::Dead;
+                    }
+                    *self = Self::SkipPayload {
+                        req,
+                        remaining: req.count as usize,
+                    };
+                }
+                Self::WritePayload { buf, filled, .. } => {
+                    while *filled < buf.len() {
+                        match try_recv(fd, &mut buf[*filled..]) {
+                            Ok(RecvOutcome::Read(n)) => {
+                                *filled += n;
+                                progressed = true;
+                            }
+                            Ok(RecvOutcome::WouldBlock) => {
+                                return NbdReadStep::WouldBlock { progressed };
+                            }
+                            Ok(RecvOutcome::Eof) | Err(_) => {
+                                state.mark_dead();
+                                return NbdReadStep::Dead;
+                            }
+                        }
+                    }
+                    let Self::WritePayload { req, buf, .. } = std::mem::replace(self, Self::new())
+                    else {
+                        unreachable!()
+                    };
+                    return NbdReadStep::Request {
+                        req,
+                        payload_buf: Some(buf),
+                        progressed: true,
+                    };
+                }
+                Self::SkipPayload { remaining, .. } => {
+                    let mut junk = [0u8; 8192];
+                    while *remaining > 0 {
+                        let want = (*remaining).min(junk.len());
+                        match try_recv(fd, &mut junk[..want]) {
+                            Ok(RecvOutcome::Read(n)) => {
+                                *remaining -= n;
+                                progressed = true;
+                            }
+                            Ok(RecvOutcome::WouldBlock) => {
+                                return NbdReadStep::WouldBlock { progressed };
+                            }
+                            Ok(RecvOutcome::Eof) | Err(_) => {
+                                state.mark_dead();
+                                return NbdReadStep::Dead;
+                            }
+                        }
+                    }
+                    let Self::SkipPayload { req, .. } = std::mem::replace(self, Self::new()) else {
+                        unreachable!()
+                    };
+                    return NbdReadStep::Request {
+                        req,
+                        payload_buf: None,
+                        progressed: true,
+                    };
+                }
+            }
         }
     }
 }
 
-impl Write for FdIo {
-    #[inline]
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // SAFETY: `buf` is a valid byte slice; `self.0` is an open connection socket fd.
-        let rc = unsafe { libc::write(self.0, buf.as_ptr() as *const libc::c_void, buf.len()) };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(rc as usize)
-        }
-    }
-
-    #[inline]
-    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        let count = bufs.len().min(1024);
-        // SAFETY: `IoSlice` is guaranteed ABI-compatible with `libc::iovec` on Unix.
-        let rc = unsafe {
-            libc::writev(
-                self.0,
-                bufs.as_ptr() as *const libc::iovec,
-                count as libc::c_int,
-            )
-        };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(rc as usize)
-        }
-    }
-
-    #[inline]
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+struct ConnIo {
+    reader: NbdReadState,
+    send_queue: SendQueue,
+    client_done: bool,
 }
 
 struct ConnEntry {
@@ -110,12 +294,17 @@ struct ConnEntry {
     refs: AtomicUsize,
     /// A request that is waiting for tokens. The socket stays disarmed until it finishes.
     deferred: Mutex<Option<NbdDeferred>>,
+    /// Per-connection incremental read frame state and bounded outbound queue.
+    io: Mutex<ConnIo>,
+    /// Progress deadline tracker for mid-frame stalls and undrained send queues.
+    stall: StallTracker,
 }
 
 struct NbdDeferred {
     req: ParsedRequest,
     payload: Vec<u8>,
     perf: Option<crate::perf::DeferredPerf>,
+    wake_at: Instant,
 }
 
 impl ConnEntry {
@@ -196,6 +385,9 @@ struct PoolShared {
     /// Requests one worker runs on a connection before arming it again.
     conn_batch: usize,
     wheel: TimerWheel,
+    limits: PoolLimits,
+    stall_closes: AtomicU64,
+    send_queue_closes: AtomicU64,
 }
 
 impl Drop for PoolShared {
@@ -218,6 +410,14 @@ pub struct WorkerPool {
 
 impl WorkerPool {
     pub fn start(num_threads: usize, conn_batch: usize) -> io::Result<Self> {
+        Self::start_with_limits(num_threads, conn_batch, PoolLimits::default())
+    }
+
+    pub(crate) fn start_with_limits(
+        num_threads: usize,
+        conn_batch: usize,
+        limits: PoolLimits,
+    ) -> io::Result<Self> {
         let n = num_threads.max(1);
         // SAFETY: `epoll_create1` takes only integer flags.
         let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
@@ -284,6 +484,9 @@ impl WorkerPool {
             }),
             conn_batch: conn_batch.max(1),
             wheel,
+            limits,
+            stall_closes: AtomicU64::new(0),
+            send_queue_closes: AtomicU64::new(0),
         });
 
         let mut threads = Vec::with_capacity(n);
@@ -311,8 +514,10 @@ impl WorkerPool {
 
         let fd: OwnedFd = stream.into();
         let raw_fd = fd.as_raw_fd();
+        set_nonblocking(raw_fd)?;
         let export_name = neg.name.clone();
         let export_size = neg.size;
+        let max_send_queue_bytes = self.shared.limits.max_send_queue_bytes;
 
         let (slot_id, generation) = {
             let mut table = write_unpoison(&self.shared.table);
@@ -348,6 +553,12 @@ impl WorkerPool {
                 closing: AtomicBool::new(false),
                 refs: AtomicUsize::new(1),
                 deferred: Mutex::new(None),
+                io: Mutex::new(ConnIo {
+                    reader: NbdReadState::new(),
+                    send_queue: SendQueue::new(max_send_queue_bytes),
+                    client_done: false,
+                }),
+                stall: StallTracker::new(),
             }));
             (id, generation)
         };
@@ -441,43 +652,27 @@ impl WorkerPool {
 }
 
 #[inline]
-fn rearm_fd(epfd: RawFd, fd: RawFd, slot_id: usize, generation: u64) -> bool {
+fn rearm_fd(
+    epfd: RawFd,
+    fd: RawFd,
+    slot_id: usize,
+    generation: u64,
+    want_read: bool,
+    want_write: bool,
+) -> bool {
+    let mut events = libc::EPOLLONESHOT as u32;
+    if want_read {
+        events |= libc::EPOLLIN as u32;
+    }
+    if want_write {
+        events |= libc::EPOLLOUT as u32;
+    }
     let mut ev = libc::epoll_event {
-        events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
+        events,
         u64: event_token(slot_id, generation),
     };
     // SAFETY: `epfd` and `fd` are open descriptors and `&mut ev` is a valid `epoll_event`.
     unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_MOD, fd, &mut ev) == 0 }
-}
-
-/// `Ok(false)` means the socket has no unread byte right now, or the peer closed it.
-fn socket_has_bytes(fd: RawFd) -> io::Result<bool> {
-    let mut byte = [0u8; 1];
-    loop {
-        // SAFETY: `byte` is a valid 1-byte mutable buffer; kernel validates `fd`.
-        let rc = unsafe {
-            libc::recv(
-                fd,
-                byte.as_mut_ptr() as *mut libc::c_void,
-                1,
-                libc::MSG_PEEK | libc::MSG_DONTWAIT,
-            )
-        };
-        if rc > 0 {
-            return Ok(true);
-        }
-        if rc == 0 {
-            return Ok(false);
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        if err.kind() == io::ErrorKind::WouldBlock {
-            return Ok(false);
-        }
-        return Err(err);
-    }
 }
 
 /// A worker only needs the current request. Never copy an old payload when
@@ -497,6 +692,25 @@ impl Scratch {
     fn trim(&mut self) {
         if self.0.capacity() > SCRATCH_SHRINK_THRESHOLD {
             self.0 = AlignedBuf::empty();
+        }
+    }
+}
+
+fn handle_stall_timer(shared: &PoolShared, entry: &Arc<ConnEntry>, token: u64) {
+    match entry.stall.on_timer_fired() {
+        StallTimerAction::Ignore => {}
+        StallTimerAction::Reschedule(wait) => {
+            shared.wheel.schedule(token, wait);
+        }
+        StallTimerAction::Expired => {
+            let total = shared.stall_closes.fetch_add(1, Ordering::Relaxed) + 1;
+            if should_log_rate_limited(total) {
+                observe::warn(format_args!(
+                    "nbd connection stalled past {:?}, closing export {} (stalled_total={total})",
+                    shared.limits.stall_timeout, entry.name
+                ));
+            }
+            entry.initiate_close(shared, true);
         }
     }
 }
@@ -531,97 +745,179 @@ fn dispatch_slot(
     let batch = shared.conn_batch.max(1);
     let mut processed = 0usize;
     let mut fatal = false;
-    let mut client_done = false;
     let mut parked = false;
+    let mut made_progress = false;
 
     if from_timer {
-        let pending = lock_unpoison(&entry.deferred).take();
+        let pending = {
+            let mut guard = lock_unpoison(&entry.deferred);
+            if let Some(ref d) = *guard {
+                if Instant::now() < d.wake_at {
+                    drop(guard);
+                    handle_stall_timer(shared, &entry, token);
+                    entry.release(shared);
+                    return;
+                }
+            }
+            guard.take()
+        };
         let Some(pending) = pending else {
+            handle_stall_timer(shared, &entry, token);
             entry.release(shared);
             return;
         };
-        match run_deferred(shared, &entry, pending, scratch, extents_buf) {
-            DeferredOutcome::Parked => parked = true,
-            DeferredOutcome::Dead => fatal = true,
-            DeferredOutcome::Done => {}
+        let mut conn_io = lock_unpoison(&entry.io);
+        if !conn_io.send_queue.is_empty() {
+            match conn_io.send_queue.flush(raw_fd) {
+                Ok((_, sent)) => {
+                    if sent > 0 {
+                        made_progress = true;
+                    }
+                }
+                Err(_) => fatal = true,
+            }
+        }
+        if !fatal {
+            match run_deferred(
+                shared,
+                &entry,
+                &mut conn_io.send_queue,
+                pending,
+                scratch,
+                extents_buf,
+            ) {
+                DeferredOutcome::Parked => parked = true,
+                DeferredOutcome::Dead => fatal = true,
+                DeferredOutcome::Done => made_progress = true,
+            }
         }
     }
 
+    let mut is_stalled = false;
+    let mut want_read = false;
+    let mut want_write = false;
+    let mut client_done_and_drained = false;
+
     if !parked && !fatal {
-        while processed < batch {
-            if processed > 0 || from_timer {
-                match socket_has_bytes(raw_fd) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(err) => {
-                        observe::warn(format_args!(
-                            "probe connection failed export {} errno {}",
-                            entry.name,
-                            err.raw_os_error().unwrap_or(0)
-                        ));
+        let mut conn_io = lock_unpoison(&entry.io);
+        if !conn_io.send_queue.is_empty() {
+            match conn_io.send_queue.flush(raw_fd) {
+                Ok((_, sent)) => {
+                    if sent > 0 {
+                        made_progress = true;
+                    }
+                }
+                Err(_) => fatal = true,
+            }
+        }
+
+        if !fatal && !conn_io.client_done {
+            while processed < batch
+                && conn_io.send_queue.queued_bytes() < conn_io.send_queue.max_bytes()
+            {
+                let step = {
+                    let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+                    conn_io.reader.try_read(raw_fd, &entry.state, scratch)
+                };
+                match step {
+                    NbdReadStep::Request {
+                        req,
+                        mut payload_buf,
+                        progressed,
+                    } => {
+                        if progressed {
+                            made_progress = true;
+                        }
+                        if conn_io.send_queue.is_empty() {
+                            entry.stall.clear();
+                        }
+                        let mut perf_req =
+                            crate::perf::begin_request(crate::perf::op_from_nbd(req.cmd));
+                        let data_slice: &mut [u8] = match payload_buf.as_mut() {
+                            Some(buf) => buf.as_mut_slice(),
+                            None => &mut scratch.0,
+                        };
+                        match run_request(
+                            shared,
+                            &entry,
+                            &mut conn_io.send_queue,
+                            &req,
+                            data_slice,
+                            extents_buf,
+                            &mut perf_req,
+                        ) {
+                            DeferredOutcome::Parked => {
+                                parked = true;
+                                break;
+                            }
+                            DeferredOutcome::Dead => {
+                                perf_req.cancel();
+                                fatal = true;
+                                break;
+                            }
+                            DeferredOutcome::Done => {
+                                perf_req.finish();
+                                processed += 1;
+                                made_progress = true;
+                            }
+                        }
+                        if !conn_io.send_queue.is_empty() {
+                            break;
+                        }
+                    }
+                    NbdReadStep::WouldBlock { progressed } => {
+                        if progressed {
+                            made_progress = true;
+                        }
+                        break;
+                    }
+                    NbdReadStep::ClientDone => {
+                        conn_io.client_done = true;
+                        break;
+                    }
+                    NbdReadStep::Dead => {
                         fatal = true;
                         break;
                     }
                 }
             }
-            let mut reader = FdIo(raw_fd);
-            let mut perf_req = crate::perf::begin_request(crate::perf::OpKind::Other);
-            let (outcome, req_opt) = {
-                let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
-                read_request_into(&entry.state, &mut reader, |n| scratch.get(n))
-            };
-            match outcome {
-                ReadRequestOutcome::Request => {
-                    let req = req_opt.expect("Request outcome carries ParsedRequest");
-                    perf_req.set_op(crate::perf::op_from_nbd(req.cmd));
-                    match run_request(
-                        shared,
-                        &entry,
-                        &req,
-                        &mut scratch.0,
-                        extents_buf,
-                        &mut perf_req,
-                    ) {
-                        DeferredOutcome::Parked => {
-                            parked = true;
-                            break;
-                        }
-                        DeferredOutcome::Dead => {
-                            perf_req.cancel();
-                            fatal = true;
-                            break;
-                        }
-                        DeferredOutcome::Done => {
-                            perf_req.finish();
-                            processed += 1;
-                        }
-                    }
-                }
-                ReadRequestOutcome::ClientDone => {
-                    perf_req.cancel();
-                    client_done = true;
-                    break;
-                }
-                ReadRequestOutcome::Dead => {
-                    perf_req.cancel();
-                    fatal = true;
-                    break;
-                }
-            }
         }
+
+        want_write = !conn_io.send_queue.is_empty();
+        want_read = !conn_io.client_done
+            && conn_io.send_queue.queued_bytes() < conn_io.send_queue.max_bytes();
+        is_stalled = conn_io.reader.is_partial() || want_write;
+        client_done_and_drained = conn_io.client_done && !want_write;
     }
 
     if !parked {
-        if client_done {
+        if client_done_and_drained {
+            entry.stall.clear();
             entry.initiate_close(shared, false);
         } else if fatal {
+            entry.stall.clear();
             entry.initiate_close(shared, true);
-        } else if !entry.closing.load(Ordering::Acquire)
-            && !shared.stop.load(Ordering::Acquire)
-            && !rearm_fd(shared.epfd, raw_fd, entry.slot_id, entry.generation)
-        {
-            observe::warn(format_args!("rearm failed export {}", entry.name));
-            entry.initiate_close(shared, true);
+        } else if !entry.closing.load(Ordering::Acquire) && !shared.stop.load(Ordering::Acquire) {
+            if let Some(wait) =
+                entry
+                    .stall
+                    .update(is_stalled, made_progress, shared.limits.stall_timeout)
+            {
+                shared
+                    .wheel
+                    .schedule(event_token(entry.slot_id, entry.generation), wait);
+            }
+            if !rearm_fd(
+                shared.epfd,
+                raw_fd,
+                entry.slot_id,
+                entry.generation,
+                want_read,
+                want_write,
+            ) {
+                observe::warn(format_args!("rearm failed export {}", entry.name));
+                entry.initiate_close(shared, true);
+            }
         }
     }
 
@@ -648,42 +944,60 @@ fn write_payload(req: &ParsedRequest, scratch: &[u8]) -> Vec<u8> {
 fn run_request(
     shared: &PoolShared,
     entry: &ConnEntry,
+    send_queue: &mut SendQueue,
     req: &ParsedRequest,
     scratch: &mut [u8],
     extents_buf: &mut Vec<Extent>,
     perf_req: &mut crate::perf::RequestGuard,
 ) -> DeferredOutcome {
-    let mut writer = FdIo(entry.fd.as_raw_fd());
+    let raw_fd = entry.fd.as_raw_fd();
     let shutting_down = shared.stop.load(Ordering::Acquire);
-    match finish_request(
-        &entry.state,
-        &mut writer,
-        req,
-        scratch,
-        extents_buf,
-        shutting_down,
-    ) {
-        FinishStatus::Wait(wait) => {
+    let errno = match execute_request(&entry.state, req, scratch, extents_buf, shutting_down) {
+        Ok(errno) => errno,
+        Err(wait) => {
             let payload = write_payload(req, scratch);
             let perf = perf_req.suspend_for_throttle();
             *lock_unpoison(&entry.deferred) = Some(NbdDeferred {
                 req: *req,
                 payload,
                 perf,
+                wake_at: Instant::now() + wait,
             });
             shared
                 .wheel
                 .schedule(event_token(entry.slot_id, entry.generation), wait);
-            DeferredOutcome::Parked
+            return DeferredOutcome::Parked;
         }
-        FinishStatus::Done(true) => DeferredOutcome::Dead,
-        FinishStatus::Done(false) => DeferredOutcome::Done,
+    };
+
+    let dead = send_reply_with(&entry.state, req, scratch, extents_buf, errno, |slices| {
+        match send_queue.send_or_enqueue_slices(raw_fd, slices) {
+            Ok(_) => false,
+            Err(SendError::LimitExceeded) => {
+                let total = shared.send_queue_closes.fetch_add(1, Ordering::Relaxed) + 1;
+                if should_log_rate_limited(total) {
+                    observe::warn(format_args!(
+                        "nbd send queue exceeded {} bytes, closing export {} (overflow_total={total})",
+                        send_queue.max_bytes(),
+                        entry.name
+                    ));
+                }
+                true
+            }
+            Err(SendError::Io) => true,
+        }
+    });
+    if dead {
+        DeferredOutcome::Dead
+    } else {
+        DeferredOutcome::Done
     }
 }
 
 fn run_deferred(
     shared: &PoolShared,
     entry: &ConnEntry,
+    send_queue: &mut SendQueue,
     mut pending: NbdDeferred,
     scratch: &mut Scratch,
     extents_buf: &mut Vec<Extent>,
@@ -700,6 +1014,7 @@ fn run_deferred(
     let outcome = run_request(
         shared,
         entry,
+        send_queue,
         &pending.req,
         &mut scratch.0,
         extents_buf,
@@ -769,6 +1084,7 @@ fn pool_worker(worker_id: usize, shared: Arc<PoolShared>) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::protocol::read_request_into;
     use super::*;
     use crate::backend::local::{self, LocalBackend};
     use crate::core::Backend;
@@ -824,5 +1140,123 @@ mod tests {
         assert!(reader.is_empty());
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stall_timeout_and_send_queue_overflow_clean_up_slots_and_fds() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("cubestor-nbd-limits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        local::create(&dir, "vol", 1024 * 1024, 0, 4096).unwrap();
+        let backend = LocalBackend::open(&dir, false).unwrap();
+
+        let limits = PoolLimits {
+            stall_timeout: Duration::from_millis(80),
+            max_send_queue_bytes: 16 * 1024,
+        };
+        let pool = WorkerPool::start_with_limits(1, 4, limits).unwrap();
+
+        let make_neg = || NegotiatedExport {
+            name: "vol".into(),
+            session: backend.open("vol", false).unwrap(),
+            size: 1024 * 1024,
+            eflags: 0,
+            structured_replies: false,
+            meta_context_base_allocation: false,
+            max_io_size: None,
+        };
+
+        // 1. Partial header stall must be closed after stall_timeout and slot/fd reclaimed.
+        let (server_fd, mut client_fd) = UnixStream::pair().unwrap();
+        pool.register(server_fd, make_neg()).unwrap();
+        let weak_first = {
+            let tbl = read_unpoison(&pool.shared.table);
+            Arc::downgrade(tbl.slots[0].entry.as_ref().unwrap())
+        };
+        client_fd
+            .write_all(&[0x25, 0x60, 0x95, 0x13, 0, 0])
+            .unwrap();
+        client_fd
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut b = [0u8; 1];
+        assert_eq!(
+            client_fd.read(&mut b).unwrap(),
+            0,
+            "stalled partial-header connection must be closed"
+        );
+        drop(client_fd);
+
+        let mut reclaimed = false;
+        for _ in 0..40 {
+            let tbl = read_unpoison(&pool.shared.table);
+            if tbl.slots.iter().all(|s| s.entry.is_none())
+                && !tbl.free_ids.is_empty()
+                && weak_first.upgrade().is_none()
+            {
+                reclaimed = true;
+                break;
+            }
+            drop(tbl);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            reclaimed,
+            "stalled connection slot and OwnedFd must be reclaimed"
+        );
+        assert!(pool.shared.stall_closes.load(Ordering::Relaxed) >= 1);
+
+        // 2. Send-queue overflow must reuse slot 0, close the connection, and drop OwnedFd.
+        let (server_fd, mut client_fd) = UnixStream::pair().unwrap();
+        let rcvbuf: libc::c_int = 4096;
+        unsafe {
+            libc::setsockopt(
+                client_fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&rcvbuf as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        pool.register(server_fd, make_neg()).unwrap();
+        let weak_second = {
+            let tbl = read_unpoison(&pool.shared.table);
+            assert_eq!(tbl.slots.len(), 1, "reclaimed slot 0 should be reused");
+            Arc::downgrade(tbl.slots[0].entry.as_ref().unwrap())
+        };
+        let mut req = [0u8; 28];
+        req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+        req[6..8].copy_from_slice(&NBD_CMD_READ.to_be_bytes());
+        req[24..28].copy_from_slice(&(64 * 1024u32).to_be_bytes());
+        for i in 0..32u64 {
+            req[8..16].copy_from_slice(&i.to_be_bytes());
+            if client_fd.write_all(&req).is_err() {
+                break;
+            }
+        }
+
+        let mut overflow_closed = false;
+        for _ in 0..100 {
+            let tbl = read_unpoison(&pool.shared.table);
+            if tbl.slots.iter().all(|s| s.entry.is_none()) && weak_second.upgrade().is_none() {
+                overflow_closed = true;
+                break;
+            }
+            drop(tbl);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            overflow_closed,
+            "send-queue overflow connection must be closed and OwnedFd dropped"
+        );
+        assert!(pool.shared.send_queue_closes.load(Ordering::Relaxed) >= 1);
+        drop(client_fd);
+
+        pool.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -697,6 +697,12 @@ pub enum ReadRequestOutcome {
     Dead,
 }
 
+pub(super) enum HeaderOutcome {
+    Request(ParsedRequest),
+    ClientDone,
+    Dead,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ParsedRequest {
     pub cookie: [u8; 8],
@@ -832,6 +838,45 @@ impl TransmissionState {
             return libc::EINVAL;
         }
         0
+    }
+
+    pub(super) fn parse_request_header(&self, req_buf: &[u8; 28]) -> HeaderOutcome {
+        let magic = u32::from_be_bytes([req_buf[0], req_buf[1], req_buf[2], req_buf[3]]);
+        if magic != NBD_REQUEST_MAGIC {
+            self.mark_dead();
+            return HeaderOutcome::Dead;
+        }
+
+        let flags = u16::from_be_bytes([req_buf[4], req_buf[5]]);
+        let cmd = u16::from_be_bytes([req_buf[6], req_buf[7]]);
+        let mut cookie = [0u8; 8];
+        cookie.copy_from_slice(&req_buf[8..16]);
+        let offset = u64::from_be_bytes([
+            req_buf[16],
+            req_buf[17],
+            req_buf[18],
+            req_buf[19],
+            req_buf[20],
+            req_buf[21],
+            req_buf[22],
+            req_buf[23],
+        ]);
+        let count = u32::from_be_bytes([req_buf[24], req_buf[25], req_buf[26], req_buf[27]]);
+
+        if cmd == NBD_CMD_DISC {
+            self.client_done.store(true, Ordering::Release);
+            return HeaderOutcome::ClientDone;
+        }
+
+        let pre_error = self.validate_request(cmd, flags, offset, count);
+        HeaderOutcome::Request(ParsedRequest {
+            cookie,
+            cmd,
+            flags,
+            offset,
+            count,
+            pre_error,
+        })
     }
 }
 
@@ -1102,14 +1147,13 @@ fn send_structured_block_status<W: Write>(
     false
 }
 
-pub fn finish_request<W: Write>(
+pub(super) fn execute_request(
     state: &TransmissionState,
-    writer: &mut W,
     req: &ParsedRequest,
     scratch: &mut [u8],
     extents_buf: &mut Vec<Extent>,
     shutting_down: bool,
-) -> FinishStatus {
+) -> std::result::Result<i32, std::time::Duration> {
     let started = observe::metrics_enabled().then(Instant::now);
     let mut errno = req.pre_error;
 
@@ -1144,7 +1188,7 @@ pub fn finish_request<W: Write>(
             };
             if let Err(e) = res {
                 if let Some(wait) = e.throttle_wait() {
-                    return FinishStatus::Wait(wait);
+                    return Err(wait);
                 }
                 errno = e.errno;
             }
@@ -1171,6 +1215,108 @@ pub fn finish_request<W: Write>(
         );
     }
 
+    Ok(errno)
+}
+
+/// Encode the NBD reply into stack headers (+ zero-copy payload slice) and pass
+/// the slices to `send_slices`, which returns `true` if the connection is dead.
+pub(super) fn send_reply_with<F>(
+    state: &TransmissionState,
+    req: &ParsedRequest,
+    scratch: &[u8],
+    extents_buf: &[Extent],
+    errno: i32,
+    send_slices: F,
+) -> bool
+where
+    F: FnOnce(&[&[u8]]) -> bool,
+{
+    if state.is_dead() {
+        return true;
+    }
+    let Some(_guard) = lock_conn(&state.write_lock, state) else {
+        return true;
+    };
+    if state.is_dead() {
+        return true;
+    }
+
+    let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+    let dead = if !state.structured_replies
+        || (req.cmd != NBD_CMD_READ && req.cmd != NBD_CMD_BLOCK_STATUS)
+    {
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&NBD_SIMPLE_REPLY_MAGIC.to_be_bytes());
+        hdr[4..8].copy_from_slice(&nbd_errno(errno, req.flags).to_be_bytes());
+        hdr[8..16].copy_from_slice(&req.cookie);
+        if req.cmd == NBD_CMD_READ && errno == 0 && req.count > 0 {
+            send_slices(&[&hdr, &scratch[..req.count as usize]])
+        } else {
+            send_slices(&[&hdr])
+        }
+    } else if errno != 0 {
+        let mut pkt = [0u8; 26];
+        pkt[0..4].copy_from_slice(&NBD_STRUCTURED_REPLY_MAGIC.to_be_bytes());
+        pkt[4..6].copy_from_slice(&NBD_REPLY_FLAG_DONE.to_be_bytes());
+        pkt[6..8].copy_from_slice(&NBD_REPLY_TYPE_ERROR.to_be_bytes());
+        pkt[8..16].copy_from_slice(&req.cookie);
+        pkt[16..20].copy_from_slice(&6u32.to_be_bytes());
+        pkt[20..24].copy_from_slice(&nbd_errno(errno, req.flags).to_be_bytes());
+        pkt[24..26].copy_from_slice(&0u16.to_be_bytes());
+        send_slices(&[&pkt])
+    } else if req.cmd == NBD_CMD_READ {
+        let buf = &scratch[..req.count as usize];
+        let mut hdr = [0u8; 28];
+        hdr[0..4].copy_from_slice(&NBD_STRUCTURED_REPLY_MAGIC.to_be_bytes());
+        hdr[4..6].copy_from_slice(&NBD_REPLY_FLAG_DONE.to_be_bytes());
+        hdr[6..8].copy_from_slice(&NBD_REPLY_TYPE_OFFSET_DATA.to_be_bytes());
+        hdr[8..16].copy_from_slice(&req.cookie);
+        hdr[16..20].copy_from_slice(&((buf.len() + 8) as u32).to_be_bytes());
+        hdr[20..28].copy_from_slice(&req.offset.to_be_bytes());
+        send_slices(&[&hdr, buf])
+    } else if extents_buf.is_empty() {
+        let mut pkt = [0u8; 26];
+        pkt[0..4].copy_from_slice(&NBD_STRUCTURED_REPLY_MAGIC.to_be_bytes());
+        pkt[4..6].copy_from_slice(&NBD_REPLY_FLAG_DONE.to_be_bytes());
+        pkt[6..8].copy_from_slice(&NBD_REPLY_TYPE_ERROR.to_be_bytes());
+        pkt[8..16].copy_from_slice(&req.cookie);
+        pkt[16..20].copy_from_slice(&6u32.to_be_bytes());
+        pkt[20..24].copy_from_slice(&nbd_errno(libc::EIO, req.flags).to_be_bytes());
+        pkt[24..26].copy_from_slice(&0u16.to_be_bytes());
+        send_slices(&[&pkt])
+    } else {
+        let body_len = 4 + extents_buf.len() * 8;
+        let mut payload = Vec::with_capacity(20 + body_len);
+        payload.extend_from_slice(&NBD_STRUCTURED_REPLY_MAGIC.to_be_bytes());
+        payload.extend_from_slice(&NBD_REPLY_FLAG_DONE.to_be_bytes());
+        payload.extend_from_slice(&NBD_REPLY_TYPE_BLOCK_STATUS.to_be_bytes());
+        payload.extend_from_slice(&req.cookie);
+        payload.extend_from_slice(&(body_len as u32).to_be_bytes());
+        payload.extend_from_slice(&BASE_ALLOCATION_ID.to_be_bytes());
+        for ext in extents_buf {
+            payload.extend_from_slice(&ext.length.to_be_bytes());
+            payload.extend_from_slice(&ext.flags.to_be_bytes());
+        }
+        send_slices(&[&payload])
+    };
+    if dead {
+        state.mark_dead();
+    }
+    dead
+}
+
+pub fn finish_request<W: Write>(
+    state: &TransmissionState,
+    writer: &mut W,
+    req: &ParsedRequest,
+    scratch: &mut [u8],
+    extents_buf: &mut Vec<Extent>,
+    shutting_down: bool,
+) -> FinishStatus {
+    let errno = match execute_request(state, req, scratch, extents_buf, shutting_down) {
+        Ok(errno) => errno,
+        Err(wait) => return FinishStatus::Wait(wait),
+    };
     if state.is_dead() {
         return FinishStatus::Done(true);
     }
