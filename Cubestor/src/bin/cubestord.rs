@@ -479,6 +479,7 @@ fn run() -> Result<i32, String> {
     } else {
         None
     };
+    observe::start_async_logger();
     let sig_read = match install_signal_handlers() {
         Ok(fd) => fd,
         Err(err) => return fail_startup(&mut notify, err),
@@ -627,7 +628,6 @@ fn run() -> Result<i32, String> {
 
     observe::info(format_args!("cubestord stopping"));
     observe::log_snapshot();
-    observe::flush_logs();
     drop(metrics_server);
     drop(control);
     server.shutdown();
@@ -796,11 +796,13 @@ fn stop_child(child: &mut Child) -> i32 {
 }
 
 fn main() {
-    match run() {
-        Ok(code) => process::exit(code),
+    let code = match run() {
+        Ok(code) => code,
         Err(msg) => {
             eprintln!("cubestord: {msg}");
-            process::exit(1);
+            1
         }
-    }
+    };
+    observe::flush_logs();
+    process::exit(code);
 }

@@ -1387,6 +1387,7 @@ impl Image {
             VerifyPolicy::Error => Err(Error::eio(message)),
             VerifyPolicy::Abort => {
                 observe::error(format_args!("{message}"));
+                observe::flush_logs();
                 std::process::abort()
             }
             VerifyPolicy::Fence => {

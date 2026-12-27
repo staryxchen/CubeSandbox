@@ -10958,3 +10958,100 @@ fn test_concurrent_cross_node_attach_reclaimable_control_burst() {
     srv.shutdown();
     ctl.shutdown();
 }
+
+/// Daemon mode (`--daemon --log-file`) must spawn the async log writer after
+/// `fork()`, write startup and shutdown logs to `--log-file`, and exit promptly
+/// on `SIGTERM` without hitting `LOG_FLUSH_TIMEOUT`.
+#[test]
+fn test_daemon_mode_writes_logs_and_shuts_down_promptly() {
+    struct PidGuard(Option<i32>);
+    impl Drop for PidGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    let env = TestEnv::new("daemon-log");
+    let files = env.root.join("files");
+    fs::create_dir_all(&files).unwrap();
+    let pidfile = env.root.join("cubestord.pid");
+    let log_file = env.root.join("cubestord.log");
+
+    let launcher = Command::new(srv_bin())
+        .args([
+            "--multi-instance",
+            "--daemon",
+            "--frontend",
+            "nbd",
+            "--listen",
+            env.listen().as_str(),
+            "--backend",
+            "local",
+            "--dir",
+            files.to_str().unwrap(),
+            "--pidfile",
+            pidfile.to_str().unwrap(),
+            "--log-file",
+            log_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemonized cubestord");
+    let (code, _, err) = wait_child(launcher, Duration::from_secs(5));
+    assert_eq!(
+        code,
+        Some(0),
+        "daemon launcher failed (code={code:?}): {err}"
+    );
+
+    let pid_text = fs::read_to_string(&pidfile).expect("read daemon pidfile");
+    let daemon_pid: i32 = pid_text
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid pid '{pid_text}': {e}"));
+    let mut guard = PidGuard(Some(daemon_pid));
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            fs::read_to_string(&log_file)
+                .map(|s| s.contains("cubestord starting"))
+                .unwrap_or(false)
+        }),
+        "daemon did not write startup log to {}: {:?}",
+        log_file.display(),
+        fs::read_to_string(&log_file)
+    );
+
+    let stop_start = Instant::now();
+    // SAFETY: Sending SIGTERM to the test-owned daemon child PID.
+    let rc = unsafe { libc::kill(daemon_pid, libc::SIGTERM) };
+    assert_eq!(rc, 0, "failed to send SIGTERM to daemon pid {daemon_pid}");
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            // SAFETY: Signal 0 checks whether the daemon process is still alive.
+            unsafe { libc::kill(daemon_pid, 0) != 0 }
+        }),
+        "daemon pid {daemon_pid} did not exit after SIGTERM"
+    );
+    let stop_elapsed = stop_start.elapsed();
+    guard.0 = None;
+
+    assert!(
+        stop_elapsed < Duration::from_millis(1500),
+        "daemon shutdown took {stop_elapsed:?}, expected prompt exit well under 2s LOG_FLUSH_TIMEOUT"
+    );
+
+    let log_content = fs::read_to_string(&log_file).expect("read daemon log file after shutdown");
+    assert!(
+        log_content.contains("cubestord stopping"),
+        "missing shutdown log in {}: {log_content}",
+        log_file.display()
+    );
+}
