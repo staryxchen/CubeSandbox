@@ -25,13 +25,17 @@ use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::stats::{self, VolumeStats};
 
 const SLOW: Duration = Duration::from_millis(100);
 const STATS_POLL_MS: i32 = 10_000;
+const LOG_CHANNEL_CAP: usize = 1024;
+const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+const LOG_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const FAILURE_LOG_CAP: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -71,7 +75,9 @@ impl fmt::Display for Level {
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 static SYSLOG: AtomicBool = AtomicBool::new(false);
 static METRICS_ON: AtomicBool = AtomicBool::new(false);
-static LOG_FILE: OnceLock<Mutex<LogFile>> = OnceLock::new();
+static LOG_FILE_OPENED: AtomicBool = AtomicBool::new(false);
+static DROPPED_LOGS: AtomicU64 = AtomicU64::new(0);
+static LOGGER: OnceLock<Option<AsyncLogger>> = OnceLock::new();
 static STATS_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn parse_level(value: &str) -> std::result::Result<Level, String> {
@@ -151,16 +157,179 @@ fn refresh_log(log: &mut LogFile) {
     }
 }
 
+enum LogCommand {
+    Line {
+        level: Level,
+        text: String,
+    },
+    SetFile(LogFile),
+    Flush(mpsc::SyncSender<()>),
+    #[cfg(test)]
+    Gate {
+        entered: mpsc::SyncSender<()>,
+        release: mpsc::Receiver<()>,
+    },
+}
+
+struct AsyncLogger {
+    tx: mpsc::SyncSender<LogCommand>,
+    dropped: &'static AtomicU64,
+}
+
+impl AsyncLogger {
+    fn spawn(
+        cap: usize,
+        dropped: &'static AtomicU64,
+        rotate_check_interval: Duration,
+    ) -> Option<Self> {
+        let (tx, rx) = mpsc::sync_channel(cap);
+        std::thread::Builder::new()
+            .name("cubestor-log".into())
+            .spawn(move || {
+                run_log_worker(rx, dropped, rotate_check_interval);
+            })
+            .ok()?;
+        Some(Self { tx, dropped })
+    }
+
+    fn try_log(&self, level: Level, text: String) {
+        if self.tx.try_send(LogCommand::Line { level, text }).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn set_file(&self, file: LogFile) -> std::result::Result<(), String> {
+        self.tx
+            .send(LogCommand::SetFile(file))
+            .map_err(|_| "log writer thread stopped".to_string())
+    }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let mut cmd = LogCommand::Flush(ack_tx);
+        loop {
+            match self.tx.try_send(cmd) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    cmd = returned;
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ack_rx.recv_timeout(remaining).is_ok()
+    }
+}
+
+fn global_logger() -> Option<&'static AsyncLogger> {
+    LOGGER
+        .get_or_init(|| {
+            AsyncLogger::spawn(LOG_CHANNEL_CAP, &DROPPED_LOGS, LOG_ROTATE_CHECK_INTERVAL)
+        })
+        .as_ref()
+}
+
+fn write_log_line(
+    log_file: &mut Option<LogFile>,
+    rotate_check_interval: Duration,
+    level: Level,
+    text: &str,
+) {
+    if let Some(ref mut file) = log_file {
+        if file.last_check.elapsed() >= rotate_check_interval {
+            refresh_log(file);
+        }
+        let _ = writeln!(file.file, "{text}");
+    } else {
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "{text}");
+    }
+    if SYSLOG.load(Ordering::Relaxed) {
+        if let Ok(c) = std::ffi::CString::new(text) {
+            // SAFETY: Format string is a static literal `c"%s"` and `c` is a valid C string.
+            unsafe {
+                libc::syslog(level.syslog(), c"%s".as_ptr(), c.as_ptr());
+            }
+        }
+    }
+}
+
+fn emit_dropped_summary(
+    log_file: &mut Option<LogFile>,
+    rotate_check_interval: Duration,
+    dropped: &AtomicU64,
+) {
+    let n = dropped.swap(0, Ordering::Relaxed);
+    if n > 0 {
+        let summary = format!("cubestord: warn: dropped {n} log messages (channel full)");
+        write_log_line(log_file, rotate_check_interval, Level::Warn, &summary);
+    }
+}
+
+fn run_log_worker(
+    rx: mpsc::Receiver<LogCommand>,
+    dropped: &'static AtomicU64,
+    rotate_check_interval: Duration,
+) {
+    let mut log_file: Option<LogFile> = None;
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            LogCommand::Line { level, text } => {
+                emit_dropped_summary(&mut log_file, rotate_check_interval, dropped);
+                write_log_line(&mut log_file, rotate_check_interval, level, &text);
+            }
+            LogCommand::SetFile(new_file) => {
+                log_file = Some(new_file);
+            }
+            LogCommand::Flush(ack) => {
+                emit_dropped_summary(&mut log_file, rotate_check_interval, dropped);
+                if let Some(ref mut file) = log_file {
+                    let _ = file.file.flush();
+                } else {
+                    let _ = io::stderr().flush();
+                }
+                let _ = ack.try_send(());
+            }
+            #[cfg(test)]
+            LogCommand::Gate { entered, release } => {
+                let _ = entered.try_send(());
+                let _ = release.recv();
+            }
+        }
+    }
+}
+
 /// Open the log and append to that descriptor until the path names a different file.
 pub fn open_log_file(path: &Path) -> std::result::Result<(), String> {
     let file = open_append(path)?;
-    LOG_FILE
-        .set(Mutex::new(LogFile {
-            path: path.to_path_buf(),
-            file,
-            last_check: std::time::Instant::now(),
-        }))
-        .map_err(|_| "log file is already open".to_string())
+    if LOG_FILE_OPENED.swap(true, Ordering::AcqRel) {
+        return Err("log file is already open".to_string());
+    }
+    let Some(logger) = global_logger() else {
+        LOG_FILE_OPENED.store(false, Ordering::Release);
+        return Err("failed to start log writer thread".to_string());
+    };
+    if let Err(err) = logger.set_file(LogFile {
+        path: path.to_path_buf(),
+        file,
+        last_check: Instant::now(),
+    }) {
+        LOG_FILE_OPENED.store(false, Ordering::Release);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Wait for the background log writer to drain queued messages (non-destructive).
+pub fn flush_logs() {
+    if let Some(Some(logger)) = LOGGER.get() {
+        let _ = logger.flush(LOG_FLUSH_TIMEOUT);
+    }
 }
 
 pub fn set_stats_path(path: PathBuf) {
@@ -180,23 +349,10 @@ pub fn log(level: Level, args: fmt::Arguments<'_>) {
         return;
     }
     let text = format!("cubestord: {level}: {args}");
-    if let Some(slot) = LOG_FILE.get() {
-        let mut log_file = slot.lock().unwrap_or_else(|err| err.into_inner());
-        if log_file.last_check.elapsed() >= std::time::Duration::from_secs(1) {
-            refresh_log(&mut log_file);
-        }
-        let _ = writeln!(log_file.file, "{text}");
+    if let Some(logger) = global_logger() {
+        logger.try_log(level, text);
     } else {
-        let mut err = io::stderr().lock();
-        let _ = writeln!(err, "{text}");
-    }
-    if SYSLOG.load(Ordering::Relaxed) {
-        if let Ok(c) = std::ffi::CString::new(text) {
-            // SAFETY: Format string is a static literal `c"%s"` and `c` is a valid C string.
-            unsafe {
-                libc::syslog(level.syslog(), c"%s".as_ptr(), c.as_ptr());
-            }
-        }
+        DROPPED_LOGS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -557,50 +713,83 @@ struct FailureLogSlot {
     suppressed: u64,
 }
 
-/// `Some(n)` means log this failure and `n` earlier copies were dropped.
-/// `None` means this copy is inside the throttle window.
-fn backend_warn_suppressed(
+fn check_failure_slot(
+    slots: &mut Vec<FailureLogSlot>,
+    cap: usize,
     export: &str,
     op: &'static str,
     errno: i32,
     interval: Duration,
+    now: Instant,
 ) -> Option<u64> {
-    const CAP: usize = 64;
-    static SLOTS: Mutex<Vec<FailureLogSlot>> = Mutex::new(Vec::new());
-    let mut slots = SLOTS.lock().unwrap_or_else(|err| err.into_inner());
+    if cap == 0 {
+        return Some(0);
+    }
     if let Some(slot) = slots
         .iter_mut()
         .find(|slot| slot.export == export && slot.op == op && slot.errno == errno)
     {
-        if slot.last.elapsed() < interval {
+        if now.saturating_duration_since(slot.last) < interval {
             slot.suppressed = slot.suppressed.saturating_add(1);
             return None;
         }
         let suppressed = slot.suppressed;
         slot.suppressed = 0;
-        slot.last = Instant::now();
+        slot.last = now;
         return Some(suppressed);
     }
-    if slots.len() >= CAP {
-        slots.clear();
+    if slots.len() >= cap {
+        slots.retain(|slot| now.saturating_duration_since(slot.last) < interval);
+        if slots.len() >= cap {
+            if let Some((oldest_idx, _)) =
+                slots.iter().enumerate().min_by_key(|(_, slot)| slot.last)
+            {
+                slots.swap_remove(oldest_idx);
+            }
+        }
     }
     slots.push(FailureLogSlot {
         export: export.to_string(),
         op,
         errno,
-        last: Instant::now(),
+        last: now,
         suppressed: 0,
     });
     Some(0)
 }
 
-fn log_backend_failure(
+/// `Some(n)` means log this failure and `n` earlier copies were dropped.
+/// `None` means this copy is inside the throttle window.
+fn backend_failure_suppressed(
+    export: &str,
+    op: &'static str,
+    errno: i32,
+    interval: Duration,
+) -> Option<u64> {
+    static SLOTS: Mutex<Vec<FailureLogSlot>> = Mutex::new(Vec::new());
+    let mut slots = SLOTS.lock().unwrap_or_else(|err| err.into_inner());
+    check_failure_slot(
+        &mut slots,
+        FAILURE_LOG_CAP,
+        export,
+        op,
+        errno,
+        interval,
+        Instant::now(),
+    )
+}
+
+fn log_backend_failure_with<F>(
     volume: &VolumeStats,
     op: BackendOp,
     offset: u64,
     len: u64,
     err: &crate::core::Error,
-) {
+    interval: Duration,
+    mut emit: F,
+) where
+    F: FnMut(Level, fmt::Arguments<'_>),
+{
     let export = volume.name.as_str();
     let level = if matches!(
         err.errno,
@@ -610,16 +799,15 @@ fn log_backend_failure(
     } else {
         Level::Warn
     };
-    let suppressed = if level == Level::Warn {
-        match backend_warn_suppressed(export, op.name(), err.errno, Duration::from_secs(1)) {
-            Some(n) => n,
-            None => return,
-        }
-    } else {
-        0
+    if !enabled(level) {
+        return;
+    }
+    let Some(suppressed) = backend_failure_suppressed(export, op.name(), err.errno, interval)
+    else {
+        return;
     };
     if suppressed == 0 {
-        log(
+        emit(
             level,
             format_args!(
                 "backend {} export {export} offset {offset} len {len} errno {}: {}",
@@ -629,7 +817,7 @@ fn log_backend_failure(
             ),
         );
     } else {
-        log(
+        emit(
             level,
             format_args!(
                 "backend {} export {export} offset {offset} len {len} errno {}: {} suppressed {suppressed}",
@@ -639,6 +827,16 @@ fn log_backend_failure(
             ),
         );
     }
+}
+
+fn log_backend_failure(
+    volume: &VolumeStats,
+    op: BackendOp,
+    offset: u64,
+    len: u64,
+    err: &crate::core::Error,
+) {
+    log_backend_failure_with(volume, op, offset, len, err, Duration::from_secs(1), log);
 }
 
 pub fn volume_opened() {
@@ -1205,14 +1403,303 @@ mod tests {
         let export = format!("throttle-{}", std::process::id());
         let interval = Duration::from_secs(60);
         assert_eq!(
-            backend_warn_suppressed(&export, "read", 9, interval),
+            backend_failure_suppressed(&export, "read", 9, interval),
             Some(0)
         );
-        assert_eq!(backend_warn_suppressed(&export, "read", 9, interval), None);
-        assert_eq!(backend_warn_suppressed(&export, "read", 9, interval), None);
         assert_eq!(
-            backend_warn_suppressed(&export, "write", 9, interval),
+            backend_failure_suppressed(&export, "read", 9, interval),
+            None
+        );
+        assert_eq!(
+            backend_failure_suppressed(&export, "read", 9, interval),
+            None
+        );
+        assert_eq!(
+            backend_failure_suppressed(&export, "write", 9, interval),
             Some(0)
         );
+    }
+
+    #[test]
+    fn info_level_backend_failures_are_throttled_and_report_suppressed() {
+        let vol = stats::volume_stats(&format!("info-throttle-{}", std::process::id()));
+        let enospc = crate::core::Error::new(libc::ENOSPC, "no space left");
+        let erofs = crate::core::Error::new(libc::EROFS, "read-only fs");
+        let interval = Duration::from_millis(30);
+        let mut emitted: Vec<(Level, String)> = Vec::new();
+        {
+            let mut record = |level: Level, args: fmt::Arguments<'_>| {
+                emitted.push((level, args.to_string()));
+            };
+            log_backend_failure_with(
+                &vol,
+                BackendOp::Write,
+                0,
+                4096,
+                &enospc,
+                interval,
+                &mut record,
+            );
+            log_backend_failure_with(
+                &vol,
+                BackendOp::Write,
+                4096,
+                4096,
+                &enospc,
+                interval,
+                &mut record,
+            );
+            log_backend_failure_with(
+                &vol,
+                BackendOp::Write,
+                8192,
+                4096,
+                &enospc,
+                interval,
+                &mut record,
+            );
+            log_backend_failure_with(
+                &vol,
+                BackendOp::Write,
+                0,
+                4096,
+                &erofs,
+                interval,
+                &mut record,
+            );
+            log_backend_failure_with(
+                &vol,
+                BackendOp::Write,
+                4096,
+                4096,
+                &erofs,
+                interval,
+                &mut record,
+            );
+        }
+
+        assert_eq!(emitted.len(), 2, "{emitted:?}");
+        assert_eq!(emitted[0].0, Level::Info);
+        assert!(emitted[0].1.contains(&format!("errno {}", libc::ENOSPC)));
+        assert!(!emitted[0].1.contains("suppressed"));
+        assert_eq!(emitted[1].0, Level::Info);
+        assert!(emitted[1].1.contains(&format!("errno {}", libc::EROFS)));
+
+        std::thread::sleep(Duration::from_millis(45));
+        log_backend_failure_with(
+            &vol,
+            BackendOp::Write,
+            12288,
+            4096,
+            &enospc,
+            interval,
+            |level, args| emitted.push((level, args.to_string())),
+        );
+        assert_eq!(emitted.len(), 3, "{emitted:?}");
+        assert_eq!(emitted[2].0, Level::Info);
+        assert!(
+            emitted[2].1.contains("suppressed 2"),
+            "expected suppressed count in: {}",
+            emitted[2].1
+        );
+    }
+
+    #[test]
+    fn failure_slot_table_evicts_expired_then_oldest_without_clearing_active() {
+        let mut slots = Vec::new();
+        let cap = 4;
+        let interval = Duration::from_secs(10);
+        let t0 = Instant::now();
+
+        // Fill table to capacity with staggered timestamps: e0 (t0), e1 (t0+1s), e2 (t0+2s), e3 (t0+3s).
+        for i in 0..cap {
+            assert_eq!(
+                check_failure_slot(
+                    &mut slots,
+                    cap,
+                    &format!("exp-{i}"),
+                    "write",
+                    libc::ENOSPC,
+                    interval,
+                    t0 + Duration::from_secs(i as u64),
+                ),
+                Some(0)
+            );
+        }
+        assert_eq!(slots.len(), cap);
+
+        // Insert exp-4 while all 4 entries are still active (at t0 + 4s):
+        // only the oldest entry (exp-0) should be evicted; exp-1..exp-3 stay throttled.
+        assert_eq!(
+            check_failure_slot(
+                &mut slots,
+                cap,
+                "exp-4",
+                "write",
+                libc::ENOSPC,
+                interval,
+                t0 + Duration::from_secs(4),
+            ),
+            Some(0)
+        );
+        assert_eq!(slots.len(), cap);
+
+        for i in 1..=4 {
+            assert_eq!(
+                check_failure_slot(
+                    &mut slots,
+                    cap,
+                    &format!("exp-{i}"),
+                    "write",
+                    libc::ENOSPC,
+                    interval,
+                    t0 + Duration::from_secs(5),
+                ),
+                None,
+                "exp-{i} should still be throttled after single-entry eviction"
+            );
+        }
+
+        // Advance past exp-1's window (t0 + 11s): exp-1 is expired (10s elapsed),
+        // while exp-2, exp-3, exp-4 are still active. Inserting exp-5 should purge
+        // expired exp-1 without evicting active exp-2..exp-4.
+        assert_eq!(
+            check_failure_slot(
+                &mut slots,
+                cap,
+                "exp-5",
+                "write",
+                libc::ENOSPC,
+                interval,
+                t0 + Duration::from_secs(11),
+            ),
+            Some(0)
+        );
+        assert_eq!(slots.len(), cap);
+        assert_eq!(
+            check_failure_slot(
+                &mut slots,
+                cap,
+                "exp-2",
+                "write",
+                libc::ENOSPC,
+                interval,
+                t0 + Duration::from_secs(11),
+            ),
+            None,
+            "exp-2 should remain active when expired exp-1 is purged"
+        );
+    }
+
+    #[test]
+    fn async_logger_drops_without_blocking_when_full_and_logs_summary() {
+        static TEST_DROPPED: AtomicU64 = AtomicU64::new(0);
+        TEST_DROPPED.store(0, Ordering::Relaxed);
+
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-async-drop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cubestord.log");
+
+        let logger = AsyncLogger::spawn(2, &TEST_DROPPED, Duration::from_secs(1)).unwrap();
+        logger
+            .set_file(LogFile {
+                path: path.clone(),
+                file: open_append(&path).unwrap(),
+                last_check: Instant::now(),
+            })
+            .unwrap();
+        assert!(logger.flush(Duration::from_secs(2)));
+
+        // Pause the worker thread deterministically using the test gate.
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        logger
+            .tx
+            .send(LogCommand::Gate {
+                entered: entered_tx,
+                release: release_rx,
+            })
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker should enter gate");
+
+        // Fill the bounded capacity-2 channel, then send 5 extra messages that must drop immediately.
+        let start = Instant::now();
+        for i in 0..7 {
+            logger.try_log(Level::Info, format!("cubestord: info: msg-{i}"));
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "try_log blocked when channel was full"
+        );
+        assert_eq!(TEST_DROPPED.load(Ordering::Relaxed), 5);
+
+        // Release worker and flush.
+        drop(release_tx);
+        assert!(logger.flush(Duration::from_secs(2)));
+        assert_eq!(TEST_DROPPED.load(Ordering::Relaxed), 0);
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("msg-0"), "{content}");
+        assert!(content.contains("msg-1"), "{content}");
+        assert!(!content.contains("msg-2"), "{content}");
+        assert!(
+            content.contains("dropped 5 log messages"),
+            "expected dropped summary in log: {content}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_logger_reopens_log_file_after_rotation() {
+        static TEST_ROTATE_DROPPED: AtomicU64 = AtomicU64::new(0);
+        TEST_ROTATE_DROPPED.store(0, Ordering::Relaxed);
+
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-async-rotate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cubestord.log");
+
+        let logger =
+            AsyncLogger::spawn(16, &TEST_ROTATE_DROPPED, Duration::from_millis(10)).unwrap();
+        logger
+            .set_file(LogFile {
+                path: path.clone(),
+                file: open_append(&path).unwrap(),
+                last_check: Instant::now(),
+            })
+            .unwrap();
+        logger.try_log(Level::Info, "cubestord: info: before-rotate".to_string());
+        assert!(logger.flush(Duration::from_secs(2)));
+
+        let rotated = dir.join("cubestord.log.1");
+        fs::rename(&path, &rotated).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        logger.try_log(Level::Info, "cubestord: info: after-rotate".to_string());
+        assert!(logger.flush(Duration::from_secs(2)));
+
+        let old = fs::read_to_string(&rotated).unwrap();
+        let new = fs::read_to_string(&path).unwrap();
+        assert!(old.contains("before-rotate"), "{old}");
+        assert!(!old.contains("after-rotate"), "{old}");
+        assert!(new.contains("after-rotate"), "{new}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

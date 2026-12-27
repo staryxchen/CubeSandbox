@@ -627,6 +627,7 @@ fn run() -> Result<i32, String> {
 
     observe::info(format_args!("cubestord stopping"));
     observe::log_snapshot();
+    observe::flush_logs();
     drop(metrics_server);
     drop(control);
     server.shutdown();
