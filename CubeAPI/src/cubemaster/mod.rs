@@ -1254,9 +1254,21 @@ pub struct ListSandboxRequest {
     pub size: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<ListFilter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_scan: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_nodes: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_filter: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_limit: Option<i32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ListFilter {
     pub label_selector: HashMap<String, String>,
 }
@@ -1282,6 +1294,22 @@ pub struct ListSandboxResponse {
     /// decide whether more nodes remain — `size` answers that.
     #[serde(default, alias = "EndIdx")]
     pub end_idx: Option<i32>,
+    /// Server-side pagination snapshot identifier returned by CubeMaster.
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+    /// Whether more matching sandboxes remain after this server-sliced page.
+    #[serde(default)]
+    pub has_more: Option<bool>,
+    /// True when CubeMaster completed the full cluster scan (or served from a
+    /// complete snapshot), so the caller does not need to walk further node windows.
+    #[serde(default)]
+    pub scan_complete: Option<bool>,
+    /// True when the cluster node count exceeded `max_nodes`.
+    #[serde(default)]
+    pub nodes_exceeded: Option<bool>,
+    /// True when the response was served from the pagination snapshot cache.
+    #[serde(default)]
+    pub snapshot_hit: Option<bool>,
 }
 
 /// Restart bookkeeping from CubeMaster `restart_status`.

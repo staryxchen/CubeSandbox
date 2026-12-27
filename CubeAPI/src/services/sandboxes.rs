@@ -16,10 +16,10 @@ use crate::{
         CreateTemplateResources, CubeEgressRule, CubeEgressRuleAction, CubeEgressRuleInject,
         CubeEgressRuleMatch, CubeHTTPGet, CubeLivenessProbe, CubeMasterClient, CubeMasterError,
         CubeNetworkConfig, CubeProbeHandler, CubeRestartStatus, CubeTCPSocket,
-        DeleteSandboxRequest, ForkSandboxRequest, ListSandboxRequest, RestartBackoffConfig,
-        SandboxAttachVolumeRequest, SandboxInfo, SandboxLogsRequest, SandboxNetworkRequest,
-        SandboxRefreshRequest, SandboxStatus, SandboxTimeoutRequest, SandboxUpdateRequest,
-        VolumeSpec,
+        DeleteSandboxRequest, ForkSandboxRequest, ListFilter, ListSandboxRequest,
+        RestartBackoffConfig, SandboxAttachVolumeRequest, SandboxInfo, SandboxLogsRequest,
+        SandboxNetworkRequest, SandboxRefreshRequest, SandboxStatus, SandboxTimeoutRequest,
+        SandboxUpdateRequest, VolumeSpec,
     },
     error::{AppError, AppResult},
     models::{
@@ -127,6 +127,12 @@ impl SandboxService {
             size: Some(limit.max(1)),
             host_id: None,
             filter: None,
+            cluster_scan: None,
+            max_nodes: None,
+            state_filter: None,
+            snapshot_id: None,
+            after_id: None,
+            page_limit: None,
         };
 
         let state_filter = parse_state_filter(state_filter)?;
@@ -189,11 +195,18 @@ impl SandboxService {
         next_token: Option<&str>,
         limit: i32,
     ) -> AppResult<SandboxListPage> {
-        let after_id = parse_sandbox_list_cursor(next_token)?;
+        let cursor = parse_sandbox_list_cursor(next_token)?;
         // Parsed before the node walk so a bad `state` or `metadata` costs no cluster sweep.
         let state_filter =
             parse_state_filter(state_filter)?.unwrap_or_else(StateFilter::listed_by_default);
         let metadata_filter = parse_metadata_filter(metadata_filter)?;
+        let pushdown_filter = metadata_filter
+            .as_ref()
+            .and_then(MetadataFilter::pushdown_selector)
+            .map(|label_selector| ListFilter { label_selector });
+        let can_server_paginate = metadata_filter.is_none() || pushdown_filter.is_some();
+        let state_filter_wire = state_filter.wire_names();
+        let page_limit = limit.max(1);
 
         let mut matching: Vec<crate::models::ListedSandbox> = Vec::new();
         // CubeMaster's own all-pages walker dedups by `sandbox_id`
@@ -213,6 +226,7 @@ impl SandboxService {
         // from a slow backend. Exceeding the budget is reported as a
         // `ServiceUnavailable` with a `Retry-After`, so it fails predictably.
         let mut nodes_covered = 0usize;
+        let mut first_round = true;
         loop {
             let req = ListSandboxRequest {
                 request_id: new_request_id(),
@@ -224,8 +238,23 @@ impl SandboxService {
                 // MasterParamsError.
                 size: Some(SANDBOX_LIST_NODE_WINDOW),
                 host_id: None,
-                filter: None,
+                filter: pushdown_filter.clone(),
+                cluster_scan: first_round.then_some(true),
+                max_nodes: first_round.then_some(SANDBOX_LIST_MAX_NODES as i32),
+                state_filter: Some(state_filter_wire.clone()),
+                snapshot_id: if first_round && can_server_paginate {
+                    cursor.as_ref().and_then(|c| c.snapshot_id.clone())
+                } else {
+                    None
+                },
+                after_id: if first_round && can_server_paginate {
+                    cursor.as_ref().map(|c| c.after_id.clone())
+                } else {
+                    None
+                },
+                page_limit: (first_round && can_server_paginate).then_some(page_limit),
             };
+            first_round = false;
 
             let resp = self
                 .cubemaster
@@ -235,10 +264,23 @@ impl SandboxService {
 
             ensure_create_result(resp.ret.ret_code, resp.ret.ret_msg)?;
 
-            // Read the two fields that decide whether the walk continues before
+            if resp.nodes_exceeded == Some(true) {
+                return Err(AppError::ServiceUnavailable {
+                    message: format!(
+                        "sandbox list spans more than {SANDBOX_LIST_MAX_NODES} nodes; \
+                         narrow the request with a metadata or state filter"
+                    ),
+                    retry_after: 30,
+                });
+            }
+
+            // Read the fields that decide whether the walk continues before
             // `sandboxes` is moved out of the response below.
             let covered_nodes = resp.size.filter(|s| *s > 0);
             let backend_cursor = resp.end_idx.filter(|e| *e > 0);
+            let scan_complete = resp.scan_complete == Some(true);
+            let server_has_more = resp.has_more;
+            let server_snapshot_id = resp.snapshot_id;
 
             matching.extend(
                 resp.sandboxes
@@ -259,6 +301,31 @@ impl SandboxService {
                         }
                     }),
             );
+
+            // Fast path: CubeMaster performed the aggregated cluster scan (or
+            // served directly from a short-TTL pagination snapshot).
+            if scan_complete {
+                if can_server_paginate {
+                    if let Some(has_more) = server_has_more {
+                        matching.sort_by(|a, b| a.sandbox_id.cmp(&b.sandbox_id));
+                        let next_token = if has_more {
+                            matching.last().map(|sb| {
+                                encode_sandbox_list_cursor_with_snapshot(
+                                    server_snapshot_id.as_deref(),
+                                    &sb.sandbox_id,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        return Ok(SandboxListPage {
+                            items: matching,
+                            next_token,
+                        });
+                    }
+                }
+                break;
+            }
 
             // Advance on the backend's own cursor, not on the window size.
             // `IndexByPage` matches `start_idx` against each node's `Index`
@@ -288,11 +355,10 @@ impl SandboxService {
             // count can advance the cursor by more than one window per round
             // without ever reporting a short window, so the loop needs a stop
             // that does not depend on `size`. Without it the request runs until
-            // `DEFAULT_ROUTE_TIMEOUT` (30 s, `routes.rs`) kills it and the
-            // client gets a generic timeout with no page and no way to tell
-            // that apart from a slow backend. Exceeding the budget is reported
-            // as a `ServiceUnavailable` with a `Retry-After`, so it fails
-            // predictably instead of as a timeout.
+            // `DEFAULT_ROUTE_TIMEOUT` (30 s, `routes.rs`) kills it and the client
+            // gets a generic timeout with no page and no way to tell that apart
+            // from a slow backend. Exceeding the budget is reported as a
+            // `ServiceUnavailable` with a `Retry-After`, so it fails predictably.
             nodes_covered = nodes_covered.saturating_add(covered_nodes.unwrap_or(0) as usize);
             if nodes_covered > SANDBOX_LIST_MAX_NODES {
                 return Err(AppError::ServiceUnavailable {
@@ -322,7 +388,7 @@ impl SandboxService {
 
         // `partition_point` finds the first sandbox strictly after the cursor
         // id, so the next page never re-serves the boundary item itself.
-        let start = match after_id.as_deref() {
+        let start = match cursor.as_ref().map(|c| c.after_id.as_str()) {
             Some(after) => matching.partition_point(|sb| sb.sandbox_id.as_str() <= after),
             None => 0,
         };
@@ -331,7 +397,7 @@ impl SandboxService {
         let page: Vec<crate::models::ListedSandbox> = matching
             .into_iter()
             .skip(start)
-            .take(limit.max(1) as usize)
+            .take(page_limit as usize)
             .collect();
 
         let next_token = match start + page.len() {
@@ -1970,6 +2036,17 @@ pub(crate) struct SandboxListPage {
 /// or foreign token be rejected instead of being read as "start over", which
 /// would silently restart pagination — the exact bug this replaces.
 const SANDBOX_LIST_CURSOR_PREFIX: &str = "sbx-after-";
+/// Prefix for a snapshot-backed cursor: `sbx-snap-<snapshot_id>-after-<sandbox_id>`.
+const SANDBOX_LIST_SNAPSHOT_CURSOR_PREFIX: &str = "sbx-snap-";
+const SANDBOX_LIST_SNAPSHOT_CURSOR_SEPARATOR: &str = "-after-";
+
+/// Decoded pagination cursor carrying an optional snapshot identifier and the
+/// keyed `sandbox_id` boundary to resume after.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedSandboxListCursor {
+    pub(crate) snapshot_id: Option<String>,
+    pub(crate) after_id: String,
+}
 
 /// Node window requested from CubeMaster per round while collecting sandboxes
 /// for v2 pagination. CubeMaster's `start_idx`/`size` window selects *nodes*
@@ -1994,19 +2071,59 @@ pub(crate) fn encode_sandbox_list_cursor(sandbox_id: &str) -> String {
     format!("{SANDBOX_LIST_CURSOR_PREFIX}{sandbox_id}")
 }
 
-/// Decode a client-supplied cursor into the `sandbox_id` it resumes after.
+/// Encode a cursor carrying both an optional server-side snapshot ID and the
+/// last seen `sandbox_id` for keyed fallback when the snapshot expires.
+pub(crate) fn encode_sandbox_list_cursor_with_snapshot(
+    snapshot_id: Option<&str>,
+    sandbox_id: &str,
+) -> String {
+    match snapshot_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(snap) => {
+            format!(
+                "{SANDBOX_LIST_SNAPSHOT_CURSOR_PREFIX}{snap}{SANDBOX_LIST_SNAPSHOT_CURSOR_SEPARATOR}{sandbox_id}"
+            )
+        }
+        None => encode_sandbox_list_cursor(sandbox_id),
+    }
+}
+
+/// Decode a client-supplied cursor into its optional `snapshot_id` and the
+/// `sandbox_id` it resumes after.
 ///
-/// An empty or whitespace-only token means "start from the beginning", matching
-/// how `nextToken=` is treated elsewhere in the API. Anything that carries the
-/// prefix but no id, or no prefix at all, is a client error rather than a
-/// silent restart.
-pub(crate) fn parse_sandbox_list_cursor(token: Option<&str>) -> AppResult<Option<String>> {
+/// Supports both snapshot-backed tokens (`sbx-snap-<snap_id>-after-<sandbox_id>`)
+/// and legacy keyed tokens (`sbx-after-<sandbox_id>`). An empty or
+/// whitespace-only token means "start from the beginning".
+pub(crate) fn parse_sandbox_list_cursor(
+    token: Option<&str>,
+) -> AppResult<Option<ParsedSandboxListCursor>> {
     let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else {
         return Ok(None);
     };
 
+    if let Some(rest) = token.strip_prefix(SANDBOX_LIST_SNAPSHOT_CURSOR_PREFIX) {
+        if let Some((snap_id, after_id)) = rest.split_once(SANDBOX_LIST_SNAPSHOT_CURSOR_SEPARATOR) {
+            if !snap_id.is_empty()
+                && !after_id.is_empty()
+                && snap_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Ok(Some(ParsedSandboxListCursor {
+                    snapshot_id: Some(snap_id.to_string()),
+                    after_id: after_id.to_string(),
+                }));
+            }
+        }
+        return Err(AppError::BadRequest(format!(
+            "nextToken is malformed: {token:?} is not a pagination cursor"
+        )));
+    }
+
     match token.strip_prefix(SANDBOX_LIST_CURSOR_PREFIX) {
-        Some(after_id) if !after_id.is_empty() => Ok(Some(after_id.to_string())),
+        Some(after_id) if !after_id.is_empty() => Ok(Some(ParsedSandboxListCursor {
+            snapshot_id: None,
+            after_id: after_id.to_string(),
+        })),
         _ => Err(AppError::BadRequest(format!(
             "nextToken is malformed: {token:?} is not a pagination cursor"
         ))),
@@ -2027,6 +2144,19 @@ impl MetadataFilter {
                 .iter()
                 .all(|(key, value)| metadata.get(key) == Some(value))
         })
+    }
+
+    /// Return a label selector safe to push down to CubeMaster/Cubelet when
+    /// the filter has a single unambiguous decoding with non-empty keys/values.
+    fn pushdown_selector(&self) -> Option<HashMap<String, String>> {
+        if self.0.len() != 1 {
+            return None;
+        }
+        let reading = &self.0[0];
+        if reading.is_empty() || reading.iter().any(|(k, v)| k.is_empty() || v.is_empty()) {
+            return None;
+        }
+        Some(reading.clone())
     }
 }
 
@@ -2116,6 +2246,23 @@ impl StateFilter {
 
     fn matches(&self, state: &SandboxState) -> bool {
         self.states.contains(state)
+    }
+
+    /// Canonical wire state names for CubeMaster `state_filter` pushdown.
+    fn wire_names(&self) -> Vec<String> {
+        let mut names = Vec::with_capacity(self.states.len());
+        for state in &self.states {
+            let name = match state {
+                SandboxState::Running => "running",
+                SandboxState::Paused => "paused",
+                SandboxState::Pausing => "pausing",
+                SandboxState::Unknown => "unknown",
+            };
+            if !names.iter().any(|existing| existing == name) {
+                names.push(name.to_string());
+            }
+        }
+        names
     }
 }
 
@@ -7729,6 +7876,185 @@ mod tests {
             other => panic!("expected a bad request, got {other:?}"),
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn list_v2_pushes_down_unambiguous_metadata_and_skips_ambiguous_metadata() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let rec = captured.clone();
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox/list",
+            post(move |Json(body): Json<Value>| {
+                let rec = rec.clone();
+                async move {
+                    rec.lock().expect("mutex").push(body);
+                    Json(serde_json::json!({
+                        "requestID": "req-list",
+                        "ret": { "ret_code": 0, "ret_msg": "ok" },
+                        "size": 1,
+                        "scan_complete": true,
+                        "has_more": false,
+                        "data": [
+                            { "sandbox_id": "sb-1", "host_id": "h", "status": 1, "template_id": "t",
+                              "labels": { "team": "alpha", "owner": "a b/c" } }
+                        ]
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        // 1. Unambiguous metadata must be pushed down in `filter.label_selector` with server pagination.
+        let page = service
+            .list_v2(Some("team=alpha"), Some("paused"), None, 25)
+            .await
+            .expect("unambiguous metadata");
+        assert!(page.items.is_empty());
+
+        // 2. Ambiguous multi-encoding metadata (`%2520`) must NOT be pushed down.
+        let page = service
+            .list_v2(Some("owner=a%2520b%2Fc"), None, None, 25)
+            .await
+            .expect("ambiguous metadata");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].sandbox_id, "sb-1");
+
+        let reqs = captured.lock().expect("mutex");
+        assert_eq!(reqs.len(), 2);
+
+        // Check request 1 (unambiguous + paused state hint).
+        assert_eq!(reqs[0]["cluster_scan"], serde_json::json!(true));
+        assert_eq!(
+            reqs[0]["filter"]["label_selector"],
+            serde_json::json!({ "team": "alpha" })
+        );
+        assert_eq!(
+            reqs[0]["state_filter"],
+            serde_json::json!(["paused", "pausing"])
+        );
+        assert_eq!(reqs[0]["page_limit"], serde_json::json!(25));
+
+        // Check request 2 (ambiguous metadata -> no filter pushdown, no server page_limit).
+        assert!(reqs[1].get("filter").is_none());
+        assert!(reqs[1].get("page_limit").is_none());
+        assert_eq!(reqs[1]["cluster_scan"], serde_json::json!(true));
+    }
+
+    #[tokio::test]
+    async fn list_v2_snapshot_cursor_roundtrip_and_legacy_cursor_compat() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let rec = captured.clone();
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox/list",
+            post(move |Json(body): Json<Value>| {
+                let rec = rec.clone();
+                async move {
+                    rec.lock().expect("mutex").push(body.clone());
+                    let after = body.get("after_id").and_then(|v| v.as_str()).unwrap_or("");
+                    match after {
+                        "" => Json(serde_json::json!({
+                            "requestID": "req-1",
+                            "ret": { "ret_code": 0, "ret_msg": "ok" },
+                            "scan_complete": true,
+                            "snapshot_id": "snap123abc",
+                            "has_more": true,
+                            "data": [
+                                { "sandbox_id": "sb-0", "host_id": "h", "status": 1, "template_id": "t" },
+                                { "sandbox_id": "sb-1", "host_id": "h", "status": 1, "template_id": "t" }
+                            ]
+                        })),
+                        "sb-1" => Json(serde_json::json!({
+                            "requestID": "req-2",
+                            "ret": { "ret_code": 0, "ret_msg": "ok" },
+                            "scan_complete": true,
+                            "snapshot_id": "snap123abc",
+                            "snapshot_hit": true,
+                            "has_more": false,
+                            "data": [
+                                { "sandbox_id": "sb-2", "host_id": "h", "status": 1, "template_id": "t" }
+                            ]
+                        })),
+                        other => panic!("unexpected after_id: {other}"),
+                    }
+                }
+            }),
+        ))
+        .await;
+
+        let p1 = service.list_v2(None, None, None, 2).await.expect("page 1");
+        let token = p1.next_token.expect("page 1 must return snapshot cursor");
+        assert_eq!(token, "sbx-snap-snap123abc-after-sb-1");
+
+        // Follow-up page with snapshot cursor forwards both snapshot_id and after_id.
+        let p2 = service
+            .list_v2(None, None, Some(&token), 2)
+            .await
+            .expect("page 2");
+        assert_eq!(p2.items.len(), 1);
+        assert_eq!(p2.items[0].sandbox_id, "sb-2");
+        assert!(p2.next_token.is_none());
+
+        // Legacy `sbx-after-<id>` cursor remains compatible and sends after_id without snapshot_id.
+        let p2_legacy = service
+            .list_v2(None, None, Some("sbx-after-sb-1"), 2)
+            .await
+            .expect("legacy cursor page 2");
+        assert_eq!(p2_legacy.items.len(), 1);
+        assert_eq!(p2_legacy.items[0].sandbox_id, "sb-2");
+
+        // Malformed snapshot cursors must return 400.
+        for bad in [
+            "sbx-snap-",
+            "sbx-snap-abc-after-",
+            "sbx-snap--after-sb-1",
+            "sbx-snap-bad!id-after-sb-1",
+        ] {
+            let err = service
+                .list_v2(None, None, Some(bad), 2)
+                .await
+                .expect_err("malformed snapshot cursor must fail");
+            assert!(
+                matches!(err, AppError::BadRequest(_)),
+                "bad token {bad}: {err:?}"
+            );
+        }
+
+        let reqs = captured.lock().expect("mutex");
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[1]["snapshot_id"], serde_json::json!("snap123abc"));
+        assert_eq!(reqs[1]["after_id"], serde_json::json!("sb-1"));
+        assert!(reqs[2].get("snapshot_id").is_none());
+        assert_eq!(reqs[2]["after_id"], serde_json::json!("sb-1"));
+    }
+
+    #[tokio::test]
+    async fn list_v2_surfaces_nodes_exceeded_as_service_unavailable() {
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox/list",
+            post(|| async {
+                Json(serde_json::json!({
+                    "requestID": "req-list",
+                    "ret": { "ret_code": 0, "ret_msg": "ok" },
+                    "scan_complete": true,
+                    "nodes_exceeded": true,
+                    "size": 10001,
+                    "data": []
+                }))
+            }),
+        ))
+        .await;
+
+        let err = service
+            .list_v2(None, None, None, 100)
+            .await
+            .expect_err("nodes_exceeded must return 503");
+        assert!(matches!(
+            err,
+            AppError::ServiceUnavailable {
+                retry_after: 30,
+                ..
+            }
+        ));
     }
 
     #[test]
