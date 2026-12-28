@@ -683,34 +683,6 @@ pub fn fallocate_keep_size(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
     }
 }
 
-/// Linux `FALLOC_FL_UNSHARE_RANGE` (kernel 4.9+, not always exported by older `libc`).
-const FALLOC_FL_UNSHARE_RANGE: libc::c_int = 0x40;
-
-/// Break reflink sharing across `[offset, offset + len)` without extending
-/// EOF, reserving private physical blocks up front so subsequent `MAP_SHARED`
-/// writes cannot fail with `SIGBUS` on `ENOSPC`.
-pub fn fallocate_unshare_keep_size(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
-    let off =
-        libc::off_t::try_from(offset).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let size =
-        libc::off_t::try_from(len).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let mode = FALLOC_FL_UNSHARE_RANGE | libc::FALLOC_FL_KEEP_SIZE;
-    loop {
-        // SAFETY: Kernel validates `fd`, `mode`, `off`, and `size`.
-        let rc = unsafe { libc::fallocate(fd, mode, off, size) };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-}
-
 /// Best-effort hole punch that never falls back to writing zeroes.
 pub fn punch_hole_best_effort(fd: RawFd, offset: u64, len: u64) {
     if len == 0 {
@@ -868,15 +840,6 @@ const SYS_COPY_FILE_RANGE: libc::c_long = 285;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const SYS_COPY_FILE_RANGE: libc::c_long = -1;
 
-#[cfg(target_arch = "x86_64")]
-const SYS_RENAMEAT2: libc::c_long = 316;
-#[cfg(target_arch = "aarch64")]
-const SYS_RENAMEAT2: libc::c_long = 276;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const SYS_RENAMEAT2: libc::c_long = -1;
-
-const RENAME_NOREPLACE: libc::c_uint = 1;
-
 /// Copy `len` bytes from `in_fd` at `offset` to the same offset of `out_fd`.
 pub fn copy_file_at(in_fd: RawFd, out_fd: RawFd, offset: u64, len: u64) -> io::Result<bool> {
     let mut in_off: libc::loff_t = offset as libc::loff_t;
@@ -938,41 +901,35 @@ pub fn copy_file_at(in_fd: RawFd, out_fd: RawFd, offset: u64, len: u64) -> io::R
 
 /// Atomically rename `old` to `new` without replacing an existing destination.
 pub fn rename_noreplace(old: &Path, new: &Path) -> io::Result<()> {
-    let cold = CString::new(old.to_string_lossy().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
-    let cnew = CString::new(new.to_string_lossy().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
+    renameat_noreplace(libc::AT_FDCWD, old, new)
+}
 
-    if SYS_RENAMEAT2 >= 0 {
-        // SAFETY: `cold` and `cnew` are valid NUL-terminated path strings.
-        let rc = unsafe {
-            libc::syscall(
-                SYS_RENAMEAT2,
-                libc::AT_FDCWD,
-                cold.as_ptr(),
-                libc::AT_FDCWD,
-                cnew.as_ptr(),
-                RENAME_NOREPLACE,
-            )
-        };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
-            return Err(err);
-        }
-    }
-
-    // SAFETY: `cnew` and `cold` are valid NUL-terminated path strings.
-    if unsafe { libc::access(cnew.as_ptr(), libc::F_OK) } == 0 {
-        return Err(io::Error::from_raw_os_error(libc::EEXIST));
-    }
+pub(crate) fn renameat_noreplace(dirfd: RawFd, old: &Path, new: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let cold = CString::new(old.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
+    let cnew = CString::new(new.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
     // SAFETY: `cold` and `cnew` are valid NUL-terminated path strings.
-    if unsafe { libc::rename(cold.as_ptr(), cnew.as_ptr()) } < 0 {
-        return Err(io::Error::last_os_error());
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            dirfd,
+            cold.as_ptr(),
+            dirfd,
+            cnew.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
     }
-    Ok(())
+    // A separate existence check and plain rename could overwrite a concurrent winner.
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS) => Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
+        _ => Err(err),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1379,9 +1336,9 @@ impl<T> BoundedQueue<T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        fallocate_keep_size, fallocate_unshare_keep_size, fdatasync_fd, fstat_fd, next_file_extent,
-        pread_full, probe_range_extents, punch_hole_best_effort, pwrite_full,
-        range_is_private_written, FileExtentKind,
+        fallocate_keep_size, fdatasync_fd, fstat_fd, next_file_extent, pread_full,
+        probe_range_extents, punch_hole_best_effort, pwrite_full, range_is_private_written,
+        FileExtentKind,
     };
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
@@ -1541,15 +1498,6 @@ mod tests {
         assert!(written.is_private_written());
         assert!(written.is_private_allocated());
         assert!(range_is_private_written(fd, 0, band));
-
-        // Unshare keep-size succeeds or returns an expected unsupported error on
-        // filesystems without reflink support.
-        if let Err(err) = fallocate_unshare_keep_size(fd, 0, band) {
-            assert!(matches!(
-                err.raw_os_error(),
-                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
-            ));
-        }
 
         let _ = std::fs::remove_file(&path);
     }
