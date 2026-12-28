@@ -682,3 +682,214 @@ fn c_str(raw: &[u8]) -> String {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     String::from_utf8_lossy(&raw[..end]).into_owned()
 }
+
+#[test]
+fn throttled_connections_fan_out_in_parallel_and_shutdown_cleanly() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Instant;
+
+    use crate::core::{Error, Extent, Result as CoreResult, Session, SessionInfo};
+    use crate::stats::VolumeStats;
+
+    struct Rendezvous {
+        target: usize,
+        state: Mutex<(usize, usize)>,
+        cvar: Condvar,
+    }
+
+    impl Rendezvous {
+        fn new(target: usize) -> Self {
+            Self {
+                target,
+                state: Mutex::new((0, 0)),
+                cvar: Condvar::new(),
+            }
+        }
+
+        fn arrive_and_wait(&self) {
+            let mut guard = self.state.lock().unwrap();
+            guard.0 += 1;
+            if guard.0 > guard.1 {
+                guard.1 = guard.0;
+            }
+            if guard.1 >= self.target {
+                self.cvar.notify_all();
+            } else {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while guard.1 < self.target {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (g, _) = self.cvar.wait_timeout(guard, rem).unwrap();
+                    guard = g;
+                }
+            }
+            guard.0 -= 1;
+        }
+
+        fn max_parallel(&self) -> usize {
+            self.state.lock().unwrap().1
+        }
+    }
+
+    struct ThrottleSession {
+        release_at: Instant,
+        attempts: AtomicUsize,
+        rendezvous: Arc<Rendezvous>,
+        stats: Arc<VolumeStats>,
+    }
+
+    impl Session for ThrottleSession {
+        fn info(&self) -> SessionInfo {
+            SessionInfo {
+                virtual_size: 8 * 1024 * 1024,
+                min_block: 512,
+                preferred_block: 4096,
+                max_block: 1024 * 1024,
+                writable: true,
+                can_flush: true,
+                can_fua: false,
+                can_zero: false,
+                can_fast_zero: false,
+                can_extents: false,
+                can_multi_conn: true,
+            }
+        }
+
+        fn volume_stats(&self) -> &VolumeStats {
+            &self.stats
+        }
+
+        fn pread(&self, buf: &mut [u8], _offset: u64, _flags: IoFlags) -> CoreResult<()> {
+            if self.attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+                let wait = self
+                    .release_at
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1));
+                return Err(Error::throttle(wait));
+            }
+            self.rendezvous.arrive_and_wait();
+            buf.fill(0xCD);
+            Ok(())
+        }
+
+        fn pwrite(&self, _buf: &[u8], _offset: u64, _flags: IoFlags) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn flush(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn flush_cache(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn write_zeroes(&self, _offset: u64, _len: u32, _flags: IoFlags) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn extents(
+            &self,
+            _offset: u64,
+            _len: u32,
+            _flags: IoFlags,
+            _out: &mut Vec<Extent>,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    struct ThrottleBackend {
+        release_at: Instant,
+        rendezvous: Arc<Rendezvous>,
+    }
+
+    impl Backend for ThrottleBackend {
+        fn name(&self) -> &'static str {
+            "throttle-test"
+        }
+
+        fn list_exports(&self) -> CoreResult<Vec<String>> {
+            Ok(vec!["disk".into()])
+        }
+
+        fn open(&self, _export_name: &str, _force_readonly: bool) -> CoreResult<Arc<dyn Session>> {
+            Ok(Arc::new(ThrottleSession {
+                release_at: self.release_at,
+                attempts: AtomicUsize::new(0),
+                rendezvous: Arc::clone(&self.rendezvous),
+                stats: crate::stats::volume_stats("nvme-fanout-test"),
+            }))
+        }
+
+        fn shutdown(&self) {}
+    }
+
+    const CONNS: usize = 4;
+    let rendezvous = Arc::new(Rendezvous::new(CONNS));
+    let release_at = Instant::now() + Duration::from_millis(120);
+    let backend = Arc::new(ThrottleBackend {
+        release_at,
+        rendezvous: Arc::clone(&rendezvous),
+    });
+
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(CONNS),
+            conn_batch: 1,
+            readonly: false,
+            io_queues: 1,
+            max_io_size: None,
+        },
+        backend,
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    let mut admins = Vec::with_capacity(CONNS);
+    let mut ios = Vec::with_capacity(CONNS);
+    for _ in 0..CONNS {
+        let admin = TcpStream::connect(addr).unwrap();
+        arm(&admin);
+        let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+        enable(&admin, 2);
+        set_feature(&admin, 3, 0x07, 1);
+
+        let io = TcpStream::connect(addr).unwrap();
+        arm(&io);
+        connect_queue(&io, &nqn, 1, cntlid, 4);
+
+        admins.push(admin);
+        ios.push(io);
+    }
+
+    let handles: Vec<_> = ios
+        .into_iter()
+        .map(|io| {
+            thread::spawn(move || {
+                let got = read_lba(&io, 10, 0, 4096);
+                assert_eq!(got.len(), 4096);
+                assert!(got.iter().all(|&b| b == 0xCD));
+                drop(io);
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    assert_eq!(
+        rendezvous.max_parallel(),
+        CONNS,
+        "all {CONNS} expired NVMe/TCP connections should execute in parallel"
+    );
+
+    drop(admins);
+    drop(server);
+}

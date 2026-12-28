@@ -16,9 +16,10 @@
 //! Shared epoll worker pool. One worker owns a connection until it has
 //! handled a batch of PDUs, then arms `EPOLLONESHOT` again.
 
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -33,6 +34,7 @@ use crate::ratelimit::DeferGuard;
 const WAKE_ID: u64 = u64::MAX;
 const TIMER_ID: u64 = u64::MAX - 1;
 const KATO_ID: u64 = u64::MAX - 2;
+const READY_ID: u64 = u64::MAX - 3;
 
 /// Low 32 bits are the slot index. High 32 bits are the slot generation
 /// (`1..u32::MAX`, so valid tokens never collide with sentinel IDs above).
@@ -75,8 +77,10 @@ pub(super) struct PoolShared {
     epfd: RawFd,
     eventfd: RawFd,
     kato_fd: RawFd,
+    ready_fd: AtomicI32,
     stop: AtomicBool,
     table: RwLock<SlotTable>,
+    ready_queue: Mutex<VecDeque<u64>>,
     conn_batch: usize,
     wheel: TimerWheel,
 }
@@ -142,7 +146,7 @@ impl WorkerPool {
             }
         };
         let mut timer_ev = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
+            events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
             u64: TIMER_ID,
         };
         // SAFETY: `epfd` and `wheel.fd()` are valid open fds and `&mut timer_ev` is valid.
@@ -175,7 +179,7 @@ impl WorkerPool {
         }
         arm_keep_alive(kato_fd);
         let mut kato_ev = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
+            events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
             u64: KATO_ID,
         };
         // SAFETY: `epfd` and `kato_fd` are valid open fds and `&mut kato_ev` is valid.
@@ -190,15 +194,47 @@ impl WorkerPool {
             }
             return Err(err);
         }
+        // SAFETY: `eventfd` takes only integer init value and flags.
+        let ready_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if ready_fd < 0 {
+            let err = io::Error::last_os_error();
+            drop(wheel);
+            // SAFETY: Closing `kato_fd`, `eventfd`, and `epfd` on init failure.
+            unsafe {
+                libc::close(kato_fd);
+                libc::close(eventfd);
+                libc::close(epfd);
+            }
+            return Err(err);
+        }
+        let mut ready_ev = libc::epoll_event {
+            events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
+            u64: READY_ID,
+        };
+        // SAFETY: `epfd` and `ready_fd` are valid open fds and `&mut ready_ev` is valid.
+        if unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, ready_fd, &mut ready_ev) } < 0 {
+            let err = io::Error::last_os_error();
+            drop(wheel);
+            // SAFETY: Closing `ready_fd`, `kato_fd`, `eventfd`, and `epfd` on init failure.
+            unsafe {
+                libc::close(ready_fd);
+                libc::close(kato_fd);
+                libc::close(eventfd);
+                libc::close(epfd);
+            }
+            return Err(err);
+        }
         let shared = Arc::new(PoolShared {
             epfd,
             eventfd,
             kato_fd,
+            ready_fd: AtomicI32::new(ready_fd),
             stop: AtomicBool::new(false),
             table: RwLock::new(SlotTable {
                 slots: Vec::with_capacity(64),
                 free_ids: Vec::new(),
             }),
+            ready_queue: Mutex::new(VecDeque::new()),
             conn_batch: conn_batch.max(1),
             wheel,
         });
@@ -235,6 +271,20 @@ impl WorkerPool {
         wake(self.shared.eventfd);
         for handle in self.threads.drain(..) {
             let _ = handle.join();
+        }
+        lock(&self.shared.ready_queue).clear();
+        let ready_fd = self.shared.ready_fd.swap(-1, Ordering::AcqRel);
+        if ready_fd >= 0 {
+            // SAFETY: Workers have exited; detach and close `ready_fd` once.
+            unsafe {
+                libc::epoll_ctl(
+                    self.shared.epfd,
+                    libc::EPOLL_CTL_DEL,
+                    ready_fd,
+                    std::ptr::null_mut(),
+                );
+                libc::close(ready_fd);
+            }
         }
     }
 }
@@ -326,6 +376,11 @@ impl PoolShared {
 
 impl Drop for PoolShared {
     fn drop(&mut self) {
+        let ready_fd = self.ready_fd.swap(-1, Ordering::AcqRel);
+        if ready_fd >= 0 {
+            // SAFETY: `ready_fd` is exclusively owned by `PoolShared` and closed once.
+            unsafe { libc::close(ready_fd) };
+        }
         if self.kato_fd >= 0 {
             // SAFETY: `self.kato_fd` is exclusively owned by `PoolShared` and closed once on drop.
             unsafe { libc::close(self.kato_fd) };
@@ -373,24 +428,31 @@ fn worker(worker_id: usize, shared: Arc<PoolShared>) {
             continue;
         }
         if event.u64 == KATO_ID {
-            let mut value = [0u8; 8];
-            // SAFETY: `shared.kato_fd` is open and `value` is an 8-byte buffer.
-            unsafe {
-                libc::read(shared.kato_fd, value.as_mut_ptr().cast(), value.len());
-            }
+            drain_fd(shared.kato_fd);
             expire_keep_alive(&shared);
+            rearm_oneshot(&shared, shared.kato_fd, KATO_ID, "kato");
             continue;
         }
         if event.u64 == TIMER_ID {
-            for token in shared.wheel.expire() {
-                let Some(conn) = lookup_conn(&shared.table, token) else {
-                    continue;
-                };
-                if !conn.try_acquire() {
-                    continue;
-                }
-                dispatch(&shared, &conn, true);
-                conn.release();
+            let due = shared.wheel.expire();
+            rearm_oneshot(&shared, shared.wheel.fd(), TIMER_ID, "timer");
+            let mut due_iter = due.into_iter();
+            if let Some(first) = due_iter.next() {
+                enqueue_ready(&shared, due_iter);
+                dispatch_ready_token(&shared, first);
+            }
+            continue;
+        }
+        if event.u64 == READY_ID {
+            let token = pop_ready(&shared);
+            rearm_oneshot(
+                &shared,
+                shared.ready_fd.load(Ordering::Acquire),
+                READY_ID,
+                "ready",
+            );
+            if let Some(token) = token {
+                dispatch_ready_token(&shared, token);
             }
             continue;
         }
@@ -683,6 +745,78 @@ fn rearm(epfd: RawFd, conn: &Conn) -> bool {
     unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_MOD, conn.fd.as_raw_fd(), &mut ev) == 0 }
 }
 
+fn rearm_oneshot(shared: &PoolShared, fd: RawFd, id: u64, label: &str) {
+    if fd < 0 || shared.stop.load(Ordering::Acquire) {
+        return;
+    }
+    let mut ev = libc::epoll_event {
+        events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
+        u64: id,
+    };
+    // SAFETY: `shared.epfd` and `fd` are open descriptors and `&mut ev` is valid.
+    if unsafe { libc::epoll_ctl(shared.epfd, libc::EPOLL_CTL_MOD, fd, &mut ev) } < 0
+        && !shared.stop.load(Ordering::Acquire)
+    {
+        let err = io::Error::last_os_error();
+        observe::warn(format_args!(
+            "nvme rearm {label} failed errno {}",
+            err.raw_os_error().unwrap_or(0)
+        ));
+    }
+}
+
+fn drain_fd(fd: RawFd) {
+    let mut value = [0u8; 8];
+    loop {
+        // SAFETY: `fd` is a valid timerfd/eventfd and `value` is an 8-byte buffer.
+        let rc = unsafe { libc::read(fd, value.as_mut_ptr().cast(), value.len()) };
+        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break;
+    }
+}
+
+fn enqueue_ready<I>(shared: &PoolShared, tokens: I)
+where
+    I: IntoIterator<Item = u64>,
+{
+    let mut iter = tokens.into_iter();
+    let Some(first) = iter.next() else {
+        return;
+    };
+    let mut queue = lock(&shared.ready_queue);
+    queue.push_back(first);
+    queue.extend(iter);
+    let ready_fd = shared.ready_fd.load(Ordering::Acquire);
+    if ready_fd >= 0 {
+        wake(ready_fd);
+    }
+}
+
+fn pop_ready(shared: &PoolShared) -> Option<u64> {
+    let mut queue = lock(&shared.ready_queue);
+    let token = queue.pop_front();
+    if queue.is_empty() {
+        let ready_fd = shared.ready_fd.load(Ordering::Acquire);
+        if ready_fd >= 0 {
+            drain_fd(ready_fd);
+        }
+    }
+    token
+}
+
+fn dispatch_ready_token(shared: &PoolShared, token: u64) {
+    let Some(conn) = lookup_conn(&shared.table, token) else {
+        return;
+    };
+    if !conn.try_acquire() {
+        return;
+    }
+    dispatch(shared, &conn, true);
+    conn.release();
+}
+
 impl Conn {
     fn try_acquire(&self) -> bool {
         let mut cur = self.refs.load(Ordering::Acquire);
@@ -827,4 +961,19 @@ fn read_table(rw: &RwLock<SlotTable>) -> RwLockReadGuard<'_, SlotTable> {
 #[inline]
 fn write_table(rw: &RwLock<SlotTable>) -> RwLockWriteGuard<'_, SlotTable> {
     rw.write().unwrap_or_else(|err| err.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_clears_ready_queue_and_closes_ready_fd() {
+        let mut pool = WorkerPool::start(2, 1).unwrap();
+        let shared = pool.hub();
+        enqueue_ready(&shared, [event_token(999, 1)]);
+        pool.shutdown();
+        assert!(lock(&shared.ready_queue).is_empty());
+        assert_eq!(shared.ready_fd.load(Ordering::Acquire), -1);
+    }
 }
