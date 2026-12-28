@@ -270,7 +270,6 @@ pub fn delete(dir: &Path, name: &str) -> Result<()> {
     }
     fs::remove_file(&path).map_err(|e| Error::from_io(&format!("unlink {name}"), e))?;
     fsync_dir(dir).map_err(|e| Error::from_io("fsync dir", e))?;
-    crate::stats::remove_volume(name);
     Ok(())
 }
 

@@ -1341,9 +1341,10 @@ mod tests {
     }
 
     #[test]
-    fn control_snapshot_formats_active_volume_and_omits_dropped_volumes() {
+    fn control_snapshot_formats_active_and_idle_volumes() {
         let active_name = format!("observe-active-{}", std::process::id());
         let closed_name = format!("observe-closed-{}", std::process::id());
+        let missing_name = format!("observe-missing-{}", std::process::id());
 
         let active = stats::volume_stats(&active_name);
         active.session_open();
@@ -1370,6 +1371,7 @@ mod tests {
 
         let closed = stats::volume_stats(&closed_name);
         closed.session_open();
+        closed.frontend_written_bytes.store(4096, Ordering::Relaxed);
         closed.session_close();
         drop(closed);
 
@@ -1409,21 +1411,39 @@ mod tests {
         let single = control_snapshot(Some(&active_name)).unwrap();
         assert_eq!(single, format!("ok\n{expected_volume}end\n"));
 
-        let err = control_snapshot(Some(&closed_name)).unwrap_err();
-        assert_eq!(err, format!("no such export {closed_name}"));
+        // Disconnected volume stays inspectable with sessions 0 and cumulative counters preserved.
+        let closed_snap = control_snapshot(Some(&closed_name)).unwrap();
+        assert!(
+            closed_snap.contains(&format!(
+                "scope export {closed_name}\nsessions 0\nopens 1\n"
+            )),
+            "{closed_snap}"
+        );
+        assert!(
+            closed_snap.contains("frontend.write.bytes 4096\n"),
+            "{closed_snap}"
+        );
+
+        let err = control_snapshot(Some(&missing_name)).unwrap_err();
+        assert_eq!(err, format!("no such export {missing_name}"));
 
         let all = control_snapshot(None).unwrap();
         assert!(all.starts_with("ok\nscope global\n"), "{all}");
         assert!(all.ends_with("end\n"), "{all}");
         assert!(all.contains(&expected_volume), "{all}");
-        assert!(!all.contains(&closed_name), "{all}");
-
-        drop(active);
-        assert_eq!(
-            control_snapshot(Some(&active_name)).unwrap_err(),
-            format!("no such export {active_name}")
+        assert!(
+            all.contains(&format!("scope export {closed_name}\n")),
+            "{all}"
         );
-        let all_after = control_snapshot(None).unwrap();
-        assert!(!all_after.contains(&active_name), "{all_after}");
+
+        active.session_close();
+        drop(active);
+        let active_after = control_snapshot(Some(&active_name)).unwrap();
+        assert!(
+            active_after.contains(&format!(
+                "scope export {active_name}\nsessions 0\nopens 7\n"
+            )),
+            "{active_after}"
+        );
     }
 }

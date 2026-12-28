@@ -16,16 +16,26 @@
 //! Per-volume counters shared by every frontend.
 //!
 //! The hot path keeps an `Arc` on the open session and only bumps atomics.
-//! The registry lock is taken when a volume name is first seen and when a
-//! control client asks for a snapshot.
+//! The registry lock is taken when a volume name is opened and when a
+//! control client asks for a snapshot. Active volumes are never evicted;
+//! disconnected (`sessions == 0`) volumes are retained in a bounded idle
+//! cache so cumulative counters remain inspectable after disconnect while
+//! bounding memory under ephemeral volume churn.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const FRONTEND_OPS: [&str; 5] = ["read", "write", "flush", "zero", "other"];
 pub const BACKEND_OPS: [&str; 5] = ["read", "write", "flush", "zero", "extents"];
 pub const LATENCY: [&str; 5] = ["lt_100us", "lt_1ms", "lt_10ms", "lt_100ms", "ge_100ms"];
+
+const MAX_IDLE_VOLUMES: usize = 1024;
+
+fn next_idle_seq() -> u64 {
+    static IDLE_SEQ: AtomicU64 = AtomicU64::new(1);
+    IDLE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 pub struct VolumeStats {
     pub name: String,
@@ -42,6 +52,7 @@ pub struct VolumeStats {
     pub frontend_written_bytes: AtomicU64,
     pub frontend_slow: AtomicU64,
     pub frontend_latency: [AtomicU64; 5],
+    idle_seq: AtomicU64,
 }
 
 impl VolumeStats {
@@ -61,6 +72,7 @@ impl VolumeStats {
             frontend_written_bytes: AtomicU64::new(0),
             frontend_slow: AtomicU64::new(0),
             frontend_latency: std::array::from_fn(|_| AtomicU64::new(0)),
+            idle_seq: AtomicU64::new(next_idle_seq()),
         }
     }
 
@@ -70,77 +82,93 @@ impl VolumeStats {
     }
 
     pub fn session_close(&self) {
-        let _ = self
+        let prev = self
             .sessions
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 Some(n.saturating_sub(1))
-            });
-    }
-}
-
-impl Drop for VolumeStats {
-    fn drop(&mut self) {
-        let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(entry) = map.get(&self.name) {
-            if entry.strong_count() == 0 {
-                map.remove(&self.name);
-            }
+            })
+            .unwrap_or(0);
+        if prev <= 1 {
+            self.idle_seq.store(next_idle_seq(), Ordering::Release);
         }
     }
 }
 
-fn registry() -> &'static Mutex<BTreeMap<String, Weak<VolumeStats>>> {
-    static REGISTRY: OnceLock<Mutex<BTreeMap<String, Weak<VolumeStats>>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+fn is_idle(stats: &Arc<VolumeStats>) -> bool {
+    stats.sessions.load(Ordering::Acquire) == 0 && Arc::strong_count(stats) == 1
+}
+
+struct StatsRegistry {
+    entries: BTreeMap<String, Arc<VolumeStats>>,
+    max_idle: usize,
+}
+
+impl StatsRegistry {
+    fn new(max_idle: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            max_idle,
+        }
+    }
+
+    fn volume_stats(&mut self, name: &str) -> Arc<VolumeStats> {
+        if let Some(stats) = self.entries.get(name) {
+            stats.idle_seq.store(next_idle_seq(), Ordering::Release);
+            return Arc::clone(stats);
+        }
+        self.evict_idle();
+        let stats = Arc::new(VolumeStats::new(name));
+        self.entries.insert(name.to_string(), Arc::clone(&stats));
+        stats
+    }
+
+    fn volumes(&self) -> Vec<Arc<VolumeStats>> {
+        self.entries.values().cloned().collect()
+    }
+
+    fn volume(&self, name: &str) -> Option<Arc<VolumeStats>> {
+        self.entries.get(name).cloned()
+    }
+
+    fn evict_idle(&mut self) {
+        if self.entries.len() <= self.max_idle {
+            return;
+        }
+        let mut idle: Vec<(u64, String)> = self
+            .entries
+            .iter()
+            .filter(|(_, stats)| is_idle(stats))
+            .map(|(name, stats)| (stats.idle_seq.load(Ordering::Acquire), name.clone()))
+            .collect();
+        if idle.len() <= self.max_idle {
+            return;
+        }
+        let to_evict = idle.len() - self.max_idle;
+        idle.select_nth_unstable_by_key(to_evict - 1, |(seq, _)| *seq);
+        for (_, name) in &idle[..to_evict] {
+            self.entries.remove(name);
+        }
+    }
+}
+
+fn registry() -> &'static Mutex<StatsRegistry> {
+    static REGISTRY: OnceLock<Mutex<StatsRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(StatsRegistry::new(MAX_IDLE_VOLUMES)))
 }
 
 pub fn volume_stats(name: &str) -> Arc<VolumeStats> {
-    let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(stats) = map.get(name).and_then(Weak::upgrade) {
-        return stats;
-    }
-    let stats = Arc::new(VolumeStats::new(name));
-    map.insert(name.to_string(), Arc::downgrade(&stats));
-    stats
+    let mut reg = registry().lock().unwrap_or_else(|err| err.into_inner());
+    reg.volume_stats(name)
 }
 
 pub fn volumes() -> Vec<Arc<VolumeStats>> {
-    let mut result = Vec::new();
-    {
-        let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
-        map.retain(|_, weak| {
-            if let Some(stats) = weak.upgrade() {
-                result.push(stats);
-                true
-            } else {
-                false
-            }
-        });
-    }
-    result
+    let reg = registry().lock().unwrap_or_else(|err| err.into_inner());
+    reg.volumes()
 }
 
 pub fn volume(name: &str) -> Option<Arc<VolumeStats>> {
-    let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
-    match map.get(name) {
-        Some(weak) => match weak.upgrade() {
-            Some(stats) => Some(stats),
-            None => {
-                map.remove(name);
-                None
-            }
-        },
-        None => None,
-    }
-}
-
-pub fn remove_volume(name: &str) {
-    let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(weak) = map.get(name) {
-        if weak.strong_count() == 0 {
-            map.remove(name);
-        }
-    }
+    let reg = registry().lock().unwrap_or_else(|err| err.into_inner());
+    reg.volume(name)
 }
 
 /// Map an NBD command number onto the frontend-neutral op slots.
@@ -166,48 +194,134 @@ mod tests {
     }
 
     #[test]
-    fn volume_is_reclaimed_when_last_arc_drops() {
-        let name = unique_name("reclaim");
-        let s1 = volume_stats(&name);
-        let s2 = volume_stats(&name);
-        assert!(Arc::ptr_eq(&s1, &s2));
-        assert!(volume(&name).is_some());
-        assert!(volumes().iter().any(|v| v.name == name));
+    fn disconnected_volume_retains_cumulative_counters_across_reconnect() {
+        let mut reg = StatsRegistry::new(4);
 
+        let s1 = reg.volume_stats("vol");
+        s1.session_open();
+        s1.frontend_ops[0].fetch_add(5, Ordering::Relaxed);
+        s1.frontend_read_bytes.fetch_add(4096, Ordering::Relaxed);
+        s1.session_close();
         drop(s1);
-        assert!(volume(&name).is_some());
 
+        // Post-disconnect inspection sees sessions == 0 with cumulative counters intact.
+        let idle = reg.volume("vol").expect("idle volume must remain cached");
+        assert_eq!(idle.sessions.load(Ordering::Relaxed), 0);
+        assert_eq!(idle.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(idle.frontend_ops[0].load(Ordering::Relaxed), 5);
+        assert_eq!(idle.frontend_read_bytes.load(Ordering::Relaxed), 4096);
+        drop(idle);
+
+        // Reconnecting reuses the same VolumeStats and increments cumulative opens.
+        let s2 = reg.volume_stats("vol");
+        s2.session_open();
+        assert_eq!(s2.sessions.load(Ordering::Relaxed), 1);
+        assert_eq!(s2.opens.load(Ordering::Relaxed), 2);
+        assert_eq!(s2.frontend_ops[0].load(Ordering::Relaxed), 5);
+        s2.session_close();
         drop(s2);
-        assert!(volume(&name).is_none());
-        assert!(!volumes().iter().any(|v| v.name == name));
-        assert!(!registry()
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .contains_key(&name));
     }
 
     #[test]
-    fn dropping_old_stats_does_not_evict_reopened_volume() {
-        let name = unique_name("reopen-race");
-        let old = volume_stats(&name);
-        let replacement = Arc::new(VolumeStats::new(&name));
-        {
-            let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
-            map.insert(name.clone(), Arc::downgrade(&replacement));
+    fn active_volumes_are_never_evicted_past_idle_cap() {
+        let mut reg = StatsRegistry::new(2);
+
+        let mut active = Vec::new();
+        for i in 0..5 {
+            let s = reg.volume_stats(&format!("active-{i}"));
+            s.session_open();
+            active.push(s);
         }
 
-        // Old stats drops after the registry entry was replaced by a new live Arc.
-        drop(old);
+        assert_eq!(reg.volumes().len(), 5);
+        for i in 0..5 {
+            assert!(reg.volume(&format!("active-{i}")).is_some());
+        }
 
-        let current = volume(&name).expect("replacement volume must remain registered");
-        assert!(Arc::ptr_eq(&current, &replacement));
-        drop(current);
-        drop(replacement);
-        assert!(volume(&name).is_none());
+        for s in active {
+            s.session_close();
+        }
     }
 
     #[test]
-    fn concurrent_reopen_and_drop_keeps_registry_consistent() {
+    fn oldest_idle_volumes_are_evicted_past_cap() {
+        let mut reg = StatsRegistry::new(2);
+
+        // Open v1 and v2 concurrently; close v2 first so v2 is the oldest idle.
+        let v1 = reg.volume_stats("v1");
+        v1.session_open();
+        let v2 = reg.volume_stats("v2");
+        v2.session_open();
+        v2.session_close();
+        drop(v2);
+        v1.session_close();
+        drop(v1);
+
+        // Open and close v3 -> now 3 idle entries (v2 oldest, then v1, then v3).
+        let v3 = reg.volume_stats("v3");
+        v3.session_open();
+        v3.session_close();
+        drop(v3);
+
+        // Opening v4 triggers eviction of oldest idle (v2), keeping v1, v3, and active v4.
+        let v4 = reg.volume_stats("v4");
+        v4.session_open();
+        assert!(
+            reg.volume("v2").is_none(),
+            "oldest idle v2 should be evicted"
+        );
+        assert!(reg.volume("v1").is_some(), "newer idle v1 should remain");
+        assert!(reg.volume("v3").is_some(), "newest idle v3 should remain");
+        assert!(reg.volume("v4").is_some(), "active v4 should remain");
+
+        // Reopening v1 refreshes its recency, so after closing v1 and v4, v3 is oldest idle.
+        let v1_reopen = reg.volume_stats("v1");
+        v1_reopen.session_open();
+        assert_eq!(v1_reopen.opens.load(Ordering::Relaxed), 2);
+        v1_reopen.session_close();
+        drop(v1_reopen);
+        v4.session_close();
+        drop(v4);
+
+        let v5 = reg.volume_stats("v5");
+        v5.session_open();
+        assert!(
+            reg.volume("v3").is_none(),
+            "oldest idle v3 should be evicted"
+        );
+        assert!(reg.volume("v1").is_some(), "refreshed v1 should remain");
+        assert!(
+            reg.volume("v4").is_some(),
+            "recently closed v4 should remain"
+        );
+        assert!(reg.volume("v5").is_some(), "active v5 should remain");
+        v5.session_close();
+    }
+
+    #[test]
+    fn zero_idle_cap_evicts_all_idle_but_keeps_active() {
+        let mut reg = StatsRegistry::new(0);
+
+        let active = reg.volume_stats("active");
+        active.session_open();
+
+        let idle = reg.volume_stats("idle");
+        idle.session_open();
+        idle.session_close();
+        drop(idle);
+
+        let next = reg.volume_stats("next");
+        next.session_open();
+        assert!(reg.volume("idle").is_none());
+        assert!(reg.volume("active").is_some());
+        assert!(reg.volume("next").is_some());
+
+        active.session_close();
+        next.session_close();
+    }
+
+    #[test]
+    fn concurrent_reopen_and_close_preserves_cumulative_opens() {
         let name = unique_name("concurrent");
         let threads: Vec<_> = (0..8)
             .map(|_| {
@@ -226,57 +340,8 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        assert!(volume(&name).is_none());
-        assert!(!registry()
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .contains_key(&name));
-    }
-
-    #[test]
-    fn remove_volume_only_removes_idle_entries() {
-        let active_name = unique_name("remove-active");
-        let active = volume_stats(&active_name);
-        remove_volume(&active_name);
-        assert!(volume(&active_name).is_some());
-        drop(active);
-
-        let stale_name = unique_name("remove-stale");
-        {
-            let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
-            map.insert(stale_name.clone(), Weak::new());
-        }
-        remove_volume(&stale_name);
-        assert!(!registry()
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .contains_key(&stale_name));
-
-        // Removing a non-existent entry is a safe no-op.
-        remove_volume(&unique_name("remove-missing"));
-    }
-
-    #[test]
-    fn volume_and_volumes_prune_dead_weak_entries() {
-        let dead_single = unique_name("dead-single");
-        let dead_list = unique_name("dead-list");
-        {
-            let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
-            map.insert(dead_single.clone(), Weak::new());
-            map.insert(dead_list.clone(), Weak::new());
-        }
-
-        assert!(volume(&dead_single).is_none());
-        assert!(!registry()
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .contains_key(&dead_single));
-
-        let active = volumes();
-        assert!(!active.iter().any(|v| v.name == dead_list));
-        assert!(!registry()
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .contains_key(&dead_list));
+        let stats = volume(&name).expect("volume should remain in idle cache");
+        assert_eq!(stats.sessions.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.opens.load(Ordering::Relaxed), 8 * 200);
     }
 }
