@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
-from cubesandbox import NEVER_TIMEOUT, CommandResult, Template
+from cubesandbox import NEVER_TIMEOUT, CommandResult, PartialWriteError, Template
 from cubesandbox._template import TemplateInfo
 from cubesandbox._commands import Commands
 from cubesandbox._config import Config
@@ -335,6 +335,31 @@ class TestCreate:
             )
         body = m.call_args.kwargs["json"]
         assert body["lifecycle"] == {"autoResume": True}
+
+    @pytest.mark.parametrize(
+        "lifecycle",
+        [
+            {"onTimeout": "pause"},  # camelCase wire name, not the SDK key
+            {"autoResume": True},
+            {"on_timeout": "pause", "auto_resum": True},  # typo
+        ],
+    )
+    def test_create_lifecycle_unknown_key_raises(self, lifecycle):
+        # Unknown keys must not be silently dropped: a camelCase or
+        # misspelled key would otherwise create the sandbox with the
+        # server-side default lifecycle instead of the requested one.
+        with pytest.raises(ValueError, match="lifecycle has unsupported keys"):
+            Sandbox.create(lifecycle=lifecycle, config=make_config())
+
+    @pytest.mark.parametrize("auto_resume", ["false", "true", 1, 0, None])
+    def test_create_lifecycle_auto_resume_must_be_bool(self, auto_resume):
+        # bool("false") is True, so coercing would silently enable
+        # auto-resume for callers passing a stringified flag.
+        with pytest.raises(ValueError, match="auto_resume must be a bool"):
+            Sandbox.create(
+                lifecycle={"on_timeout": "pause", "auto_resume": auto_resume},
+                config=make_config(),
+            )
 
 
 # ── MCP gateway (E2B-compatible ``mcp`` option) ───────────────────────────────
@@ -1662,6 +1687,37 @@ class TestExecutionModel:
         assert msg.error is True
 
 
+# ── POST /execute (ndjson stream) ─────────────────────────────────────────────
+
+class TestRunCode:
+    @pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+    def test_preserves_unicode_separators_in_ndjson(self, separator):
+        sb = make_sandbox()
+        text = f"before{separator}after"
+        event = json.dumps({"type": "stdout", "text": text}, ensure_ascii=False).encode()
+        split = event.index(separator.encode()) + 1
+        calls = []
+
+        def chunks():
+            # Split both the UTF-8 separator and the CRLF across reads.
+            yield event[:split]
+            yield event[split:] + b"\r"
+            yield b'\n{"type":"stderr","text":"warn"}\n'
+            assert calls == [text]  # callbacks must not wait for EOF
+            yield b'{"type":"result","text":"done","is_main_result":true}'
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=chunks())
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            sb._client = client
+            execution = sb.run_code("print(x)", on_stdout=lambda m: calls.append(m.text))
+
+        assert execution.logs.stdout == [text]
+        assert execution.logs.stderr == ["warn"]
+        assert execution.text == "done"
+
+
 # ── _parse_line (ndjson stream) ───────────────────────────────────────────────
 
 class TestParseStream:
@@ -2504,23 +2560,59 @@ class TestFilesystem:
 
     def test_write_files_stops_on_error(self):
         sb = make_sandbox()
-        calls = {"count": 0}
+        paths = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            calls["count"] += 1
-            path = request.url.params.get("path", "")
+            path = request.url.params["path"]
+            paths.append(path)
             if path == "/tmp/b.txt":
                 return httpx.Response(500, json={"message": "disk full"})
             return httpx.Response(200, json=[])
 
         client = httpx.Client(transport=httpx.MockTransport(handler))
         with patch.object(sb, "_build_data_client", return_value=client):
-            with pytest.raises(IOError, match="write_files failed at /tmp/b.txt"):
+            with pytest.raises(PartialWriteError, match="write_files failed at /tmp/b.txt") as exc:
                 sb.files.write_files([
                     ("/tmp/a.txt", "ok"),
                     ("/tmp/b.txt", "fail"),
                     ("/tmp/c.txt", "skip"),
                 ])
+        assert exc.value.written == 1
+        assert isinstance(exc.value.__cause__, OSError)
+        assert "disk full" in str(exc.value.__cause__)
+        assert paths == ["/tmp/a.txt", "/tmp/b.txt", "/tmp/b.txt"]
+
+    @pytest.mark.parametrize("error_type", [httpx.RemoteProtocolError, httpx.WriteTimeout])
+    @pytest.mark.parametrize("multipart", [False, True], ids=["direct", "multipart"])
+    @pytest.mark.parametrize("written", [0, 1])
+    def test_write_files_stops_on_transport_error(self, error_type, multipart, written):
+        sb = make_sandbox()
+        files = [("/a", "a"), ("/b", b"b"), ("/c", "c")]
+        failed_path = files[written][0]
+        error = error_type("upload interrupted")
+        uploads = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.params["path"]
+            content_type = request.headers["content-type"].split(";", 1)[0]
+            uploads.append((path, content_type))
+            if path != failed_path:
+                return httpx.Response(200)
+            if multipart and content_type == "application/octet-stream":
+                return httpx.Response(415)
+            raise error
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "_build_data_client", return_value=client):
+            with pytest.raises(PartialWriteError, match=failed_path) as exc:
+                sb.files.write_files(files)
+
+        assert exc.value.written == written
+        assert exc.value.__cause__ is error
+        expected = [(path, "application/octet-stream") for path, _ in files[: written + 1]]
+        if multipart:
+            expected.append((failed_path, "multipart/form-data"))
+        assert uploads == expected
 
     def test_filesystem_rpc_raises_on_error(self):
         sb = make_sandbox()

@@ -90,8 +90,10 @@ fn tcp_discovery_and_read_write() {
     );
     assert_eq!(id_ns[130], 9);
 
+    let expected_max = crate::frontend::max_io_queues_for(crate::frontend::online_cpus(), 2);
+    let expected_zero_based = 1u32.min(u32::from(expected_max.saturating_sub(1)));
     let queues = set_feature(&admin, 7, 0x07, 1);
-    assert_eq!(queues & 0xffff, 1);
+    assert_eq!(queues & 0xffff, expected_zero_based);
 
     let io = TcpStream::connect(addr).unwrap();
     arm(&io);
@@ -703,7 +705,7 @@ fn nvme_stalled_clients_do_not_starve_healthy_client() {
             threads: Some(2),
             conn_batch: 4,
             readonly: false,
-            io_queues: 8,
+            io_queues: 1,
             max_io_size: None,
         },
         std::sync::Arc::new(backend),
@@ -712,29 +714,35 @@ fn nvme_stalled_clients_do_not_starve_healthy_client() {
     let addr = server.bound_addr();
     let nqn = nqn_for_export("disk").unwrap();
 
-    // Set up controller with 5 I/O queues (4 stalled + 1 healthy) on a 2-thread pool.
-    let admin = TcpStream::connect(addr).unwrap();
-    arm(&admin);
-    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
-    enable(&admin, 2);
-    let _ = set_feature(&admin, 3, 0x07, 5);
+    // Helper to establish a controller with 1 I/O queue (fits within max_io_queues_for
+    // even on a 2-thread pool or 1-CPU host) so 4 stalled + 1 healthy I/O connections
+    // share the same 2-thread worker pool.
+    let open_io_client = |cid_base: u16| -> (TcpStream, TcpStream) {
+        let admin = TcpStream::connect(addr).unwrap();
+        arm(&admin);
+        let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, cid_base);
+        enable(&admin, cid_base + 1);
+        let _ = set_feature(&admin, cid_base + 2, 0x07, 0);
+        let io = TcpStream::connect(addr).unwrap();
+        arm(&io);
+        connect_queue(&io, &nqn, 1, cntlid, cid_base + 3);
+        (admin, io)
+    };
 
     // 2 I/O connections send only 4 bytes of an 8-byte PDU common header and stall.
+    let mut admins = Vec::new();
     let mut partial_ios = Vec::new();
-    for qid in 1..=2u16 {
-        let mut io = TcpStream::connect(addr).unwrap();
-        arm(&io);
-        connect_queue(&io, &nqn, qid, cntlid, 10 + qid);
+    for i in 0..2u16 {
+        let (admin, mut io) = open_io_client(10 + i * 10);
         io.write_all(&[wire::CAPSULE_CMD, 0, 72, 0]).unwrap();
+        admins.push(admin);
         partial_ios.push(io);
     }
 
     // 2 I/O connections stop reading responses and flood 64 KiB reads to fill send buffers.
     let mut unread_ios = Vec::new();
-    for qid in 3..=4u16 {
-        let io = TcpStream::connect(addr).unwrap();
-        arm(&io);
-        connect_queue(&io, &nqn, qid, cntlid, 20 + qid);
+    for i in 0..2u16 {
+        let (admin, io) = open_io_client(30 + i * 10);
         let rcvbuf: libc::c_int = 4096;
         unsafe {
             libc::setsockopt(
@@ -757,18 +765,17 @@ fn nvme_stalled_clients_do_not_starve_healthy_client() {
             sqe[48..52].copy_from_slice(&nlb.to_le_bytes());
             wire::send_capsule_cmd(io.as_raw_fd(), &sqe, &[]).unwrap();
         }
+        admins.push(admin);
         unread_ios.push(io);
     }
     thread::sleep(Duration::from_millis(50));
 
     // Healthy I/O queue must complete inline writes, R2T writes, and reads promptly.
     let started = Instant::now();
-    let healthy = TcpStream::connect(addr).unwrap();
-    arm(&healthy);
+    let (healthy_admin, healthy) = open_io_client(60);
     healthy
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    connect_queue(&healthy, &nqn, 5, cntlid, 30);
 
     for iter in 0..6u16 {
         let inline_data: Vec<u8> = (0..4096)
@@ -804,7 +811,8 @@ fn nvme_stalled_clients_do_not_starve_healthy_client() {
     drop(partial_ios);
     drop(unread_ios);
     drop(healthy);
-    drop(admin);
+    drop(healthy_admin);
+    drop(admins);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -929,5 +937,75 @@ fn nvme_fragmented_pdus_and_epollout_drain_preserve_data() {
     drop(io);
     drop(admin);
     server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn nvme_set_queues_caps_to_min_online_cpus_and_worker_threads() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-qcap-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let threads = 2usize;
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(threads),
+            conn_batch: 4,
+            readonly: false,
+            // Configured default is 1, while runtime cap is min(online_cpus, threads).
+            io_queues: 1,
+            max_io_size: None,
+        },
+        std::sync::Arc::new(backend),
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    let admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 2);
+
+    let expected_max =
+        crate::frontend::max_io_queues_for(crate::frontend::online_cpus(), threads) as u32;
+    // Requesting far more queues than worker threads is capped to min(online_cpus, threads).
+    let granted_hi = set_feature(&admin, 3, 0x07, 15);
+    assert_eq!((granted_hi & 0xffff) + 1, expected_max);
+    // Requesting 1 queue succeeds and is returned by Get Features.
+    let granted_lo = set_feature(&admin, 4, 0x07, 0);
+    assert_eq!(granted_lo & 0xffff, 0);
+    // Re-raise up to expected_max (exceeding cfg.io_queues=1 when online_cpus >= 2) and connect.
+    let granted_again = set_feature(&admin, 5, 0x07, expected_max - 1);
+    assert_eq!((granted_again & 0xffff) + 1, expected_max);
+
+    let mut io_conns = Vec::new();
+    for qid in 1..=(expected_max as u16) {
+        let io = TcpStream::connect(addr).unwrap();
+        arm(&io);
+        connect_queue(&io, &nqn, qid, cntlid, 10 + qid);
+        io_conns.push(io);
+    }
+    // Connecting beyond the granted queue count must fail.
+    let extra = TcpStream::connect(addr).unwrap();
+    arm(&extra);
+    wire::send_icreq(extra.as_raw_fd(), 0).unwrap();
+    assert!(matches!(
+        wire::read_pdu(extra.as_raw_fd()).unwrap(),
+        Pdu::IcResp { .. }
+    ));
+    let reply = connect_raw(&extra, &nqn, (expected_max as u16) + 1, cntlid, 99, 0);
+    assert_ne!(reply.status, 0);
+
+    drop(extra);
+    drop(io_conns);
+    drop(admin);
+    drop(server);
     let _ = fs::remove_dir_all(&root);
 }
