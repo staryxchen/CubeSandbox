@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use super::controller::{AttachedQueue, Target};
 use super::exec::{self, IoJob, Pending, Step};
-use super::wire::{self, Pdu};
+use super::wire::{self, PooledPdu};
 use crate::frontend::defer::TimerWheel;
 use crate::observe;
 use crate::ratelimit::DeferGuard;
@@ -510,7 +510,10 @@ fn process_one(shared: &PoolShared, conn: &Conn) -> IoFlow {
     };
     let pdu = {
         let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
-        match wire::read_pdu_with_max(fd, conn.target.max_transfer()) {
+        let mut recv_buf = exec::take_cached_write_buf();
+        let res = wire::read_pdu_into_with_max(fd, conn.target.max_transfer(), &mut recv_buf);
+        exec::recycle_write_buf(recv_buf);
+        match res {
             Ok(pdu) => pdu,
             Err(_) => {
                 perf_req.cancel();
@@ -522,13 +525,19 @@ fn process_one(shared: &PoolShared, conn: &Conn) -> IoFlow {
         || conn.closing.load(Ordering::Acquire)
         || (conn.queue.qid != 0 && !conn.queue.controller.alive.load(Ordering::Acquire))
     {
+        match pdu {
+            PooledPdu::Capsule { data, .. } | PooledPdu::H2c { data, .. } => {
+                exec::recycle_write_buf(data);
+            }
+            PooledPdu::Term | PooledPdu::Other => {}
+        }
         perf_req.cancel();
         return IoFlow::Dead;
     }
     let mut runtime = lock(&conn.runtime);
     let mut h2c_slot: Option<usize> = None;
     let step = match pdu {
-        Pdu::Capsule { sqe, data } => {
+        PooledPdu::Capsule { sqe, data } => {
             conn.queue.controller.note_activity();
             if sqe[0] == 0x7f || conn.queue.qid == 0 {
                 perf_req.cancel();
@@ -540,16 +549,15 @@ fn process_one(shared: &PoolShared, conn: &Conn) -> IoFlow {
                 &conn.queue.controller,
                 conn.queue.qid,
                 &sqe,
-                &data,
+                data,
                 &mut runtime.pendings,
             )
         }
-        Pdu::H2c {
+        PooledPdu::H2c {
             ttag,
             offset,
             last,
             data,
-            ..
         } => {
             conn.queue.controller.note_activity();
             perf_req.set_op(crate::perf::OpKind::Write);
@@ -565,15 +573,11 @@ fn process_one(shared: &PoolShared, conn: &Conn) -> IoFlow {
                 ttag,
                 offset,
                 last,
-                &data,
+                data,
                 &mut runtime.pendings,
             )
         }
-        Pdu::Term => {
-            perf_req.cancel();
-            return IoFlow::Dead;
-        }
-        _ => {
+        PooledPdu::Term | PooledPdu::Other => {
             perf_req.cancel();
             return IoFlow::Dead;
         }
