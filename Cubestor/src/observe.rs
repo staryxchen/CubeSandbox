@@ -904,7 +904,7 @@ fn emit_volume(out: &mut String, volume: &VolumeStats) {
         "frontend.slow",
         volume.frontend_slow.load(Ordering::Relaxed),
     );
-    emit_latency(out, "frontend.latency", &volume.frontend_latency);
+    emit_latency(out, "frontend", &volume.frontend_latency);
     for (i, name) in stats::BACKEND_OPS.iter().enumerate() {
         let _ = writeln!(
             out,
@@ -927,39 +927,35 @@ fn emit_volume(out: &mut String, volume: &VolumeStats) {
         "backend.errors",
         volume.backend_errors.load(Ordering::Relaxed),
     );
-    emit_latency(out, "backend.latency", &volume.backend_latency);
+    emit_latency(out, "backend", &volume.backend_latency);
 }
 
 fn emit_nbd_family(out: &mut String, prefix: &str, family: &Family) {
     for cmd in [0, 1, 2, 3, 5, 6, 7, 8] {
         let name = if cmd == 8 { "other" } else { nbd_op(cmd) };
-        kv(
+        let _ = writeln!(
             out,
-            &format!("{prefix}.{name}.ops"),
-            family.ops[cmd as usize].load(Ordering::Relaxed),
+            "{prefix}.{name}.ops {}",
+            family.ops[cmd as usize].load(Ordering::Relaxed)
         );
     }
-    kv(
+    let _ = writeln!(
         out,
-        &format!("{prefix}.read.bytes"),
-        family.bytes_read.load(Ordering::Relaxed),
+        "{prefix}.read.bytes {}",
+        family.bytes_read.load(Ordering::Relaxed)
     );
-    kv(
+    let _ = writeln!(
         out,
-        &format!("{prefix}.write.bytes"),
-        family.bytes_written.load(Ordering::Relaxed),
+        "{prefix}.write.bytes {}",
+        family.bytes_written.load(Ordering::Relaxed)
     );
-    kv(
+    let _ = writeln!(
         out,
-        &format!("{prefix}.errors"),
-        family.errors.load(Ordering::Relaxed),
+        "{prefix}.errors {}",
+        family.errors.load(Ordering::Relaxed)
     );
-    kv(
-        out,
-        &format!("{prefix}.slow"),
-        family.slow.load(Ordering::Relaxed),
-    );
-    emit_latency(out, &format!("{prefix}.latency"), &family.latency);
+    let _ = writeln!(out, "{prefix}.slow {}", family.slow.load(Ordering::Relaxed));
+    emit_latency(out, prefix, &family.latency);
 }
 
 fn emit_backend_family(out: &mut String, prefix: &str, family: &Family) {
@@ -970,33 +966,38 @@ fn emit_backend_family(out: &mut String, prefix: &str, family: &Family) {
         BackendOp::Zero,
         BackendOp::Extents,
     ] {
-        kv(
+        let _ = writeln!(
             out,
-            &format!("{prefix}.{}.ops", op.name()),
-            family.ops[op.index()].load(Ordering::Relaxed),
+            "{prefix}.{}.ops {}",
+            op.name(),
+            family.ops[op.index()].load(Ordering::Relaxed)
         );
     }
-    kv(
+    let _ = writeln!(
         out,
-        &format!("{prefix}.read.bytes"),
-        family.bytes_read.load(Ordering::Relaxed),
+        "{prefix}.read.bytes {}",
+        family.bytes_read.load(Ordering::Relaxed)
     );
-    kv(
+    let _ = writeln!(
         out,
-        &format!("{prefix}.write.bytes"),
-        family.bytes_written.load(Ordering::Relaxed),
+        "{prefix}.write.bytes {}",
+        family.bytes_written.load(Ordering::Relaxed)
     );
-    kv(
+    let _ = writeln!(
         out,
-        &format!("{prefix}.errors"),
-        family.errors.load(Ordering::Relaxed),
+        "{prefix}.errors {}",
+        family.errors.load(Ordering::Relaxed)
     );
-    emit_latency(out, &format!("{prefix}.latency"), &family.latency);
+    emit_latency(out, prefix, &family.latency);
 }
 
 fn emit_latency(out: &mut String, prefix: &str, buckets: &[AtomicU64; 5]) {
     for (name, cell) in stats::LATENCY.iter().zip(buckets.iter()) {
-        let _ = writeln!(out, "{prefix}.{name} {}", cell.load(Ordering::Relaxed));
+        let _ = writeln!(
+            out,
+            "{prefix}.latency.{name} {}",
+            cell.load(Ordering::Relaxed)
+        );
     }
 }
 
@@ -1430,6 +1431,28 @@ mod tests {
         let all = control_snapshot(None).unwrap();
         assert!(all.starts_with("ok\nscope global\n"), "{all}");
         assert!(all.ends_with("end\n"), "{all}");
+        for expected_key in [
+            "nbd.read.ops ",
+            "nbd.other.ops ",
+            "nbd.read.bytes ",
+            "nbd.write.bytes ",
+            "nbd.errors ",
+            "nbd.slow ",
+            "nbd.latency.lt_100us ",
+            "nbd.latency.ge_100ms ",
+            "backend.read.ops ",
+            "backend.extents.ops ",
+            "backend.read.bytes ",
+            "backend.write.bytes ",
+            "backend.errors ",
+            "backend.latency.lt_100us ",
+            "backend.latency.ge_100ms ",
+        ] {
+            assert!(
+                all.contains(expected_key),
+                "missing {expected_key} in {all}"
+            );
+        }
         assert!(all.contains(&expected_volume), "{all}");
         assert!(
             all.contains(&format!("scope export {closed_name}\n")),
