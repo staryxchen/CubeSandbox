@@ -35,12 +35,6 @@ const STATS_POLL_MS: i32 = 10_000;
 const LOG_CHANNEL_CAP: usize = 1024;
 const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const LOG_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-const LOG_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(1);
-const LOG_RATE_LIMIT_WARN: u32 = 128;
-const LOG_RATE_LIMIT_INFO: u32 = 256;
-const LOG_RATE_LIMIT_DEBUG: u32 = 256;
-const RATE_LIMIT_COUNT_BITS: u32 = 20;
-const RATE_LIMIT_COUNT_MASK: u64 = (1u64 << RATE_LIMIT_COUNT_BITS) - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -81,9 +75,8 @@ static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 static SYSLOG: AtomicBool = AtomicBool::new(false);
 static METRICS_ON: AtomicBool = AtomicBool::new(false);
 static LOG_FILE_OPENED: AtomicBool = AtomicBool::new(false);
-static SYNC_LOG_FILE: Mutex<Option<LogFile>> = Mutex::new(None);
+static SYNC_LOG: Mutex<SyncLogState> = Mutex::new(SyncLogState::new());
 static DROPPED_LOGS: AtomicU64 = AtomicU64::new(0);
-static GLOBAL_RATE_LIMITER: OnceLock<GlobalRateLimiter> = OnceLock::new();
 static LOGGER: OnceLock<Option<AsyncLogger>> = OnceLock::new();
 static STATS_PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -132,6 +125,20 @@ struct LogFile {
     path: PathBuf,
     file: File,
     last_check: std::time::Instant,
+}
+
+struct SyncLogState {
+    file: Option<LogFile>,
+    path: Option<PathBuf>,
+}
+
+impl SyncLogState {
+    const fn new() -> Self {
+        Self {
+            file: None,
+            path: None,
+        }
+    }
 }
 
 fn open_append(path: &Path) -> std::result::Result<File, String> {
@@ -287,16 +294,27 @@ impl AsyncLogger {
 /// writer thread fails), `observe::log` writes synchronously.
 pub fn start_async_logger() {
     LOGGER.get_or_init(|| {
-        let mut guard = SYNC_LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = SYNC_LOG.lock().unwrap_or_else(|e| e.into_inner());
         let logger = AsyncLogger::spawn(LOG_CHANNEL_CAP, &DROPPED_LOGS, LOG_ROTATE_CHECK_INTERVAL)?;
-        if let Some(file) = guard.take() {
+        if let Some(file) = guard.file.take() {
             if let Err(returned) = logger.set_file_or_return(file) {
-                *guard = Some(returned);
+                guard.file = Some(returned);
                 return None;
             }
         }
         Some(logger)
     });
+}
+
+fn write_syslog(level: Level, text: &str) {
+    if SYSLOG.load(Ordering::Relaxed) {
+        if let Ok(c) = std::ffi::CString::new(text) {
+            // SAFETY: Format string is a static literal `c"%s"` and `c` is a valid C string.
+            unsafe {
+                libc::syslog(level.syslog(), c"%s".as_ptr(), c.as_ptr());
+            }
+        }
+    }
 }
 
 fn write_log_line(
@@ -314,24 +332,37 @@ fn write_log_line(
         let mut err = io::stderr().lock();
         let _ = writeln!(err, "{text}");
     }
-    if SYSLOG.load(Ordering::Relaxed) {
-        if let Ok(c) = std::ffi::CString::new(text) {
-            // SAFETY: Format string is a static literal `c"%s"` and `c` is a valid C string.
-            unsafe {
-                libc::syslog(level.syslog(), c"%s".as_ptr(), c.as_ptr());
-            }
+    write_syslog(level, text);
+}
+
+fn write_sync_log_state(
+    state: &mut SyncLogState,
+    rotate_check_interval: Duration,
+    level: Level,
+    text: &str,
+) {
+    if state.file.is_some() {
+        write_log_line(&mut state.file, rotate_check_interval, level, text);
+        if let Some(ref mut file) = state.file {
+            let _ = file.file.flush();
+        }
+        return;
+    }
+    if let Some(ref path) = state.path {
+        if let Ok(mut file) = open_append(path) {
+            let _ = writeln!(file, "{text}");
+            let _ = file.flush();
+            write_syslog(level, text);
+            return;
         }
     }
+    write_log_line(&mut None, rotate_check_interval, level, text);
+    let _ = io::stderr().flush();
 }
 
 fn write_sync_log(level: Level, text: &str) {
-    let mut guard = SYNC_LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
-    write_log_line(&mut guard, LOG_ROTATE_CHECK_INTERVAL, level, text);
-    if let Some(ref mut file) = *guard {
-        let _ = file.file.flush();
-    } else {
-        let _ = io::stderr().flush();
-    }
+    let mut guard = SYNC_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    write_sync_log_state(&mut guard, LOG_ROTATE_CHECK_INTERVAL, level, text);
 }
 
 fn emit_dropped_summary(
@@ -398,8 +429,9 @@ pub fn open_log_file(path: &Path) -> std::result::Result<(), String> {
     if LOG_FILE_OPENED.swap(true, Ordering::AcqRel) {
         return Err("log file is already open".to_string());
     }
+    let path_buf = path.to_path_buf();
     let log_file = LogFile {
-        path: path.to_path_buf(),
+        path: path_buf.clone(),
         file,
         last_check: Instant::now(),
     };
@@ -408,206 +440,23 @@ pub fn open_log_file(path: &Path) -> std::result::Result<(), String> {
             LOG_FILE_OPENED.store(false, Ordering::Release);
             return Err(err);
         }
+        let mut guard = SYNC_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        guard.path = Some(path_buf);
         return Ok(());
     }
-    let mut guard = SYNC_LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(log_file);
+    let mut guard = SYNC_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    guard.path = Some(path_buf);
+    guard.file = Some(log_file);
     Ok(())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RateLimitDecision {
-    Allow { suppressed: u64 },
-    Suppress,
-}
-
-struct LevelRateLimit {
-    limit: u32,
-    /// Packed `(window_id << RATE_LIMIT_COUNT_BITS) | count`.
-    state: AtomicU64,
-    suppressed: AtomicU64,
-}
-
-impl LevelRateLimit {
-    fn new(limit: u32) -> Self {
-        Self {
-            limit: limit.min(RATE_LIMIT_COUNT_MASK as u32),
-            state: AtomicU64::new(0),
-            suppressed: AtomicU64::new(0),
-        }
-    }
-
-    fn take_suppressed(&self) -> u64 {
-        if self.suppressed.load(Ordering::Relaxed) == 0 {
-            return 0;
-        }
-        self.suppressed.swap(0, Ordering::Relaxed)
-    }
-
-    fn check(&self, window_id: u64) -> RateLimitDecision {
-        let mut cur = self.state.load(Ordering::Relaxed);
-        loop {
-            let cur_win = cur >> RATE_LIMIT_COUNT_BITS;
-            let cur_cnt = (cur & RATE_LIMIT_COUNT_MASK) as u32;
-            if window_id > cur_win {
-                if self.limit == 0 {
-                    let next = window_id << RATE_LIMIT_COUNT_BITS;
-                    let _ = self.state.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                    self.suppressed.fetch_add(1, Ordering::Relaxed);
-                    return RateLimitDecision::Suppress;
-                }
-                let next = (window_id << RATE_LIMIT_COUNT_BITS) | 1;
-                match self.state.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        return RateLimitDecision::Allow {
-                            suppressed: self.take_suppressed(),
-                        };
-                    }
-                    Err(observed) => cur = observed,
-                }
-            } else {
-                if cur_cnt >= self.limit {
-                    self.suppressed.fetch_add(1, Ordering::Relaxed);
-                    return RateLimitDecision::Suppress;
-                }
-                let next = (cur_win << RATE_LIMIT_COUNT_BITS) | ((cur_cnt + 1) as u64);
-                match self.state.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        return RateLimitDecision::Allow {
-                            suppressed: self.take_suppressed(),
-                        };
-                    }
-                    Err(observed) => cur = observed,
-                }
-            }
-        }
-    }
-}
-
-/// Lock-free process-wide per-level rate limiter for `observe::log`.
-///
-/// `Level::Error` is intentionally exempt so fatal errors (e.g. before
-/// `VerifyPolicy::Abort`) are never suppressed or starved by lower-level storms.
-struct GlobalRateLimiter {
-    window: Duration,
-    epoch: Instant,
-    warn: LevelRateLimit,
-    info: LevelRateLimit,
-    debug: LevelRateLimit,
-}
-
-impl GlobalRateLimiter {
-    fn new(
-        window: Duration,
-        epoch: Instant,
-        warn_limit: u32,
-        info_limit: u32,
-        debug_limit: u32,
-    ) -> Self {
-        Self {
-            window,
-            epoch,
-            warn: LevelRateLimit::new(warn_limit),
-            info: LevelRateLimit::new(info_limit),
-            debug: LevelRateLimit::new(debug_limit),
-        }
-    }
-
-    fn bucket(&self, level: Level) -> Option<&LevelRateLimit> {
-        match level {
-            Level::Error => None,
-            Level::Warn => Some(&self.warn),
-            Level::Info => Some(&self.info),
-            Level::Debug => Some(&self.debug),
-        }
-    }
-
-    fn check_at(&self, level: Level, now: Instant) -> RateLimitDecision {
-        let Some(bucket) = self.bucket(level) else {
-            return RateLimitDecision::Allow { suppressed: 0 };
-        };
-        let window_ns = self.window.as_nanos().max(1);
-        let window_id = (now.saturating_duration_since(self.epoch).as_nanos() / window_ns) as u64;
-        bucket.check(window_id)
-    }
-
-    fn take_suppressed(&self, level: Level) -> u64 {
-        self.bucket(level)
-            .map_or(0, LevelRateLimit::take_suppressed)
-    }
-}
-
-fn global_rate_limiter() -> &'static GlobalRateLimiter {
-    GLOBAL_RATE_LIMITER.get_or_init(|| {
-        GlobalRateLimiter::new(
-            LOG_RATE_LIMIT_WINDOW,
-            Instant::now(),
-            LOG_RATE_LIMIT_WARN,
-            LOG_RATE_LIMIT_INFO,
-            LOG_RATE_LIMIT_DEBUG,
-        )
-    })
-}
-
-fn format_rate_limit_summary(level: Level, suppressed: u64) -> String {
-    format!("cubestord: warn: rate-limited {suppressed} {level} log messages")
-}
-
-fn dispatch_log_line(level: Level, text: String) {
-    if let Some(Some(logger)) = LOGGER.get() {
-        if level == Level::Error {
-            if let Err(unsent_text) = logger.log_sync(level, text, LOG_FLUSH_TIMEOUT) {
-                write_sync_log(level, &unsent_text);
-            }
-        } else {
-            logger.try_log(level, text);
-        }
-    } else {
-        write_sync_log(level, &text);
-    }
-}
-
-fn emit_rate_limit_summaries_with(
-    limiter: &GlobalRateLimiter,
-    mut emit: impl FnMut(Level, String),
-) {
-    for level in [Level::Warn, Level::Info, Level::Debug] {
-        let suppressed = limiter.take_suppressed(level);
-        if suppressed > 0 {
-            emit(Level::Warn, format_rate_limit_summary(level, suppressed));
-        }
-    }
-}
-
-fn emit_rate_limit_summaries() {
-    if let Some(limiter) = GLOBAL_RATE_LIMITER.get() {
-        emit_rate_limit_summaries_with(limiter, dispatch_log_line);
-    }
 }
 
 /// Wait for the background log writer to drain queued messages (non-destructive).
 pub fn flush_logs() {
-    emit_rate_limit_summaries();
     if let Some(Some(logger)) = LOGGER.get() {
         let _ = logger.flush(LOG_FLUSH_TIMEOUT);
     } else {
-        let mut guard = SYNC_LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref mut file) = *guard {
+        let mut guard = SYNC_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut file) = guard.file {
             let _ = file.file.flush();
         } else {
             let _ = io::stderr().flush();
@@ -627,35 +476,39 @@ pub fn stats_poll_timeout_ms() -> i32 {
     }
 }
 
-fn log_with_limiter(
-    limiter: &GlobalRateLimiter,
-    now: Instant,
-    level: Level,
-    args: fmt::Arguments<'_>,
-    mut emit: impl FnMut(Level, String),
-) {
-    let suppressed = match limiter.check_at(level, now) {
-        RateLimitDecision::Allow { suppressed } => suppressed,
-        RateLimitDecision::Suppress => return,
-    };
-    if suppressed > 0 {
-        emit(Level::Warn, format_rate_limit_summary(level, suppressed));
-    }
-    let text = format!("cubestord: {level}: {args}");
-    emit(level, text);
-}
-
 pub fn log(level: Level, args: fmt::Arguments<'_>) {
     if !enabled(level) {
         return;
     }
-    log_with_limiter(
-        global_rate_limiter(),
-        Instant::now(),
-        level,
-        args,
-        dispatch_log_line,
-    );
+    let text = format!("cubestord: {level}: {args}");
+    if let Some(Some(logger)) = LOGGER.get() {
+        logger.try_log(level, text);
+    } else {
+        write_sync_log(level, &text);
+    }
+}
+
+/// Synchronously deliver and flush a fatal error log before aborting the process.
+///
+/// Unlike [`error`], this may block up to `LOG_FLUSH_TIMEOUT` waiting for the
+/// background writer to drain prior queued messages and flush this line, falling
+/// back to a direct synchronous write if the worker times out or is unavailable.
+/// Reserve for fatal pre-abort paths (e.g. `VerifyPolicy::Abort`) rather than
+/// hot I/O loops.
+pub fn error_sync(args: fmt::Arguments<'_>) {
+    if !enabled(Level::Error) {
+        return;
+    }
+    let text = format!("cubestord: {}: {args}", Level::Error);
+    if let Some(Some(logger)) = LOGGER.get() {
+        let fallback = text.clone();
+        match logger.log_sync(Level::Error, text, LOG_FLUSH_TIMEOUT) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => write_sync_log(Level::Error, &fallback),
+        }
+    } else {
+        write_sync_log(Level::Error, &text);
+    }
 }
 
 pub fn error(args: fmt::Arguments<'_>) {
@@ -893,7 +746,11 @@ pub fn record_nbd(
     if elapsed >= SLOW {
         METRICS.nbd.slow.fetch_add(1, Ordering::Relaxed);
         volume.frontend_slow.fetch_add(1, Ordering::Relaxed);
-        log_slow_io("nbd", export, nbd_op(cmd), offset, len, elapsed, errno);
+        warn(format_args!(
+            "slow nbd {} export {export} offset {offset} len {len} {}us errno {errno}",
+            nbd_op(cmd),
+            elapsed.as_micros()
+        ));
     } else {
         debug(format_args!(
             "nbd {} export {export} offset {offset} len {len} {}us errno {errno}",
@@ -937,7 +794,10 @@ pub fn record_frontend(
     let op_name = stats::FRONTEND_OPS[slot];
     if elapsed >= SLOW {
         volume.frontend_slow.fetch_add(1, Ordering::Relaxed);
-        log_slow_io(frontend, export, op_name, offset, len, elapsed, errno);
+        warn(format_args!(
+            "slow {frontend} {op_name} export {export} offset {offset} len {len} {}us errno {errno}",
+            elapsed.as_micros()
+        ));
     } else {
         debug(format_args!(
             "{frontend} {op_name} export {export} offset {offset} len {len} {}us errno {errno}",
@@ -1001,87 +861,28 @@ pub fn record_backend(
 }
 
 const FAILURE_LOG_CAP: usize = 256;
-const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
-struct RateLimitSlot<K> {
-    key: K,
+struct FailureLogSlot {
+    export: String,
+    op: &'static str,
+    errno: i32,
     last: Instant,
     suppressed: u64,
 }
 
-/// Generic bounded per-key rate limiter for deduplicating repetitive log events.
-///
-/// Tracks up to `cap` keys. Within `interval`, repeated events for the same key
-/// are suppressed and counted. When the table is full, expired entries are
-/// purged first; if still full, only the single oldest entry (by last-emitted
-/// timestamp) is evicted rather than clearing the entire table.
-pub struct KeyedRateLimiter<K> {
-    slots: Vec<RateLimitSlot<K>>,
+fn check_failure_slot(
+    slots: &mut Vec<FailureLogSlot>,
     cap: usize,
+    export: &str,
+    op: &'static str,
+    errno: i32,
     interval: Duration,
-}
-
-impl<K> KeyedRateLimiter<K> {
-    pub const fn new(cap: usize, interval: Duration) -> Self {
-        Self {
-            slots: Vec::new(),
-            cap,
-            interval,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
-
-    /// Check whether `key` may emit at `now`, returning `Some(suppressed)` if
-    /// allowed or `None` if suppressed within the configured window.
-    pub fn check_at(&mut self, key: K, now: Instant) -> Option<u64>
-    where
-        K: PartialEq,
+    now: Instant,
+) -> Option<u64> {
+    if let Some(slot) = slots
+        .iter_mut()
+        .find(|slot| slot.errno == errno && slot.op == op && slot.export == export)
     {
-        if let Some(slot) = self.slots.iter_mut().find(|slot| slot.key == key) {
-            return Self::update_slot(slot, self.interval, now);
-        }
-        if self.cap == 0 {
-            return Some(0);
-        }
-        self.insert_slot(key, self.interval, now)
-    }
-
-    /// Zero-allocation lookup variant of [`Self::check_at`]: matches an
-    /// existing slot via `matches` and only invokes `make_key` when inserting a
-    /// new slot.
-    pub fn check_with_at(
-        &mut self,
-        matches: impl Fn(&K) -> bool,
-        make_key: impl FnOnce() -> K,
-        now: Instant,
-    ) -> Option<u64> {
-        self.check_with_interval_at(matches, make_key, self.interval, now)
-    }
-
-    fn check_with_interval_at(
-        &mut self,
-        matches: impl Fn(&K) -> bool,
-        make_key: impl FnOnce() -> K,
-        interval: Duration,
-        now: Instant,
-    ) -> Option<u64> {
-        if let Some(slot) = self.slots.iter_mut().find(|slot| matches(&slot.key)) {
-            return Self::update_slot(slot, interval, now);
-        }
-        if self.cap == 0 {
-            return Some(0);
-        }
-        self.insert_slot(make_key(), interval, now)
-    }
-
-    fn update_slot(slot: &mut RateLimitSlot<K>, interval: Duration, now: Instant) -> Option<u64> {
         if now.saturating_duration_since(slot.last) < interval {
             slot.suppressed = slot.suppressed.saturating_add(1);
             return None;
@@ -1089,171 +890,28 @@ impl<K> KeyedRateLimiter<K> {
         let suppressed = slot.suppressed;
         slot.suppressed = 0;
         slot.last = now;
-        Some(suppressed)
+        return Some(suppressed);
     }
-
-    fn insert_slot(&mut self, key: K, interval: Duration, now: Instant) -> Option<u64> {
-        if self.slots.len() >= self.cap {
-            self.slots
-                .retain(|slot| now.saturating_duration_since(slot.last) < interval);
-            if self.slots.len() >= self.cap {
-                if let Some((oldest_idx, _)) = self
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, slot)| slot.last)
-                {
-                    self.slots.swap_remove(oldest_idx);
-                }
+    if slots.len() >= cap {
+        slots.retain(|slot| now.saturating_duration_since(slot.last) < interval);
+        if slots.len() >= cap {
+            if let Some((oldest_idx, _)) =
+                slots.iter().enumerate().min_by_key(|(_, slot)| slot.last)
+            {
+                slots.swap_remove(oldest_idx);
             }
         }
-        self.slots.push(RateLimitSlot {
-            key,
-            last: now,
-            suppressed: 0,
-        });
-        Some(0)
     }
+    slots.push(FailureLogSlot {
+        export: export.to_string(),
+        op,
+        errno,
+        last: now,
+        suppressed: 0,
+    });
+    Some(0)
 }
 
-/// Thread-safe reusable keyed rate-limited logger backed by [`KeyedRateLimiter`].
-///
-/// Can be constructed in a `static` via [`Self::new`].
-pub struct LogRateLimiter<K> {
-    inner: Mutex<KeyedRateLimiter<K>>,
-}
-
-impl<K> LogRateLimiter<K> {
-    pub const fn new(cap: usize, interval: Duration) -> Self {
-        Self {
-            inner: Mutex::new(KeyedRateLimiter::new(cap, interval)),
-        }
-    }
-
-    /// Returns `Some(suppressed)` if the event for `key` should be logged now,
-    /// or `None` if it is inside the throttle window.
-    pub fn allow(&self, key: K) -> Option<u64>
-    where
-        K: PartialEq,
-    {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.check_at(key, Instant::now())
-    }
-
-    /// Zero-allocation lookup variant of [`Self::allow`].
-    pub fn allow_with(
-        &self,
-        matches: impl Fn(&K) -> bool,
-        make_key: impl FnOnce() -> K,
-    ) -> Option<u64> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.check_with_at(matches, make_key, Instant::now())
-    }
-
-    #[cfg(test)]
-    fn allow_with_interval(
-        &self,
-        matches: impl Fn(&K) -> bool,
-        make_key: impl FnOnce() -> K,
-        interval: Duration,
-    ) -> Option<u64> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.check_with_interval_at(matches, make_key, interval, Instant::now())
-    }
-
-    /// Log `args` at `level` if allowed for `key`, appending ` suppressed {n}`
-    /// when earlier copies in the previous window were throttled.
-    pub fn log(&self, level: Level, key: K, args: fmt::Arguments<'_>)
-    where
-        K: PartialEq,
-    {
-        if !enabled(level) {
-            return;
-        }
-        let Some(suppressed) = self.allow(key) else {
-            return;
-        };
-        log_with_suppressed(level, suppressed, args);
-    }
-
-    /// Zero-allocation lookup variant of [`Self::log`].
-    pub fn log_with(
-        &self,
-        level: Level,
-        matches: impl Fn(&K) -> bool,
-        make_key: impl FnOnce() -> K,
-        args: fmt::Arguments<'_>,
-    ) {
-        if !enabled(level) {
-            return;
-        }
-        let Some(suppressed) = self.allow_with(matches, make_key) else {
-            return;
-        };
-        log_with_suppressed(level, suppressed, args);
-    }
-}
-
-fn log_with_suppressed(level: Level, suppressed: u64, args: fmt::Arguments<'_>) {
-    if suppressed == 0 {
-        log(level, args);
-    } else {
-        log(level, format_args!("{args} suppressed {suppressed}"));
-    }
-}
-
-#[derive(PartialEq, Eq)]
-struct BackendFailureKey {
-    export: String,
-    op: &'static str,
-    errno: i32,
-}
-
-#[derive(PartialEq, Eq)]
-struct VolumeOpenFailureKey {
-    export: String,
-    errno: i32,
-}
-
-#[derive(PartialEq, Eq)]
-struct SlowIoKey {
-    frontend: &'static str,
-    export: String,
-    op: &'static str,
-}
-
-static BACKEND_FAILURE_LIMITER: LogRateLimiter<BackendFailureKey> =
-    LogRateLimiter::new(FAILURE_LOG_CAP, FAILURE_LOG_INTERVAL);
-static VOLUME_OPEN_FAILURE_LIMITER: LogRateLimiter<VolumeOpenFailureKey> =
-    LogRateLimiter::new(FAILURE_LOG_CAP, FAILURE_LOG_INTERVAL);
-static SLOW_IO_LIMITER: LogRateLimiter<SlowIoKey> =
-    LogRateLimiter::new(FAILURE_LOG_CAP, FAILURE_LOG_INTERVAL);
-
-fn log_slow_io(
-    frontend: &'static str,
-    export: &str,
-    op: &'static str,
-    offset: u64,
-    len: u32,
-    elapsed: Duration,
-    errno: i32,
-) {
-    SLOW_IO_LIMITER.log_with(
-        Level::Warn,
-        |k| k.frontend == frontend && k.op == op && k.export == export,
-        || SlowIoKey {
-            frontend,
-            export: export.to_string(),
-            op,
-        },
-        format_args!(
-            "slow {frontend} {op} export {export} offset {offset} len {len} {}us errno {errno}",
-            elapsed.as_micros()
-        ),
-    );
-}
-
-#[cfg(test)]
 /// `Some(n)` means log this failure and `n` earlier copies were dropped.
 /// `None` means this copy is inside the throttle window.
 fn backend_failure_suppressed(
@@ -1262,14 +920,16 @@ fn backend_failure_suppressed(
     errno: i32,
     interval: Duration,
 ) -> Option<u64> {
-    BACKEND_FAILURE_LIMITER.allow_with_interval(
-        |k| k.errno == errno && k.op == op && k.export == export,
-        || BackendFailureKey {
-            export: export.to_string(),
-            op,
-            errno,
-        },
+    static SLOTS: Mutex<Vec<FailureLogSlot>> = Mutex::new(Vec::new());
+    let mut slots = SLOTS.lock().unwrap_or_else(|err| err.into_inner());
+    check_failure_slot(
+        &mut slots,
+        FAILURE_LOG_CAP,
+        export,
+        op,
+        errno,
         interval,
+        Instant::now(),
     )
 }
 
@@ -1293,21 +953,35 @@ fn log_backend_failure(
 ) {
     let export = volume.name.as_str();
     let level = backend_failure_level(err.errno);
-    let op_name = op.name();
-    let errno = err.errno;
-    BACKEND_FAILURE_LIMITER.log_with(
-        level,
-        |k| k.errno == errno && k.op == op_name && k.export == export,
-        || BackendFailureKey {
-            export: export.to_string(),
-            op: op_name,
-            errno,
-        },
-        format_args!(
-            "backend {op_name} export {export} offset {offset} len {len} errno {errno}: {}",
-            err.message
-        ),
-    );
+    if !enabled(level) {
+        return;
+    }
+    let Some(suppressed) =
+        backend_failure_suppressed(export, op.name(), err.errno, Duration::from_secs(1))
+    else {
+        return;
+    };
+    if suppressed == 0 {
+        log(
+            level,
+            format_args!(
+                "backend {} export {export} offset {offset} len {len} errno {}: {}",
+                op.name(),
+                err.errno,
+                err.message
+            ),
+        );
+    } else {
+        log(
+            level,
+            format_args!(
+                "backend {} export {export} offset {offset} len {len} errno {}: {} suppressed {suppressed}",
+                op.name(),
+                err.errno,
+                err.message
+            ),
+        );
+    }
 }
 
 pub fn volume_opened() {
@@ -1321,16 +995,10 @@ pub fn volume_open_failed(export: &str, err: &crate::core::Error) {
     if metrics_enabled() {
         METRICS.backend_open_errors.fetch_add(1, Ordering::Relaxed);
     }
-    let errno = err.errno;
-    VOLUME_OPEN_FAILURE_LIMITER.log_with(
-        Level::Warn,
-        |k| k.errno == errno && k.export == export,
-        || VolumeOpenFailureKey {
-            export: export.to_string(),
-            errno,
-        },
-        format_args!("open export {export} failed errno {errno}: {}", err.message),
-    );
+    warn(format_args!(
+        "open export {export} failed errno {}: {}",
+        err.errno, err.message
+    ));
 }
 
 pub fn render() -> String {
@@ -2119,6 +1787,41 @@ mod tests {
     }
 
     #[test]
+    fn sync_fallback_writes_to_log_file_after_handoff_to_async_worker() {
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-sync-fallback-post-handoff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cubestord.log");
+
+        // Simulate state after `start_async_logger()` moved `LogFile` to the worker
+        // thread, leaving `file: None` while retaining `path: Some(path)`.
+        let mut state = SyncLogState {
+            file: None,
+            path: Some(path.clone()),
+        };
+        write_sync_log_state(
+            &mut state,
+            Duration::from_secs(1),
+            Level::Error,
+            "cubestord: error: daemon-fallback-fatal",
+        );
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(
+            content.contains("daemon-fallback-fatal"),
+            "fallback did not write to configured log file: {content}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn backend_failure_levels_and_suppressed_counts() {
         for errno in [
             libc::EINVAL,
@@ -2132,17 +1835,17 @@ mod tests {
         }
         assert_eq!(backend_failure_level(libc::EIO), Level::Warn);
 
-        let mut limiter: KeyedRateLimiter<BackendFailureKey> =
-            KeyedRateLimiter::new(FAILURE_LOG_CAP, Duration::from_secs(1));
+        let mut slots = Vec::new();
+        let interval = Duration::from_secs(1);
         let t0 = Instant::now();
-        let mut hit = |export: &str, op: &'static str, errno: i32, ms: u64| {
-            limiter.check_with_at(
-                |k| k.errno == errno && k.op == op && k.export == export,
-                || BackendFailureKey {
-                    export: export.to_string(),
-                    op,
-                    errno,
-                },
+        let mut hit = |export, op, errno, ms| {
+            check_failure_slot(
+                &mut slots,
+                FAILURE_LOG_CAP,
+                export,
+                op,
+                errno,
+                interval,
                 t0 + Duration::from_millis(ms),
             )
         };
@@ -2162,15 +1865,15 @@ mod tests {
         let t0 = Instant::now();
 
         // Full of active slots: evict only the oldest (vol-a); keep vol-b..vol-d intact.
-        let mut limiter: KeyedRateLimiter<BackendFailureKey> = KeyedRateLimiter::new(3, interval);
-        let mut hit = |exp: &str, ms: u64| {
-            limiter.check_with_at(
-                |k| k.errno == libc::ENOSPC && k.op == "write" && k.export == exp,
-                || BackendFailureKey {
-                    export: exp.to_string(),
-                    op: "write",
-                    errno: libc::ENOSPC,
-                },
+        let mut slots = Vec::new();
+        let mut hit = |exp, ms| {
+            check_failure_slot(
+                &mut slots,
+                3,
+                exp,
+                "write",
+                libc::ENOSPC,
+                interval,
                 t0 + Duration::from_millis(ms),
             )
         };
@@ -2183,19 +1886,19 @@ mod tests {
         assert_eq!(hit("vol-c", 360), None);
         assert_eq!(hit("vol-d", 370), None);
         assert_eq!(hit("vol-b", 1100), Some(2));
-        assert_eq!(limiter.len(), 3);
-        assert!(!limiter.slots.iter().any(|slot| slot.key.export == "vol-a"));
+        assert_eq!(slots.len(), 3);
+        assert!(!slots.iter().any(|slot| slot.export == "vol-a"));
 
         // Expired slots are purged before evicting any active slot.
-        let mut limiter: KeyedRateLimiter<BackendFailureKey> = KeyedRateLimiter::new(3, interval);
-        let mut hit = |exp: &str, ms: u64| {
-            limiter.check_with_at(
-                |k| k.errno == libc::EIO && k.op == "read" && k.export == exp,
-                || BackendFailureKey {
-                    export: exp.to_string(),
-                    op: "read",
-                    errno: libc::EIO,
-                },
+        let mut slots = Vec::new();
+        let mut hit = |exp, ms| {
+            check_failure_slot(
+                &mut slots,
+                3,
+                exp,
+                "read",
+                libc::EIO,
+                interval,
                 t0 + Duration::from_millis(ms),
             )
         };
@@ -2206,344 +1909,8 @@ mod tests {
         assert_eq!(hit("fresh", 1100), Some(0));
         assert_eq!(hit("active", 1200), None);
         assert_eq!(hit("active", 1700), Some(2));
-        assert_eq!(limiter.len(), 2);
-        assert!(limiter.slots.iter().any(|slot| slot.key.export == "active"));
-        assert!(limiter.slots.iter().any(|slot| slot.key.export == "fresh"));
-    }
-
-    #[test]
-    fn global_rate_limiter_suppresses_excess_and_recovers_with_summary() {
-        let t0 = Instant::now();
-        let limiter = GlobalRateLimiter::new(Duration::from_secs(1), t0, 2, 3, 2);
-
-        // Window 0: Info allows 3, suppresses 2.
-        assert_eq!(
-            limiter.check_at(Level::Info, t0),
-            RateLimitDecision::Allow { suppressed: 0 }
-        );
-        assert_eq!(
-            limiter.check_at(Level::Info, t0 + Duration::from_millis(10)),
-            RateLimitDecision::Allow { suppressed: 0 }
-        );
-        assert_eq!(
-            limiter.check_at(Level::Info, t0 + Duration::from_millis(20)),
-            RateLimitDecision::Allow { suppressed: 0 }
-        );
-        assert_eq!(
-            limiter.check_at(Level::Info, t0 + Duration::from_millis(30)),
-            RateLimitDecision::Suppress
-        );
-        assert_eq!(
-            limiter.check_at(Level::Info, t0 + Duration::from_millis(40)),
-            RateLimitDecision::Suppress
-        );
-
-        // Window 1: first Info recovers and reports suppressed=2, then resets.
-        assert_eq!(
-            limiter.check_at(Level::Info, t0 + Duration::from_secs(1)),
-            RateLimitDecision::Allow { suppressed: 2 }
-        );
-        assert_eq!(
-            limiter.check_at(Level::Info, t0 + Duration::from_millis(1010)),
-            RateLimitDecision::Allow { suppressed: 0 }
-        );
-        assert_eq!(
-            limiter.check_at(Level::Info, t0 + Duration::from_millis(1020)),
-            RateLimitDecision::Allow { suppressed: 0 }
-        );
-        assert_eq!(
-            limiter.check_at(Level::Info, t0 + Duration::from_millis(1030)),
-            RateLimitDecision::Suppress
-        );
-
-        // Draining suppressed counts (as flush_logs does) reports trailing 1 and resets.
-        let mut summaries = Vec::new();
-        emit_rate_limit_summaries_with(&limiter, |lvl, line| summaries.push((lvl, line)));
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].0, Level::Warn);
-        assert!(
-            summaries[0].1.contains("rate-limited 1 info log messages"),
-            "{}",
-            summaries[0].1
-        );
-        assert_eq!(limiter.take_suppressed(Level::Info), 0);
-    }
-
-    #[test]
-    fn global_rate_limiter_isolates_levels_and_exempts_error() {
-        let t0 = Instant::now();
-        let limiter = GlobalRateLimiter::new(Duration::from_secs(1), t0, 1, 1, 1);
-
-        // Saturate Debug and Info completely.
-        assert_eq!(
-            limiter.check_at(Level::Debug, t0),
-            RateLimitDecision::Allow { suppressed: 0 }
-        );
-        for _ in 0..50 {
-            assert_eq!(
-                limiter.check_at(Level::Debug, t0),
-                RateLimitDecision::Suppress
-            );
-        }
-        assert_eq!(
-            limiter.check_at(Level::Info, t0),
-            RateLimitDecision::Allow { suppressed: 0 }
-        );
-        for _ in 0..50 {
-            assert_eq!(
-                limiter.check_at(Level::Info, t0),
-                RateLimitDecision::Suppress
-            );
-        }
-
-        // Warn is unaffected by Debug/Info storms.
-        assert_eq!(
-            limiter.check_at(Level::Warn, t0),
-            RateLimitDecision::Allow { suppressed: 0 }
-        );
-        assert_eq!(
-            limiter.check_at(Level::Warn, t0),
-            RateLimitDecision::Suppress
-        );
-
-        // Error is never rate-limited even when all other levels are saturated.
-        for _ in 0..100 {
-            assert_eq!(
-                limiter.check_at(Level::Error, t0),
-                RateLimitDecision::Allow { suppressed: 0 }
-            );
-        }
-        assert_eq!(limiter.take_suppressed(Level::Error), 0);
-        assert_eq!(limiter.take_suppressed(Level::Warn), 1);
-        assert_eq!(limiter.take_suppressed(Level::Info), 50);
-        assert_eq!(limiter.take_suppressed(Level::Debug), 50);
-    }
-
-    #[test]
-    fn global_rate_limiter_end_to_end_with_async_logger() {
-        static TEST_RL_DROPPED: AtomicU64 = AtomicU64::new(0);
-        TEST_RL_DROPPED.store(0, Ordering::Relaxed);
-
-        let dir = std::env::temp_dir().join(format!(
-            "cubestor-global-rl-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("cubestord.log");
-
-        let logger = AsyncLogger::spawn(64, &TEST_RL_DROPPED, Duration::from_secs(1)).unwrap();
-        logger
-            .set_file(LogFile {
-                path: path.clone(),
-                file: open_append(&path).unwrap(),
-                last_check: Instant::now(),
-            })
-            .unwrap();
-        assert!(logger.flush(Duration::from_secs(2)));
-
-        let t0 = Instant::now();
-        let limiter = GlobalRateLimiter::new(Duration::from_secs(1), t0, 2, 2, 2);
-        let emit = |level: Level, text: String| {
-            if level == Level::Error {
-                assert_eq!(
-                    logger.log_sync(level, text, Duration::from_secs(2)),
-                    Ok(true)
-                );
-            } else {
-                logger.try_log(level, text);
-            }
-        };
-
-        // Flood 5 Info messages in window 0: first 2 pass, next 3 suppressed.
-        for i in 0..5 {
-            log_with_limiter(
-                &limiter,
-                t0,
-                Level::Info,
-                format_args!("storm-info-{i}"),
-                &emit,
-            );
-        }
-        // Error passes synchronously even while Info is saturated.
-        log_with_limiter(
-            &limiter,
-            t0,
-            Level::Error,
-            format_args!("critical-error-during-storm"),
-            &emit,
-        );
-        // Window 1: Info recovers and emits summary before the new line.
-        log_with_limiter(
-            &limiter,
-            t0 + Duration::from_secs(1),
-            Level::Info,
-            format_args!("recovered-info"),
-            &emit,
-        );
-        // Saturate Warn in window 1, then flush summaries without a window 2 message.
-        for i in 0..4 {
-            log_with_limiter(
-                &limiter,
-                t0 + Duration::from_secs(1),
-                Level::Warn,
-                format_args!("storm-warn-{i}"),
-                &emit,
-            );
-        }
-        emit_rate_limit_summaries_with(&limiter, &emit);
-        assert!(logger.flush(Duration::from_secs(2)));
-
-        let content = fs::read_to_string(&path).unwrap();
-        assert!(content.contains("storm-info-0"), "{content}");
-        assert!(content.contains("storm-info-1"), "{content}");
-        assert!(!content.contains("storm-info-2"), "{content}");
-        assert!(content.contains("critical-error-during-storm"), "{content}");
-        assert!(
-            content.contains("rate-limited 3 info log messages"),
-            "{content}"
-        );
-        assert!(content.contains("recovered-info"), "{content}");
-        assert!(
-            content.contains("rate-limited 2 warn log messages"),
-            "{content}"
-        );
-        assert_eq!(TEST_RL_DROPPED.load(Ordering::Relaxed), 0);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn keyed_rate_limiter_generic_dedup_zero_alloc_hit_and_zero_cap() {
-        let t0 = Instant::now();
-        let mut limiter: KeyedRateLimiter<(&'static str, u32)> =
-            KeyedRateLimiter::new(2, Duration::from_secs(1));
-
-        assert_eq!(limiter.check_at(("k1", 1), t0), Some(0));
-        assert_eq!(
-            limiter.check_at(("k1", 1), t0 + Duration::from_millis(100)),
-            None
-        );
-
-        // Verify check_with_at does NOT invoke make_key on an existing key hit.
-        let mut constructed = false;
-        assert_eq!(
-            limiter.check_with_at(
-                |k| *k == ("k1", 1),
-                || {
-                    constructed = true;
-                    ("k1", 1)
-                },
-                t0 + Duration::from_millis(200),
-            ),
-            None
-        );
-        assert!(!constructed, "make_key must not be called on cache hit");
-
-        // Recovery reports 2 suppressed copies.
-        assert_eq!(
-            limiter.check_at(("k1", 1), t0 + Duration::from_secs(1)),
-            Some(2)
-        );
-        assert_eq!(limiter.len(), 1);
-        assert!(!limiter.is_empty());
-
-        // Zero-capacity limiter always allows and stores no entries.
-        let mut zero_cap: KeyedRateLimiter<u32> = KeyedRateLimiter::new(0, Duration::from_secs(1));
-        assert_eq!(zero_cap.check_at(42, t0), Some(0));
-        assert_eq!(zero_cap.check_at(42, t0), Some(0));
-        assert!(zero_cap.is_empty());
-    }
-
-    #[test]
-    fn reused_limiters_throttle_volume_open_and_slow_io_while_keeping_metrics() {
-        set_metrics_enabled(true);
-
-        // Volume open failure limiter deduplicates per (export, errno) while
-        // always incrementing backend_open_errors.
-        let export = format!("open-throttle-{}", std::process::id());
-        let err = crate::core::Error::new(libc::ENOENT, "missing");
-        let before_open_errs = METRICS.backend_open_errors.load(Ordering::Relaxed);
-        assert_eq!(
-            VOLUME_OPEN_FAILURE_LIMITER.allow_with(
-                |k| k.errno == err.errno && k.export == export,
-                || VolumeOpenFailureKey {
-                    export: export.clone(),
-                    errno: err.errno,
-                },
-            ),
-            Some(0)
-        );
-        // Subsequent volume_open_failed calls within 1s are throttled at the
-        // log layer, but still bump metrics.
-        volume_open_failed(&export, &err);
-        volume_open_failed(&export, &err);
-        assert_eq!(
-            METRICS.backend_open_errors.load(Ordering::Relaxed),
-            before_open_errs + 2
-        );
-        // Different errno is tracked independently.
-        assert_eq!(
-            VOLUME_OPEN_FAILURE_LIMITER.allow_with(
-                |k| k.errno == libc::EIO && k.export == export,
-                || VolumeOpenFailureKey {
-                    export: export.clone(),
-                    errno: libc::EIO,
-                },
-            ),
-            Some(0)
-        );
-
-        // Slow I/O limiter deduplicates per (frontend, export, op) while
-        // always incrementing slow request counters.
-        let slow_export = format!("slow-throttle-{}", std::process::id());
-        let vol = stats::volume_stats(&slow_export);
-        let before_nbd_slow = METRICS.nbd.slow.load(Ordering::Relaxed);
-        let before_vol_slow = vol.frontend_slow.load(Ordering::Relaxed);
-
-        record_nbd(vol.as_ref(), 0, 0, 4096, Duration::from_millis(150), 0);
-        assert_eq!(
-            SLOW_IO_LIMITER.allow_with(
-                |k| k.frontend == "nbd" && k.op == "read" && k.export == slow_export,
-                || SlowIoKey {
-                    frontend: "nbd",
-                    export: slow_export.clone(),
-                    op: "read",
-                },
-            ),
-            None
-        );
-        record_nbd(vol.as_ref(), 0, 4096, 4096, Duration::from_millis(200), 0);
-        record_frontend(
-            "ublk",
-            vol.as_ref(),
-            1,
-            0,
-            4096,
-            Duration::from_millis(120),
-            0,
-        );
-        assert_eq!(
-            SLOW_IO_LIMITER.allow_with(
-                |k| k.frontend == "ublk" && k.op == "write" && k.export == slow_export,
-                || SlowIoKey {
-                    frontend: "ublk",
-                    export: slow_export.clone(),
-                    op: "write",
-                },
-            ),
-            None
-        );
-        assert_eq!(
-            METRICS.nbd.slow.load(Ordering::Relaxed),
-            before_nbd_slow + 2
-        );
-        assert_eq!(
-            vol.frontend_slow.load(Ordering::Relaxed),
-            before_vol_slow + 3
-        );
+        assert_eq!(slots.len(), 2);
+        assert!(slots.iter().any(|slot| slot.export == "active"));
+        assert!(slots.iter().any(|slot| slot.export == "fresh"));
     }
 }
