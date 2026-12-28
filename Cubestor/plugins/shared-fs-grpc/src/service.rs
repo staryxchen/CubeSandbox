@@ -24,6 +24,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
 use crate::fd_reopen::{open_at, StableFd};
 
 use tonic::{Request, Response, Status};
@@ -42,15 +44,40 @@ pub const CAP_RENAME_NOREPLACE: u32 = 1 << 1;
 pub(crate) const IMPORT_PREFIX: &str = ".import.";
 const NAME_MAX: usize = 256;
 const MAX_READ_LEN: u32 = 4 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_OPEN_VOLUMES: usize = 1024;
+
+struct OpenVolume {
+    file: Arc<StableFd>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl OpenVolume {
+    #[cfg(test)]
+    fn poison(&self) -> io::Result<()> {
+        self.file.poison()
+    }
+}
 
 pub struct FsService {
     dir: Arc<StableFd>,
+    volume_slots: Arc<Semaphore>,
     next: AtomicU64,
-    volumes: RwLock<HashMap<u64, Arc<StableFd>>>,
+    volumes: RwLock<HashMap<u64, OpenVolume>>,
 }
 
 impl FsService {
+    #[cfg(test)]
     pub fn open(dir: &Path) -> io::Result<Self> {
+        Self::open_with_limit(dir, DEFAULT_MAX_OPEN_VOLUMES)
+    }
+
+    pub(crate) fn open_with_limit(dir: &Path, max_open_volumes: usize) -> io::Result<Self> {
+        if max_open_volumes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_open_volumes must be greater than 0",
+            ));
+        }
         let dir = fs::canonicalize(dir)?;
         if !dir.is_dir() {
             return Err(io::Error::new(
@@ -66,16 +93,38 @@ impl FsService {
         )?;
         Ok(Self {
             dir: Arc::new(io),
+            volume_slots: Arc::new(Semaphore::new(max_open_volumes)),
             next: AtomicU64::new(1),
             volumes: RwLock::new(HashMap::new()),
         })
+    }
+
+    fn try_acquire_slot(&self) -> Result<OwnedSemaphorePermit, Errno> {
+        Arc::clone(&self.volume_slots)
+            .try_acquire_owned()
+            .map_err(|_| errno(libc::EMFILE, "too many open volumes"))
+    }
+
+    fn insert_volume(&self, fd: StableFd, permit: OwnedSemaphorePermit) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.volumes
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(
+                id,
+                OpenVolume {
+                    file: Arc::new(fd),
+                    _permit: permit,
+                },
+            );
+        id
     }
 
     fn get_file(&self, volume: u64) -> Result<Arc<StableFd>, Errno> {
         let volumes = self.volumes.read().unwrap_or_else(|err| err.into_inner());
         volumes
             .get(&volume)
-            .cloned()
+            .map(|entry| Arc::clone(&entry.file))
             .ok_or_else(|| errno(libc::EBADF, "volume is not open"))
     }
 
@@ -185,6 +234,16 @@ impl SharedFs for FsService {
                 volume: 0,
             }));
         }
+        let permit = match self.try_acquire_slot() {
+            Ok(permit) => permit,
+            Err(err) => {
+                return Ok(Response::new(OpenVolumeResponse {
+                    errno: err.errno,
+                    message: err.message,
+                    volume: 0,
+                }));
+            }
+        };
         let dir = Arc::clone(&self.dir);
         let name = request.name;
         let writable = request.writable;
@@ -208,18 +267,11 @@ impl SharedFs for FsService {
         .await
         .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
         match opened {
-            Ok(fd) => {
-                let id = self.next.fetch_add(1, Ordering::Relaxed);
-                self.volumes
-                    .write()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .insert(id, Arc::new(fd));
-                Ok(Response::new(OpenVolumeResponse {
-                    errno: 0,
-                    message: String::new(),
-                    volume: id,
-                }))
-            }
+            Ok(fd) => Ok(Response::new(OpenVolumeResponse {
+                errno: 0,
+                message: String::new(),
+                volume: self.insert_volume(fd, permit),
+            })),
             Err(err) => Ok(Response::new(OpenVolumeResponse {
                 errno: err.errno,
                 message: err.message,
@@ -363,6 +415,10 @@ impl SharedFs for FsService {
         if !valid_name(&request.name) {
             return fail(errno(libc::EINVAL, "invalid volume name"));
         }
+        let permit = match self.try_acquire_slot() {
+            Ok(permit) => permit,
+            Err(err) => return fail(err),
+        };
         let dir = Arc::clone(&self.dir);
         let name = request.name;
         let size_bytes = request.size_bytes;
@@ -388,18 +444,11 @@ impl SharedFs for FsService {
         .await
         .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
         match created {
-            Ok(fd) => {
-                let id = self.next.fetch_add(1, Ordering::Relaxed);
-                self.volumes
-                    .write()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .insert(id, Arc::new(fd));
-                Ok(Response::new(OpenVolumeResponse {
-                    errno: 0,
-                    message: String::new(),
-                    volume: id,
-                }))
-            }
+            Ok(fd) => Ok(Response::new(OpenVolumeResponse {
+                errno: 0,
+                message: String::new(),
+                volume: self.insert_volume(fd, permit),
+            })),
             Err(err) => fail(err),
         }
     }
