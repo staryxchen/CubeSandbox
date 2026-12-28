@@ -40,15 +40,16 @@ use cubestor::backend::overlay::format::{
     crc_bytes, cubestor_block as block_index, cubestor_is_block as is_block,
     cubestor_is_cached as is_cached, data_alignment, decode_u32s, encode_u32s, format_local_flags,
     header_load, local_header_update, local_header_written, map_bytes, new_volume_uuid,
-    overlay_pair_mismatch, parse_size, patch_u32, patch_u64, set_global_flag, set_name,
-    store_crc32c, unix_time, valid_block_size, valid_export_name as valid_name, volume_image_len,
-    CacheTemplate, CubestorInfo as CubestorHeader, CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE,
-    CUBESTOR_FROM_SHARED, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN,
-    CUBESTOR_L_F_DELTA, CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY,
-    CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC,
-    CUBESTOR_MAX_BLOCK_SIZE, CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY,
-    CUBESTOR_OFF_LAST_SYNC_TIME, CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED,
-    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO, IMPORT_PREFIX,
+    overlay_pair_mismatch, overlay_pair_structural_mismatch, parse_size, patch_u32, patch_u64,
+    set_global_flag, set_name, store_crc32c, unix_time, valid_block_size,
+    valid_export_name as valid_name, volume_image_len, CacheTemplate,
+    CubestorInfo as CubestorHeader, CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE, CUBESTOR_FROM_SHARED,
+    CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN, CUBESTOR_L_F_DELTA,
+    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
+    CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC, CUBESTOR_MAX_BLOCK_SIZE,
+    CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY, CUBESTOR_OFF_LAST_SYNC_TIME,
+    CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED,
+    CUBESTOR_ZERO, IMPORT_PREFIX,
 };
 use cubestor::backend::overlay::shared::{
     read_volume_header, volume_read, volume_write, DirectoryShared, SharedStore, SharedVolume,
@@ -1654,7 +1655,6 @@ fn resize_overlay_image(
             "{name}: readonly volume cannot be resized"
         )));
     }
-    let next = local_info.grown_to(new_size)?;
     let shared_volume: Box<dyn SharedVolume> = match shared {
         SharedEnd::Directory(dir) => {
             let store = DirectoryShared::open(Path::new(dir))?;
@@ -1676,16 +1676,53 @@ fn resize_overlay_image(
             }
         })?,
     };
-    let shared_info = read_volume_header(shared_volume.as_ref())?;
     shared_volume
         .lock_exclusive(false)
         .map_err(|e| context(e, format!("flock shared {name}")))?;
-    if let Some(field) = overlay_pair_mismatch(&local_info, &shared_info) {
+    let shared_info = read_volume_header(shared_volume.as_ref())?;
+    if let Some(field) = overlay_pair_structural_mismatch(&local_info, &shared_info) {
         return Err(Error::eio(format!(
             "{name}: local and shared metadata field {field} differs"
         ))
         .with_code(ErrorCode::MetadataMismatch));
     }
+    let next = if local_info.virtual_size == shared_info.virtual_size
+        && local_info.chunk_count == shared_info.chunk_count
+    {
+        local_info.grown_to(new_size)?
+    } else {
+        if local_info.virtual_size == shared_info.virtual_size {
+            return Err(Error::eio(format!(
+                "{name}: local and shared metadata field chunk_count differs"
+            ))
+            .with_code(ErrorCode::MetadataMismatch));
+        }
+        let (smaller, larger) = if local_info.virtual_size < shared_info.virtual_size {
+            (&local_info, &shared_info)
+        } else {
+            (&shared_info, &local_info)
+        };
+        let advanced = smaller.grown_to(larger.virtual_size).map_err(|_| {
+            Error::eio(format!(
+                "{name}: local and shared metadata field virtual_size differs"
+            ))
+            .with_code(ErrorCode::MetadataMismatch)
+        })?;
+        if advanced.chunk_count != larger.chunk_count {
+            return Err(Error::eio(format!(
+                "{name}: local and shared metadata field chunk_count differs"
+            ))
+            .with_code(ErrorCode::MetadataMismatch));
+        }
+        if new_size < larger.virtual_size {
+            return Err(Error::einval("resize only supports growth"));
+        }
+        if new_size == larger.virtual_size {
+            advanced
+        } else {
+            larger.grown_to(new_size)?
+        }
+    };
     let end = volume_image_len(
         next.chunk_meta_offset,
         next.chunk_meta_bytes,
@@ -1693,99 +1730,205 @@ fn resize_overlay_image(
         next.block_size,
         next.chunk_count,
     );
-    shared_volume
-        .set_size(end)
-        .map_err(|e| context(e, format!("resize shared {name}")))?;
-    if next.data_verify() && next.chunk_count > shared_info.chunk_count {
-        let raw = zero_crc_table(&next);
-        for chunk in shared_info.chunk_count..next.chunk_count {
-            let meta = chunk_meta_begin(
-                next.chunk_meta_offset,
-                next.chunk_meta_bytes,
-                next.chunk_blocks,
-                next.block_size,
-                chunk,
-            );
-            volume_write(
-                shared_volume.as_ref(),
-                chunk_crc_begin(meta, next.chunk_blocks, next.block_size),
-                &raw,
-            )
-            .map_err(|e| context(e, format!("write shared CRC table {name}")))?;
-        }
-    }
-    // Patch the two grown fields. Rewriting the page would drop header bytes
-    // this version does not define.
-    let mut shared_raw = [0u8; CUBESTOR_HEADER_SIZE];
-    volume_read(shared_volume.as_ref(), 0, &mut shared_raw)
+    let orig_local_st =
+        fstat_fd(local_fd.as_raw_fd()).map_err(|e| context(e, format!("stat local {name}")))?;
+    let orig_local_len = u64::try_from(orig_local_st.st_size)
+        .map_err(|_| Error::eio(format!("stat local {name}: negative file size")))?;
+    let orig_shared_len = shared_volume
+        .get_size()
+        .map_err(|e| context(e, format!("stat shared {name}")))?;
+    let mut orig_shared_raw = [0u8; CUBESTOR_HEADER_SIZE];
+    volume_read(shared_volume.as_ref(), 0, &mut orig_shared_raw)
         .map_err(|e| context(e, format!("read shared {name}")))?;
-    patch_u64(
-        &mut shared_raw,
-        cubestor::backend::overlay::format::CUBESTOR_OFF_VIRTUAL_SIZE,
-        new_size,
-    );
-    patch_u32(
-        &mut shared_raw,
-        cubestor::backend::overlay::format::CUBESTOR_OFF_CHUNK_COUNT,
-        next.chunk_count,
-    );
-    volume_write(shared_volume.as_ref(), 0, &shared_raw)
-        .map_err(|e| context(e, format!("write shared {name}")))?;
-    shared_volume
-        .sync_data()
-        .map_err(|e| context(e, format!("sync shared {name}")))?;
 
-    ftruncate_fd(local_fd.as_raw_fd(), end)
-        .map_err(|e| context(e, format!("resize local {name}")))?;
-    if next.data_verify() && next.chunk_count > local_info.chunk_count {
-        let raw = zero_crc_table(&next);
-        for chunk in local_info.chunk_count..next.chunk_count {
-            let meta = chunk_meta_begin(
-                next.chunk_meta_offset,
-                next.chunk_meta_bytes,
-                next.chunk_blocks,
-                next.block_size,
-                chunk,
-            );
-            pwrite_full(
-                local_fd.as_raw_fd(),
-                &raw,
-                chunk_crc_begin(meta, next.chunk_blocks, next.block_size),
-            )
-            .map_err(|e| context(e, format!("write local CRC table {name}")))?;
+    // Phase 1: prepare local layer first without touching either header.
+    let prepare_local = || -> cubestor::Result<()> {
+        if orig_local_len != end {
+            ftruncate_fd(local_fd.as_raw_fd(), end)
+                .map_err(|e| context(e, format!("resize local {name}")))?;
+        }
+        if next.data_verify() && next.chunk_count > local_info.chunk_count {
+            let raw = zero_crc_table(&next);
+            for chunk in local_info.chunk_count..next.chunk_count {
+                let meta = chunk_meta_begin(
+                    next.chunk_meta_offset,
+                    next.chunk_meta_bytes,
+                    next.chunk_blocks,
+                    next.block_size,
+                    chunk,
+                );
+                pwrite_full(
+                    local_fd.as_raw_fd(),
+                    &raw,
+                    chunk_crc_begin(meta, next.chunk_blocks, next.block_size),
+                )
+                .map_err(|e| context(e, format!("write local CRC table {name}")))?;
+            }
+        }
+        fdatasync_fd(local_fd.as_raw_fd()).map_err(|e| context(e, format!("sync local {name}")))?;
+        Ok(())
+    };
+    if let Err(err) = prepare_local() {
+        if orig_local_len < end {
+            let _ = ftruncate_fd(local_fd.as_raw_fd(), orig_local_len);
+        }
+        return Err(err);
+    }
+    crash_at("resize-after-local-prepare");
+
+    // Phase 1b: prepare shared layer without touching either header.
+    let prepare_shared = || -> cubestor::Result<()> {
+        if orig_shared_len != end {
+            shared_volume
+                .set_size(end)
+                .map_err(|e| context(e, format!("resize shared {name}")))?;
+        }
+        if next.data_verify() && next.chunk_count > shared_info.chunk_count {
+            let raw = zero_crc_table(&next);
+            for chunk in shared_info.chunk_count..next.chunk_count {
+                let meta = chunk_meta_begin(
+                    next.chunk_meta_offset,
+                    next.chunk_meta_bytes,
+                    next.chunk_blocks,
+                    next.block_size,
+                    chunk,
+                );
+                volume_write(
+                    shared_volume.as_ref(),
+                    chunk_crc_begin(meta, next.chunk_blocks, next.block_size),
+                    &raw,
+                )
+                .map_err(|e| context(e, format!("write shared CRC table {name}")))?;
+            }
+        }
+        shared_volume
+            .sync_data()
+            .map_err(|e| context(e, format!("sync shared {name}")))?;
+        Ok(())
+    };
+    if let Err(err) = prepare_shared() {
+        if orig_shared_len < end {
+            let _ = shared_volume.set_size(orig_shared_len);
+        }
+        if orig_local_len < end {
+            let _ = ftruncate_fd(local_fd.as_raw_fd(), orig_local_len);
+        }
+        return Err(err);
+    }
+    crash_at("resize-after-prepare");
+
+    // Phase 2: commit shared header, then commit local header.
+    let shared_header_changed = shared_info.virtual_size != next.virtual_size
+        || shared_info.chunk_count != next.chunk_count;
+    if shared_header_changed {
+        // Patch the two grown fields. Rewriting the page would drop header bytes
+        // this version does not define.
+        let mut shared_raw = orig_shared_raw;
+        patch_u64(
+            &mut shared_raw,
+            cubestor::backend::overlay::format::CUBESTOR_OFF_VIRTUAL_SIZE,
+            next.virtual_size,
+        );
+        patch_u32(
+            &mut shared_raw,
+            cubestor::backend::overlay::format::CUBESTOR_OFF_CHUNK_COUNT,
+            next.chunk_count,
+        );
+        let commit_shared = || -> cubestor::Result<()> {
+            volume_write(shared_volume.as_ref(), 0, &shared_raw)
+                .map_err(|e| context(e, format!("write shared {name}")))?;
+            shared_volume
+                .sync_data()
+                .map_err(|e| context(e, format!("sync shared {name}")))?;
+            Ok(())
+        };
+        if let Err(err) = commit_shared() {
+            if volume_write(shared_volume.as_ref(), 0, &orig_shared_raw).is_ok()
+                && shared_volume.sync_data().is_ok()
+            {
+                if orig_shared_len < end {
+                    let _ = shared_volume.set_size(orig_shared_len);
+                }
+                if orig_local_len < end {
+                    let _ = ftruncate_fd(local_fd.as_raw_fd(), orig_local_len);
+                }
+            }
+            return Err(err);
         }
     }
-    let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
-    pread_full(local_fd.as_raw_fd(), &mut raw, 0)
-        .map_err(|e| context(e, format!("read local header {name}")))?;
-    patch_u64(
-        &mut raw,
-        cubestor::backend::overlay::format::CUBESTOR_OFF_VIRTUAL_SIZE,
-        new_size,
-    );
-    patch_u32(
-        &mut raw,
-        cubestor::backend::overlay::format::CUBESTOR_OFF_CHUNK_COUNT,
-        next.chunk_count,
-    );
-    pwrite_full(local_fd.as_raw_fd(), &raw, 0)
-        .map_err(|e| context(e, format!("write local header {name}")))?;
-    if local_info.local_header_present && (local_info.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0 {
-        let mut updated = local_info;
-        updated.local_flags &= !CUBESTOR_L_F_RECLAIMABLE;
-        updated.last_meta_write_time = unix_time();
-        let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
-        pread_full(
-            local_fd.as_raw_fd(),
-            &mut local_raw,
-            updated.local_header_begin,
-        )
-        .map_err(|e| context(e, format!("read local flags header {name}")))?;
-        local_header_update(&mut local_raw, &updated);
-        pwrite_full(local_fd.as_raw_fd(), &local_raw, updated.local_header_begin)
-            .map_err(|e| context(e, format!("write local flags header {name}")))?;
+    crash_at("resize-after-shared-header");
+
+    let local_header_changed =
+        local_info.virtual_size != next.virtual_size || local_info.chunk_count != next.chunk_count;
+    let mut orig_local_raw: Option<[u8; CUBESTOR_HEADER_SIZE]> = None;
+    let mut local_header_written = false;
+    let mut commit_local = || -> cubestor::Result<()> {
+        if local_info.local_header_present
+            && (local_info.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0
+        {
+            let mut updated = local_info.clone();
+            updated.local_flags &= !CUBESTOR_L_F_RECLAIMABLE;
+            updated.last_meta_write_time = unix_time();
+            let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
+            pread_full(
+                local_fd.as_raw_fd(),
+                &mut local_raw,
+                updated.local_header_begin,
+            )
+            .map_err(|e| context(e, format!("read local flags header {name}")))?;
+            local_header_update(&mut local_raw, &updated);
+            pwrite_full(local_fd.as_raw_fd(), &local_raw, updated.local_header_begin)
+                .map_err(|e| context(e, format!("write local flags header {name}")))?;
+        }
+        if local_header_changed {
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            pread_full(local_fd.as_raw_fd(), &mut raw, 0)
+                .map_err(|e| context(e, format!("read local header {name}")))?;
+            orig_local_raw = Some(raw);
+            patch_u64(
+                &mut raw,
+                cubestor::backend::overlay::format::CUBESTOR_OFF_VIRTUAL_SIZE,
+                next.virtual_size,
+            );
+            patch_u32(
+                &mut raw,
+                cubestor::backend::overlay::format::CUBESTOR_OFF_CHUNK_COUNT,
+                next.chunk_count,
+            );
+            local_header_written = true;
+            pwrite_full(local_fd.as_raw_fd(), &raw, 0)
+                .map_err(|e| context(e, format!("write local header {name}")))?;
+        }
+        fdatasync_fd(local_fd.as_raw_fd()).map_err(|e| context(e, format!("sync local {name}")))?;
+        Ok(())
+    };
+    if let Err(err) = commit_local() {
+        let local_restored = if !local_header_written {
+            true
+        } else if let Some(orig) = orig_local_raw.as_ref() {
+            pwrite_full(local_fd.as_raw_fd(), orig, 0).is_ok()
+                && fdatasync_fd(local_fd.as_raw_fd()).is_ok()
+        } else {
+            false
+        };
+        if local_restored {
+            let shared_restored = if shared_header_changed {
+                volume_write(shared_volume.as_ref(), 0, &orig_shared_raw).is_ok()
+                    && shared_volume.sync_data().is_ok()
+            } else {
+                true
+            };
+            if shared_restored {
+                if orig_shared_len < end {
+                    let _ = shared_volume.set_size(orig_shared_len);
+                }
+                if orig_local_len < end {
+                    let _ = ftruncate_fd(local_fd.as_raw_fd(), orig_local_len);
+                }
+            }
+        }
+        return Err(err);
     }
-    fdatasync_fd(local_fd.as_raw_fd()).map_err(|e| context(e, format!("sync local {name}")))?;
     Ok(())
 }
 
