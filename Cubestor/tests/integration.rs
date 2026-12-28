@@ -4813,11 +4813,8 @@ fn test_stats_reads_live_counters() {
     }
     assert!(ctl.exists(), "control socket did not appear");
 
-    {
-        let mut c = NbdTestClient::connect(&env.listen(), "vol", true);
-        assert_eq!(c.pwrite(0, &[0x5Au8; 4096], 0), 0);
-        c.disconnect();
-    }
+    let mut c = NbdTestClient::connect(&env.listen(), "vol", true);
+    assert_eq!(c.pwrite(0, &[0x5Au8; 4096], 0), 0);
 
     let ctl_s = ctl.to_str().unwrap();
     let (rc, out, err) = run_cli(&["stats", "--unix", ctl_s]);
@@ -4832,6 +4829,20 @@ fn test_stats_reads_live_counters() {
     assert_eq!(rc, 0, "{err}");
     assert!(out.contains("vol"), "{out}");
     assert!(!out.contains("global"), "{out}");
+
+    c.disconnect();
+
+    // Once the last session closes, the volume stats entry is reclaimed.
+    let mut reclaimed = false;
+    for _ in 0..100 {
+        let (rc, _, err) = run_cli(&["stats", "--unix", ctl_s, "--export", "vol"]);
+        if rc != 0 && err.contains("no such export") {
+            reclaimed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(reclaimed, "closed export vol was not reclaimed from stats");
 
     let (rc, _, err) = run_cli(&["stats", "--unix", ctl_s, "--export", "missing"]);
     assert_ne!(rc, 0);

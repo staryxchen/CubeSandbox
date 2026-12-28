@@ -19,7 +19,7 @@
 //! are logged. `SIGUSR1` and a configured stats file publish the same text
 //! in Prometheus exposition format.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
@@ -878,10 +878,10 @@ fn emit_volume(out: &mut String, volume: &VolumeStats) {
     kv(out, "sessions", volume.sessions.load(Ordering::Relaxed));
     kv(out, "opens", volume.opens.load(Ordering::Relaxed));
     for (i, name) in stats::FRONTEND_OPS.iter().enumerate() {
-        kv(
+        let _ = writeln!(
             out,
-            &format!("frontend.{name}.ops"),
-            volume.frontend_ops[i].load(Ordering::Relaxed),
+            "frontend.{name}.ops {}",
+            volume.frontend_ops[i].load(Ordering::Relaxed)
         );
     }
     kv(
@@ -906,10 +906,10 @@ fn emit_volume(out: &mut String, volume: &VolumeStats) {
     );
     emit_latency(out, "frontend.latency", &volume.frontend_latency);
     for (i, name) in stats::BACKEND_OPS.iter().enumerate() {
-        kv(
+        let _ = writeln!(
             out,
-            &format!("backend.{name}.ops"),
-            volume.backend_ops[i].load(Ordering::Relaxed),
+            "backend.{name}.ops {}",
+            volume.backend_ops[i].load(Ordering::Relaxed)
         );
     }
     kv(
@@ -996,19 +996,12 @@ fn emit_backend_family(out: &mut String, prefix: &str, family: &Family) {
 
 fn emit_latency(out: &mut String, prefix: &str, buckets: &[AtomicU64; 5]) {
     for (name, cell) in stats::LATENCY.iter().zip(buckets.iter()) {
-        kv(
-            out,
-            &format!("{prefix}.{name}"),
-            cell.load(Ordering::Relaxed),
-        );
+        let _ = writeln!(out, "{prefix}.{name} {}", cell.load(Ordering::Relaxed));
     }
 }
 
 fn kv(out: &mut String, key: &str, value: u64) {
-    out.push_str(key);
-    out.push(' ');
-    out.push_str(&value.to_string());
-    out.push('\n');
+    let _ = writeln!(out, "{key} {value}");
 }
 
 fn counter(out: &mut String, name: &str, value: u64) {
@@ -1345,5 +1338,92 @@ mod tests {
         assert_eq!(slots.len(), 2);
         assert!(slots.iter().any(|slot| slot.export == "active"));
         assert!(slots.iter().any(|slot| slot.export == "fresh"));
+    }
+
+    #[test]
+    fn control_snapshot_formats_active_volume_and_omits_dropped_volumes() {
+        let active_name = format!("observe-active-{}", std::process::id());
+        let closed_name = format!("observe-closed-{}", std::process::id());
+
+        let active = stats::volume_stats(&active_name);
+        active.session_open();
+        active.opens.store(7, Ordering::Relaxed);
+        for (i, slot) in active.frontend_ops.iter().enumerate() {
+            slot.store((i + 1) as u64, Ordering::Relaxed);
+        }
+        active.frontend_read_bytes.store(4096, Ordering::Relaxed);
+        active.frontend_written_bytes.store(8192, Ordering::Relaxed);
+        active.frontend_errors.store(2, Ordering::Relaxed);
+        active.frontend_slow.store(3, Ordering::Relaxed);
+        for (i, slot) in active.frontend_latency.iter().enumerate() {
+            slot.store((i + 10) as u64, Ordering::Relaxed);
+        }
+        for (i, slot) in active.backend_ops.iter().enumerate() {
+            slot.store((i + 20) as u64, Ordering::Relaxed);
+        }
+        active.backend_read_bytes.store(16384, Ordering::Relaxed);
+        active.backend_written_bytes.store(32768, Ordering::Relaxed);
+        active.backend_errors.store(4, Ordering::Relaxed);
+        for (i, slot) in active.backend_latency.iter().enumerate() {
+            slot.store((i + 30) as u64, Ordering::Relaxed);
+        }
+
+        let closed = stats::volume_stats(&closed_name);
+        closed.session_open();
+        closed.session_close();
+        drop(closed);
+
+        let expected_volume = format!(
+            "scope export {active_name}\n\
+             sessions 1\n\
+             opens 7\n\
+             frontend.read.ops 1\n\
+             frontend.write.ops 2\n\
+             frontend.flush.ops 3\n\
+             frontend.zero.ops 4\n\
+             frontend.other.ops 5\n\
+             frontend.read.bytes 4096\n\
+             frontend.write.bytes 8192\n\
+             frontend.errors 2\n\
+             frontend.slow 3\n\
+             frontend.latency.lt_100us 10\n\
+             frontend.latency.lt_1ms 11\n\
+             frontend.latency.lt_10ms 12\n\
+             frontend.latency.lt_100ms 13\n\
+             frontend.latency.ge_100ms 14\n\
+             backend.read.ops 20\n\
+             backend.write.ops 21\n\
+             backend.flush.ops 22\n\
+             backend.zero.ops 23\n\
+             backend.extents.ops 24\n\
+             backend.read.bytes 16384\n\
+             backend.write.bytes 32768\n\
+             backend.errors 4\n\
+             backend.latency.lt_100us 30\n\
+             backend.latency.lt_1ms 31\n\
+             backend.latency.lt_10ms 32\n\
+             backend.latency.lt_100ms 33\n\
+             backend.latency.ge_100ms 34\n"
+        );
+
+        let single = control_snapshot(Some(&active_name)).unwrap();
+        assert_eq!(single, format!("ok\n{expected_volume}end\n"));
+
+        let err = control_snapshot(Some(&closed_name)).unwrap_err();
+        assert_eq!(err, format!("no such export {closed_name}"));
+
+        let all = control_snapshot(None).unwrap();
+        assert!(all.starts_with("ok\nscope global\n"), "{all}");
+        assert!(all.ends_with("end\n"), "{all}");
+        assert!(all.contains(&expected_volume), "{all}");
+        assert!(!all.contains(&closed_name), "{all}");
+
+        drop(active);
+        assert_eq!(
+            control_snapshot(Some(&active_name)).unwrap_err(),
+            format!("no such export {active_name}")
+        );
+        let all_after = control_snapshot(None).unwrap();
+        assert!(!all_after.contains(&active_name), "{all_after}");
     }
 }
