@@ -35,9 +35,19 @@ use std::time::{Duration, Instant};
 /// open. NBD's default kernel timeout and the NVMe default I/O timeout are
 /// also 30s, so an outage that lasts this long can still be aborted by the
 /// guest. Raise `attach --timeout` above this budget when that matters.
-pub const REOPEN_BUDGET: Duration = Duration::from_secs(30);
-pub const REOPEN_BACKOFF: Duration = Duration::from_millis(20);
-pub const REOPEN_BACKOFF_MAX: Duration = Duration::from_millis(200);
+const REOPEN_BUDGET: Duration = Duration::from_secs(30);
+const REOPEN_BACKOFF: Duration = Duration::from_millis(20);
+const REOPEN_BACKOFF_MAX: Duration = Duration::from_millis(200);
+
+enum RetryStep<T> {
+    Done(io::Result<T>),
+    Continue,
+    Stale {
+        epoch: u64,
+        err: io::Error,
+        would_block_result: Option<T>,
+    },
+}
 
 struct FdSlot {
     fd: Arc<OwnedFd>,
@@ -107,7 +117,7 @@ fn lock_unpoison<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Call `fstat` on `fd`.
-pub fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
+fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
     // SAFETY: `libc::stat` is a plain C struct initialized by `fstat` below.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: The kernel validates `fd`; `st` is valid for the call.
@@ -193,7 +203,7 @@ impl StableFd {
     /// Consume `self` and return an owned file descriptor without panicking.
     ///
     /// If another `Arc<OwnedFd>` guard is still alive, duplicates the descriptor
-    /// with `libc::dup` and propagates any OS error (such as `EMFILE`).
+    /// with `F_DUPFD_CLOEXEC` and propagates any OS error (such as `EMFILE`).
     pub fn try_into_fd(self) -> io::Result<OwnedFd> {
         let slot = self
             .slot
@@ -203,7 +213,7 @@ impl StableFd {
             Ok(owned) => Ok(owned),
             Err(shared) => {
                 // SAFETY: `shared` is a valid open file descriptor.
-                let dup = unsafe { libc::dup(shared.as_raw_fd()) };
+                let dup = unsafe { libc::fcntl(shared.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
                 if dup < 0 {
                     Err(io::Error::last_os_error())
                 } else {
@@ -244,23 +254,22 @@ impl StableFd {
         }
     }
 
-    /// Run `op` on the current descriptor. A stale error reopens `path` and
-    /// retries until the budget passes. Any other error is returned as-is, so a
-    /// short read (`EIO`) does not wait.
-    pub fn with_fd<T>(&self, mut op: impl FnMut(RawFd) -> io::Result<T>) -> io::Result<T> {
+    fn retry_on_stale<T>(&self, mut step: impl FnMut() -> RetryStep<T>) -> io::Result<T> {
         let deadline = Instant::now() + REOPEN_BUDGET;
         let mut backoff = REOPEN_BACKOFF;
-        let mut last;
         let mut spins = 0u32;
         loop {
-            let (fd, epoch) = self.current();
-            match op(fd.as_raw_fd()) {
-                Ok(value) => return Ok(value),
-                Err(err) if is_stale_io(&err) => last = err,
-                Err(err) => return Err(err),
-            }
+            let (epoch, stale_err, would_block_result) = match step() {
+                RetryStep::Done(result) => return result,
+                RetryStep::Continue => continue,
+                RetryStep::Stale {
+                    epoch,
+                    err,
+                    would_block_result,
+                } => (epoch, err, would_block_result),
+            };
             if Instant::now() >= deadline {
-                return Err(last);
+                return Err(stale_err);
             }
             match self.reopen(epoch) {
                 Ok(()) => {
@@ -270,10 +279,12 @@ impl StableFd {
                         backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
                     }
                 }
+                Err(err) if is_would_block(&err) && would_block_result.is_some() => {
+                    return Ok(would_block_result.unwrap());
+                }
                 Err(err) if is_reopen_wait(&err) => {
-                    last = err;
                     if Instant::now() >= deadline {
-                        return Err(last);
+                        return Err(err);
                     }
                     thread::sleep(backoff);
                     backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
@@ -281,6 +292,24 @@ impl StableFd {
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    /// Run `op` on the current descriptor. A stale error reopens `path` and
+    /// retries until the budget passes. Any other error is returned as-is, so a
+    /// short read (`EIO`) does not wait.
+    pub fn with_fd<T>(&self, mut op: impl FnMut(RawFd) -> io::Result<T>) -> io::Result<T> {
+        self.retry_on_stale(|| {
+            let (fd, epoch) = self.current();
+            match op(fd.as_raw_fd()) {
+                Ok(value) => RetryStep::Done(Ok(value)),
+                Err(err) if is_stale_io(&err) => RetryStep::Stale {
+                    epoch,
+                    err,
+                    would_block_result: None,
+                },
+                Err(err) => RetryStep::Done(Err(err)),
+            }
+        })
     }
 
     /// Open `path` again. `seen` is the epoch observed by the failed I/O, so a
@@ -345,9 +374,7 @@ impl StableFd {
 
         let replaced = {
             let mut slot = write_unpoison(&self.slot);
-            if slot.epoch != seen {
-                return Ok(());
-            }
+            debug_assert_eq!(slot.epoch, seen);
             let prev = std::mem::replace(&mut slot.fd, Arc::new(opened));
             slot.epoch = slot.epoch.wrapping_add(1);
             prev
@@ -375,51 +402,30 @@ impl StableFd {
     }
 
     pub fn lock_exclusive(&self, nonblock: bool) -> io::Result<bool> {
-        let deadline = Instant::now() + REOPEN_BUDGET;
-        let mut backoff = REOPEN_BACKOFF;
-        let mut spins = 0u32;
-        let mut last;
-        loop {
-            if nonblock {
-                let guard = lock_unpoison(&self.reopen_mu);
+        if nonblock {
+            self.retry_on_stale(|| {
+                let _guard = lock_unpoison(&self.reopen_mu);
                 let (fd, epoch) = self.current();
                 // SAFETY: `fd` is the descriptor currently held by this `StableFd`.
                 if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                     self.exclusive.store(true, Ordering::Release);
-                    return Ok(true);
+                    return RetryStep::Done(Ok(true));
                 }
                 let err = io::Error::last_os_error();
                 if is_would_block(&err) {
-                    return Ok(false);
-                }
-                if !is_stale_io(&err) {
-                    return Err(err);
-                }
-                last = err;
-                if Instant::now() >= deadline {
-                    return Err(last);
-                }
-                match self.reopen_locked(epoch) {
-                    Ok(()) => {
-                        drop(guard);
-                        spins += 1;
-                        if spins > 1 {
-                            thread::sleep(backoff);
-                            backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                        }
+                    RetryStep::Done(Ok(false))
+                } else if is_stale_io(&err) {
+                    RetryStep::Stale {
+                        epoch,
+                        err,
+                        would_block_result: Some(false),
                     }
-                    Err(reopen_err) if is_reopen_wait(&reopen_err) => {
-                        drop(guard);
-                        last = reopen_err;
-                        if Instant::now() >= deadline {
-                            return Err(last);
-                        }
-                        thread::sleep(backoff);
-                        backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                    }
-                    Err(reopen_err) => return Err(reopen_err),
+                } else {
+                    RetryStep::Done(Err(err))
                 }
-            } else {
+            })
+        } else {
+            self.retry_on_stale(|| {
                 let (fd, epoch) = self.current();
                 // Blocking `flock` must not hold `reopen_mu` or `slot` lock.
                 // SAFETY: `fd` is kept alive by our `Arc<OwnedFd>` clone.
@@ -427,86 +433,48 @@ impl StableFd {
                     let _guard = lock_unpoison(&self.reopen_mu);
                     if read_unpoison(&self.slot).epoch == epoch {
                         self.exclusive.store(true, Ordering::Release);
-                        return Ok(true);
+                        return RetryStep::Done(Ok(true));
                     }
                     // Another thread replaced `slot.fd` while we were blocked in `flock`.
                     // Release the stale descriptor's lock and retry on the new descriptor.
                     // SAFETY: `fd` is kept alive by our `Arc<OwnedFd>` clone.
                     let _ = unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_UN) };
-                    continue;
+                    return RetryStep::Continue;
                 }
                 let err = io::Error::last_os_error();
-                if !is_stale_io(&err) {
-                    return Err(err);
-                }
-                last = err;
-                if Instant::now() >= deadline {
-                    return Err(last);
-                }
-                match self.reopen(epoch) {
-                    Ok(()) => {
-                        spins += 1;
-                        if spins > 1 {
-                            thread::sleep(backoff);
-                            backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                        }
+                if is_stale_io(&err) {
+                    RetryStep::Stale {
+                        epoch,
+                        err,
+                        would_block_result: None,
                     }
-                    Err(reopen_err) if is_reopen_wait(&reopen_err) => {
-                        last = reopen_err;
-                        if Instant::now() >= deadline {
-                            return Err(last);
-                        }
-                        thread::sleep(backoff);
-                        backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                    }
-                    Err(reopen_err) => return Err(reopen_err),
+                } else {
+                    RetryStep::Done(Err(err))
                 }
-            }
+            })
         }
     }
 
     pub fn unlock(&self) -> io::Result<()> {
-        let deadline = Instant::now() + REOPEN_BUDGET;
-        let mut backoff = REOPEN_BACKOFF;
-        let mut spins = 0u32;
-        let mut last;
-        loop {
-            let guard = lock_unpoison(&self.reopen_mu);
+        self.retry_on_stale(|| {
+            let _guard = lock_unpoison(&self.reopen_mu);
             self.exclusive.store(false, Ordering::Release);
             let (fd, epoch) = self.current();
             // SAFETY: `fd` is the descriptor currently held by this `StableFd`.
             if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_UN) } == 0 {
-                return Ok(());
+                return RetryStep::Done(Ok(()));
             }
             let err = io::Error::last_os_error();
-            if !is_stale_io(&err) {
-                return Err(err);
-            }
-            last = err;
-            if Instant::now() >= deadline {
-                return Err(last);
-            }
-            match self.reopen_locked(epoch) {
-                Ok(()) => {
-                    drop(guard);
-                    spins += 1;
-                    if spins > 1 {
-                        thread::sleep(backoff);
-                        backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                    }
+            if is_stale_io(&err) {
+                RetryStep::Stale {
+                    epoch,
+                    err,
+                    would_block_result: None,
                 }
-                Err(reopen_err) if is_reopen_wait(&reopen_err) => {
-                    drop(guard);
-                    last = reopen_err;
-                    if Instant::now() >= deadline {
-                        return Err(last);
-                    }
-                    thread::sleep(backoff);
-                    backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                }
-                Err(reopen_err) => return Err(reopen_err),
+            } else {
+                RetryStep::Done(Err(err))
             }
-        }
+        })
     }
 
     /// Replace the live descriptor with `O_PATH`. `pread` and `fsync` then
@@ -856,6 +824,61 @@ mod tests {
         assert_eq!(
             io::Error::last_os_error().raw_os_error(),
             Some(libc::EAGAIN)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_exclusive_nonblock_returns_false_immediately_when_stale_and_externally_locked() {
+        let dir = temp_dir("lock-nonblock-stale");
+        let path = dir.join("vol");
+        std::fs::write(&path, b"lock-test").unwrap();
+        let io = StableFd::open(path.clone(), libc::O_RDWR | libc::O_CLOEXEC, 0, false).unwrap();
+        assert!(io.lock_exclusive(true).unwrap());
+
+        // Stale descriptor while `exclusive == true` and an external holder acquires `LOCK_EX`.
+        io.poison().unwrap();
+        let external = StableFd::open_raw(&path, libc::O_RDWR | libc::O_CLOEXEC).unwrap();
+        // SAFETY: `external` is a live descriptor for the same file.
+        assert_eq!(
+            unsafe { libc::flock(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+
+        let started = Instant::now();
+        let acquired = io.lock_exclusive(true).unwrap();
+        assert!(!acquired, "expected Ok(false) when externally locked");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "lock_exclusive(true) blocked for {:?}",
+            started.elapsed()
+        );
+
+        // Once the external lock is released, non-blocking lock succeeds again.
+        drop(external);
+        assert!(io.lock_exclusive(true).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_into_fd_fallback_preserves_cloexec() {
+        let dir = temp_dir("cloexec");
+        let path = dir.join("vol");
+        std::fs::write(&path, b"cloexec").unwrap();
+        let io = StableFd::open(path, libc::O_RDWR | libc::O_CLOEXEC, 0, false).unwrap();
+        let _guard = io.fd_guard();
+        let dup_fd = io.try_into_fd().unwrap();
+        // SAFETY: `dup_fd` is a valid open file descriptor.
+        let flags = unsafe { libc::fcntl(dup_fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(
+            flags >= 0,
+            "fcntl(F_GETFD) failed: {}",
+            io::Error::last_os_error()
+        );
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "FD_CLOEXEC was cleared on try_into_fd fallback"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

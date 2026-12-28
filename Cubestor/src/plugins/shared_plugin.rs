@@ -714,33 +714,33 @@ mod tests {
     }
 
     fn find_rlibs(profile_dir: &Path, pkg_dir: &str, lib_prefix: &str) -> Vec<std::path::PathBuf> {
-        let mut candidates = Vec::new();
-        let deps = profile_dir.join("deps");
-        if let Ok(entries) = fs::read_dir(&deps) {
-            for entry in entries.flatten() {
-                candidates.push(entry.path());
-            }
-        }
-        let build_pkg = profile_dir.join("build").join(pkg_dir);
-        if let Ok(hashes) = fs::read_dir(&build_pkg) {
-            for hash_dir in hashes.flatten() {
-                if let Ok(entries) = fs::read_dir(hash_dir.path().join("out")) {
-                    for entry in entries.flatten() {
-                        candidates.push(entry.path());
+        let collect_matches = |dir: &Path, out: &mut Vec<std::path::PathBuf>| {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("");
+                    if name.starts_with(lib_prefix) && name.ends_with(".rlib") {
+                        out.push(path);
                     }
                 }
             }
+        };
+
+        let mut matches = Vec::new();
+        collect_matches(&profile_dir.join("deps"), &mut matches);
+        // Cargo >= 1.100's new build-dir layout places compiled `.rlib`s under
+        // `build/<pkg>/<hash>/out/` instead of `deps/`.
+        if matches.is_empty() {
+            let build_pkg = profile_dir.join("build").join(pkg_dir);
+            if let Ok(hashes) = fs::read_dir(&build_pkg) {
+                for hash_dir in hashes.flatten() {
+                    collect_matches(&hash_dir.path().join("out"), &mut matches);
+                }
+            }
         }
-        let mut matches: Vec<_> = candidates
-            .into_iter()
-            .filter(|path| {
-                let name = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("");
-                name.starts_with(lib_prefix) && name.ends_with(".rlib")
-            })
-            .collect();
         matches.sort_by_key(|path| {
             fs::metadata(path)
                 .and_then(|m| m.modified())
@@ -755,6 +755,7 @@ mod tests {
     }
 
     fn build_plugin_library(legacy: bool) -> std::path::PathBuf {
+        use std::collections::BTreeSet;
         use std::io::Write;
 
         let target = std::env::var_os("CARGO_TARGET_DIR")
@@ -786,10 +787,13 @@ mod tests {
             .arg("--crate-type=cdylib")
             .arg("-C")
             .arg("opt-level=0");
-        for rlib in libc_rlibs.iter().chain(fd_reopen_rlibs.iter()) {
-            rustc
-                .arg("-L")
-                .arg(format!("dependency={}", rlib.parent().unwrap().display()));
+        let dep_dirs: BTreeSet<&Path> = libc_rlibs
+            .iter()
+            .chain(fd_reopen_rlibs.iter())
+            .filter_map(|rlib| rlib.parent())
+            .collect();
+        for dir in dep_dirs {
+            rustc.arg("-L").arg(format!("dependency={}", dir.display()));
         }
         rustc
             .arg("--extern")
