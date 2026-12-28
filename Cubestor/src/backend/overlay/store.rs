@@ -801,9 +801,9 @@ pub struct Image {
     local_write_fd: Option<OwnedFd>,
     data_io: Arc<LocalDataIo>,
     /// Shared mapping of the local metadata prefix (headers, journal, and chunk 0).
-    meta: Option<LocalMeta>,
+    meta: Option<Arc<LocalMeta>>,
     /// Lazily mapped metadata regions for chunks `1..chunk_count`.
-    chunk_metas: Vec<OnceLock<Option<LocalMeta>>>,
+    chunk_metas: Vec<OnceLock<Option<Arc<LocalMeta>>>>,
     pub shared: Option<Arc<dyn SharedVolume>>,
 
     pub virtual_size: u64,
@@ -909,9 +909,17 @@ pub struct Image {
     pub flags_dirty: bool,
     /// Device writes currently land on the shared file.
     pub shared_fallback: bool,
+    /// `true` while an unlocked `enter_shared_fallback` transition is in flight
+    /// (publishing `alloc_loaded` and syncing shared). Concurrent writers wait
+    /// on `ImageEntry::fallback_cv`; concurrent readers proceed unblocked.
+    fallback_transitioning: bool,
     /// Advanced on entry to fallback, the only mode that can modify shared
     /// data. Detects even a complete fallback cycle during an unlocked read.
     fallback_epoch: u64,
+    /// Shared with `ImageEntry`: number of unlocked shared `volume_read` calls
+    /// currently in flight so `discard_shared_block` avoids punching through a
+    /// concurrent buffered read without relying on `Arc::strong_count`.
+    unlocked_shared_reads: Arc<AtomicUsize>,
     /// Lazily allocated shared-layer allocation bitmap state used only while
     /// `shared_fallback` is active, keeping `self.alloc` dedicated to local.
     shared_alloc: Option<SharedAllocTrack>,
@@ -1191,14 +1199,10 @@ impl Image {
         }
     }
 
-    /// Punch out unallocated trailing extents inside previously preallocated
-    /// windows. Inspects the resident allocation bitmap so blocks claimed by
-    /// concurrent writes or shared copy-ups are never touched.
-    ///
-    /// Runs even after `CUBESTOR_SYNC_SYNCED` (live sync), because only
-    /// unallocated blocks (`alloc` bit == 0) are punched; only `verify_fenced`
-    /// or non-writable images skip reclamation.
-    pub(crate) fn reclaim_unused_prealloc(&mut self) {
+    /// Snapshot unallocated trailing extents inside previously preallocated
+    /// windows and advance `prealloc_epoch`, returning a plan whose
+    /// `FALLOC_FL_PUNCH_HOLE` calls can execute outside `RwLock::write`.
+    fn take_reclaim_prealloc_plan(&mut self) -> ReclaimPreallocPlan {
         self.prealloc_epoch.fetch_add(1, Ordering::AcqRel);
         if !self.writable
             || self.verify_fenced.load(Ordering::Acquire)
@@ -1208,7 +1212,10 @@ impl Image {
             self.prealloc_end.fill(0);
             self.prealloc_seq_last.fill(0);
             self.prealloc_seq_run.fill(0);
-            return;
+            return ReclaimPreallocPlan {
+                fd: self.local_fd.as_raw_fd(),
+                punches: Vec::new(),
+            };
         }
         let windows = std::mem::take(&mut self.prealloc_windows);
         self.prealloc_end.fill(0);
@@ -1216,6 +1223,7 @@ impl Image {
         self.prealloc_seq_run.fill(0);
         let fd = self.local_fd.as_raw_fd();
         let bs = u64::from(self.block_size);
+        let mut punches = Vec::new();
         for (chunk, start_blk, end_blk) in windows {
             debug_assert!(
                 chunk < self.chunk_count as usize && start_blk > 0 && start_blk <= end_blk
@@ -1242,40 +1250,53 @@ impl Image {
                 } else if let Some(s) = run_start.take() {
                     let off = data_begin + u64::from(s - 1) * bs;
                     let len = u64::from(blk - s) * bs;
-                    punch_hole_best_effort(fd, off, len);
+                    punches.push((off, len));
                 }
             }
             if let Some(s) = run_start {
                 let off = data_begin + u64::from(s - 1) * bs;
                 let len = u64::from(end_blk - s + 1) * bs;
-                punch_hole_best_effort(fd, off, len);
+                punches.push((off, len));
             }
         }
+        ReclaimPreallocPlan { fd, punches }
     }
 
-    /// Reclaim unused blocks in `r` using the shared allocation bitmap when a
-    /// non-remap volume entered `shared_fallback` (clearing `self.alloc_resident`)
-    /// while `fallocate` was in flight.
-    fn reclaim_prealloc_range_from_shared(&mut self, r: PlannedPrealloc) {
+    /// Punch out unallocated trailing extents inside previously preallocated
+    /// windows. Inspects the resident allocation bitmap so blocks claimed by
+    /// concurrent writes or shared copy-ups are never touched.
+    ///
+    /// Runs even after `CUBESTOR_SYNC_SYNCED` (live sync), because only
+    /// unallocated blocks (`alloc` bit == 0) are punched; only `verify_fenced`
+    /// or non-writable images skip reclamation.
+    pub(crate) fn reclaim_unused_prealloc(&mut self) {
+        self.take_reclaim_prealloc_plan().execute();
+    }
+
+    /// Build a `ReclaimPreallocPlan` for `r` using the resident shared
+    /// allocation bitmap (no remote I/O or punching inside `RwLock::write`).
+    fn plan_reclaim_prealloc_range_from_shared(&self, r: PlannedPrealloc) -> ReclaimPreallocPlan {
+        let fd = self.local_fd.as_raw_fd();
         if !self.writable || self.verify_fenced.load(Ordering::Acquire) {
-            return;
+            return ReclaimPreallocPlan {
+                fd,
+                punches: Vec::new(),
+            };
         }
+        let Some(track) = self.shared_alloc.as_ref() else {
+            return ReclaimPreallocPlan {
+                fd,
+                punches: Vec::new(),
+            };
+        };
         debug_assert!(
             r.chunk < self.chunk_count as usize && r.start_blk > 0 && r.start_blk <= r.end_blk
         );
         let end_blk = r.end_blk.min(self.block_count);
-        let start_page = alloc_page_for_block(r.start_blk, self.block_size);
-        let end_page = alloc_page_for_block(end_blk, self.block_size);
-        for local_page in start_page..=end_page {
-            let _ = self.ensure_shared_alloc_page(r.chunk, local_page);
-        }
-        let Some(track) = self.shared_alloc.as_ref() else {
-            return;
-        };
-        let fd = self.local_fd.as_raw_fd();
         let bs = u64::from(self.block_size);
         let data_begin = self.chunk_data_begin(r.chunk);
         let alloc_base = self.chunk_alloc_offset(r.chunk);
+        let mut punches = Vec::new();
         let mut run_start: Option<u32> = None;
         for blk in r.start_blk..=end_blk {
             let local_page = alloc_page_for_block(blk, self.block_size);
@@ -1294,14 +1315,32 @@ impl Image {
             } else if let Some(s) = run_start.take() {
                 let off = data_begin + u64::from(s - 1) * bs;
                 let len = u64::from(blk - s) * bs;
-                punch_hole_best_effort(fd, off, len);
+                punches.push((off, len));
             }
         }
         if let Some(s) = run_start {
             let off = data_begin + u64::from(s - 1) * bs;
             let len = u64::from(end_blk - s + 1) * bs;
-            punch_hole_best_effort(fd, off, len);
+            punches.push((off, len));
         }
+        ReclaimPreallocPlan { fd, punches }
+    }
+
+    /// Reclaim unused blocks in `r` using the shared allocation bitmap when a
+    /// non-remap volume entered `shared_fallback` (clearing `self.alloc_resident`)
+    /// while `fallocate` was in flight.
+    #[allow(dead_code)]
+    fn reclaim_prealloc_range_from_shared(&mut self, r: PlannedPrealloc) {
+        if !self.writable || self.verify_fenced.load(Ordering::Acquire) {
+            return;
+        }
+        let end_blk = r.end_blk.min(self.block_count);
+        let start_page = alloc_page_for_block(r.start_blk, self.block_size);
+        let end_page = alloc_page_for_block(end_blk, self.block_size);
+        for local_page in start_page..=end_page {
+            let _ = self.ensure_shared_alloc_page(r.chunk, local_page);
+        }
+        self.plan_reclaim_prealloc_range_from_shared(r).execute();
     }
 
     #[inline(always)]
@@ -1643,114 +1682,383 @@ impl Image {
         self.touch_alloc(chunk, blk)
     }
 
-    fn read_alloc_pages(
-        &mut self,
-        fd: RawFd,
-        chunk: usize,
-        start: usize,
-        end: usize,
-    ) -> Result<()> {
-        if start >= end {
-            return Ok(());
+    fn plan_alloc_load_for_page(&self, target_page: usize) -> Option<AllocLoadPlan> {
+        let total_pages = self.alloc_pages.saturating_mul(self.chunk_count as usize);
+        if self.alloc_pages == 0
+            || target_page >= total_pages
+            || page_bit_test(&self.alloc_resident, target_page)
+        {
+            return None;
         }
-        let base = self.chunk_alloc_offset(chunk);
-        let byte_start = base + start * (self.block_size as usize);
-        let byte_end = (base + end * (self.block_size as usize))
-            .min(base + bitmap_bytes(self.nentries) as usize);
-        if byte_start >= byte_end {
-            return Ok(());
+        let range_start = if (target_page as u32) < self.alloc_loaded {
+            target_page
+        } else {
+            self.alloc_loaded as usize
+        };
+        let block = self.block_size as usize;
+        let bitmap_len = bitmap_bytes(self.nentries) as usize;
+        let mut spans: Vec<AllocLoadSpan> = Vec::new();
+        let mut cur: Option<(usize, usize, usize)> = None;
+        for p in range_start..=target_page {
+            if page_bit_test(&self.alloc_resident, p) {
+                if let Some((c, s, e)) = cur.take() {
+                    let byte_start = s * block;
+                    let byte_end = (e * block).min(bitmap_len);
+                    if byte_start < byte_end {
+                        let off = chunk_alloc_bitmap_begin(
+                            self.chunk_meta_at(c),
+                            self.chunk_blocks,
+                            self.block_size,
+                        ) + byte_start as u64;
+                        spans.push(AllocLoadSpan {
+                            chunk: c,
+                            start_local: s,
+                            end_local: e,
+                            file_off: off,
+                            byte_len: byte_end - byte_start,
+                        });
+                    }
+                }
+                continue;
+            }
+            let c = p / self.alloc_pages;
+            let lp = p % self.alloc_pages;
+            match cur {
+                Some((cc, s, e)) if cc == c && e == lp => {
+                    cur = Some((cc, s, lp + 1));
+                }
+                Some((cc, s, e)) => {
+                    let byte_start = s * block;
+                    let byte_end = (e * block).min(bitmap_len);
+                    if byte_start < byte_end {
+                        let off = chunk_alloc_bitmap_begin(
+                            self.chunk_meta_at(cc),
+                            self.chunk_blocks,
+                            self.block_size,
+                        ) + byte_start as u64;
+                        spans.push(AllocLoadSpan {
+                            chunk: cc,
+                            start_local: s,
+                            end_local: e,
+                            file_off: off,
+                            byte_len: byte_end - byte_start,
+                        });
+                    }
+                    cur = Some((c, lp, lp + 1));
+                }
+                None => {
+                    cur = Some((c, lp, lp + 1));
+                }
+            }
         }
-        let off = chunk_alloc_bitmap_begin(
-            self.chunk_meta_at(chunk),
-            self.chunk_blocks,
-            self.block_size,
-        ) + (start as u64) * (self.block_size as u64);
-        pread_full(fd, &mut self.alloc[byte_start..byte_end], off)
-            .map_err(|e| Error::from_io(&format!("read allocation bitmap {}", self.name), e))
+        if let Some((c, s, e)) = cur {
+            let byte_start = s * block;
+            let byte_end = (e * block).min(bitmap_len);
+            if byte_start < byte_end {
+                let off = chunk_alloc_bitmap_begin(
+                    self.chunk_meta_at(c),
+                    self.chunk_blocks,
+                    self.block_size,
+                ) + byte_start as u64;
+                spans.push(AllocLoadSpan {
+                    chunk: c,
+                    start_local: s,
+                    end_local: e,
+                    file_off: off,
+                    byte_len: byte_end - byte_start,
+                });
+            }
+        }
+        if spans.is_empty() {
+            return None;
+        }
+        Some(AllocLoadPlan {
+            epoch: self.fallback_epoch,
+            fd: self.local_fd.as_raw_fd(),
+            shared: if self.block_remap {
+                None
+            } else {
+                self.shared.clone()
+            },
+            block_remap: self.block_remap,
+            block_size: block,
+            spans,
+        })
     }
 
-    fn merge_shared_alloc_pages(&mut self, chunk: usize, start: usize, end: usize) -> Result<()> {
-        if self.shared.is_none() {
-            return Ok(());
+    fn plan_alloc_load_for_blk(&self, chunk: usize, blk: u32) -> Option<AllocLoadPlan> {
+        if blk == 0 {
+            return None;
         }
-        if start >= end {
-            return Ok(());
+        let local_page = alloc_page_for_block(blk, self.block_size);
+        if local_page >= self.alloc_pages {
+            return None;
         }
+        self.plan_alloc_load_for_page(chunk * self.alloc_pages + local_page)
+    }
+
+    fn plan_alloc_load_for_chunk_alloc(&self, chunk: usize) -> Option<AllocLoadPlan> {
+        let n = self.block_count;
+        if n == 0 || self.alloc_pages == 0 {
+            return None;
+        }
+        let bits_per_page = self.block_size.saturating_mul(8);
+        if bits_per_page == 0 {
+            return None;
+        }
+        let mut bit = self.alloc_cursor[chunk] % n;
+        let mut at_page_start = bit % bits_per_page == 0;
+        let mut checked = 0u64;
         let base = self.chunk_alloc_offset(chunk);
-        let byte_start = base + start * (self.block_size as usize);
-        let byte_end = (base + end * (self.block_size as usize))
-            .min(base + bitmap_bytes(self.nentries) as usize);
-        if byte_start >= byte_end {
-            return Ok(());
-        }
-        let mut shared = vec![0u8; byte_end - byte_start];
-        let off = chunk_alloc_bitmap_begin(
-            self.chunk_meta_at(chunk),
-            self.chunk_blocks,
-            self.block_size,
-        ) + (start as u64) * (self.block_size as u64);
-        {
-            let volume = self.shared.as_deref().expect("shared volume");
-            volume_read(volume, off, &mut shared).map_err(|e| {
-                Error::from_io(&format!("read shared allocation bitmap {}", self.name), e)
-            })?;
-        }
-        let mut changed = false;
-        for (dst, src) in self.alloc[byte_start..byte_end].iter_mut().zip(shared) {
-            let merged = *dst | src;
-            changed |= merged != *dst;
-            *dst = merged;
-        }
-        if changed {
-            for page in start..end {
-                let page = chunk * self.alloc_pages + page;
-                self.alloc_dirty[page / 8] |= 1u8 << (page % 8);
+        let bitmap_len = bitmap_bytes(self.nentries) as usize;
+        while checked < u64::from(n) {
+            let local_page = (u64::from(bit) / u64::from(bits_per_page)) as usize;
+            let page = chunk * self.alloc_pages + local_page;
+            let page_first = (local_page as u32).saturating_mul(bits_per_page);
+            let page_end = page_first.saturating_add(bits_per_page).min(n);
+            if page_end <= bit {
+                return None;
             }
-            self.any_alloc_dirty = true;
-            let off = chunk_alloc_bitmap_begin(
-                self.chunk_meta_at(chunk),
-                self.chunk_blocks,
-                self.block_size,
-            ) + (byte_start - base) as u64;
-            let bytes = self.alloc[byte_start..byte_end].to_vec();
-            self.mirror_bytes(off, &bytes)?;
+            if page_bit_test(&self.alloc_page_full, page) {
+                let skip = u64::from(page_end - bit);
+                if skip == 0 {
+                    return None;
+                }
+                checked = checked.saturating_add(skip);
+                bit = page_end % n;
+                at_page_start = true;
+                continue;
+            }
+            if !page_bit_test(&self.alloc_resident, page) {
+                return self.plan_alloc_load_for_page(page);
+            }
+            let start = if at_page_start { page_first } else { bit };
+            if first_free_bit(&self.alloc[base..base + bitmap_len], start, page_end).is_some() {
+                return None;
+            }
+            checked = checked.saturating_add(u64::from(page_end - start));
+            bit = page_end % n;
+            at_page_start = true;
         }
-        Ok(())
+        None
+    }
+
+    fn commit_loaded_alloc(
+        &mut self,
+        plan_epoch: u64,
+        loaded: Vec<LoadedAllocSpan>,
+    ) -> Result<bool> {
+        if self.fallback_epoch != plan_epoch || (self.shared_fallback && !self.block_remap) {
+            return Ok(false);
+        }
+        let blk_bytes = self.block_size as usize;
+        let bitmap_len = bitmap_bytes(self.nentries) as usize;
+        for item in loaded {
+            let chunk = item.span.chunk;
+            let base = self.chunk_alloc_offset(chunk);
+            for (idx, local_page) in (item.span.start_local..item.span.end_local).enumerate() {
+                let global_page = chunk * self.alloc_pages + local_page;
+                if page_bit_test(&self.alloc_resident, global_page) {
+                    continue;
+                }
+                let dst_start = base + local_page * blk_bytes;
+                let dst_end = (dst_start + blk_bytes).min(base + bitmap_len);
+                let page_len = dst_end.saturating_sub(dst_start);
+                if page_len == 0 {
+                    page_bit_set(&mut self.alloc_resident, global_page);
+                    continue;
+                }
+                let src_start = idx * blk_bytes;
+                for (dst, &src) in self.alloc[dst_start..dst_end]
+                    .iter_mut()
+                    .zip(&item.merged[src_start..src_start + page_len])
+                {
+                    *dst |= src;
+                }
+                page_bit_set(&mut self.alloc_resident, global_page);
+                if item.page_changed[idx] {
+                    self.alloc_dirty[global_page / 8] |= 1u8 << (global_page % 8);
+                    self.any_alloc_dirty = true;
+                    let off = chunk_alloc_bitmap_begin(
+                        self.chunk_meta_at(chunk),
+                        self.chunk_blocks,
+                        self.block_size,
+                    ) + (dst_start - base) as u64;
+                    let bytes = self.alloc[dst_start..dst_end].to_vec();
+                    self.mirror_bytes(off, &bytes)?;
+                }
+            }
+        }
+        self.advance_alloc_loaded()?;
+        Ok(true)
+    }
+
+    fn plan_shared_alloc_load_for_pages(
+        &self,
+        chunk: usize,
+        start_local: usize,
+        end_local: usize,
+    ) -> Option<SharedAllocLoadPlan> {
+        let shared = self.shared.as_ref()?;
+        let track = self.shared_alloc.as_ref();
+        let block = self.block_size as usize;
+        let bitmap_len = bitmap_bytes(self.nentries) as usize;
+        let end_local = end_local.min(self.alloc_pages);
+        let mut spans = Vec::new();
+        let mut cur: Option<(usize, usize)> = None;
+        for lp in start_local..end_local {
+            let global_page = chunk * self.alloc_pages + lp;
+            let resident = track
+                .map(|t| page_bit_test(&t.resident, global_page))
+                .unwrap_or(false);
+            if resident {
+                if let Some((s, e)) = cur.take() {
+                    let byte_start = s * block;
+                    let byte_end = (e * block).min(bitmap_len);
+                    if byte_start < byte_end {
+                        let off = chunk_alloc_bitmap_begin(
+                            self.chunk_meta_at(chunk),
+                            self.chunk_blocks,
+                            self.block_size,
+                        ) + byte_start as u64;
+                        spans.push(SharedAllocLoadSpan {
+                            chunk,
+                            start_local: s,
+                            end_local: e,
+                            file_off: off,
+                            byte_len: byte_end - byte_start,
+                        });
+                    }
+                }
+                continue;
+            }
+            cur = match cur {
+                Some((s, e)) if e == lp => Some((s, lp + 1)),
+                _ => Some((lp, lp + 1)),
+            };
+        }
+        if let Some((s, e)) = cur {
+            let byte_start = s * block;
+            let byte_end = (e * block).min(bitmap_len);
+            if byte_start < byte_end {
+                let off = chunk_alloc_bitmap_begin(
+                    self.chunk_meta_at(chunk),
+                    self.chunk_blocks,
+                    self.block_size,
+                ) + byte_start as u64;
+                spans.push(SharedAllocLoadSpan {
+                    chunk,
+                    start_local: s,
+                    end_local: e,
+                    file_off: off,
+                    byte_len: byte_end - byte_start,
+                });
+            }
+        }
+        if spans.is_empty() {
+            return None;
+        }
+        Some(SharedAllocLoadPlan {
+            epoch: self.fallback_epoch,
+            shared: Arc::clone(shared),
+            spans,
+        })
+    }
+
+    fn plan_shared_alloc_load_for_chunk_alloc(&self, chunk: usize) -> Option<SharedAllocLoadPlan> {
+        let n = self.shared_block_count;
+        if n == 0 || self.alloc_pages == 0 {
+            return None;
+        }
+        let bits_per_page = self.block_size.saturating_mul(8);
+        if bits_per_page == 0 {
+            return None;
+        }
+        let Some(track) = self.shared_alloc.as_ref() else {
+            return self.plan_shared_alloc_load_for_pages(chunk, 0, 1);
+        };
+        let mut bit = track.cursor[chunk] % n;
+        let mut at_page_start = bit % bits_per_page == 0;
+        let mut checked = 0u64;
+        let base = self.chunk_alloc_offset(chunk);
+        let bitmap_len = bitmap_bytes(self.nentries) as usize;
+        while checked < u64::from(n) {
+            let local_page = (u64::from(bit) / u64::from(bits_per_page)) as usize;
+            let page = chunk * self.alloc_pages + local_page;
+            let page_first = (local_page as u32).saturating_mul(bits_per_page);
+            let page_end = page_first.saturating_add(bits_per_page).min(n);
+            if page_end <= bit {
+                return None;
+            }
+            if page_bit_test(&track.page_full, page) {
+                let skip = u64::from(page_end - bit);
+                if skip == 0 {
+                    return None;
+                }
+                checked = checked.saturating_add(skip);
+                bit = page_end % n;
+                at_page_start = true;
+                continue;
+            }
+            if !page_bit_test(&track.resident, page) {
+                return self.plan_shared_alloc_load_for_pages(chunk, local_page, local_page + 1);
+            }
+            let start = if at_page_start { page_first } else { bit };
+            if first_free_bit(&track.alloc[base..base + bitmap_len], start, page_end).is_some() {
+                return None;
+            }
+            checked = checked.saturating_add(u64::from(page_end - start));
+            bit = page_end % n;
+            at_page_start = true;
+        }
+        None
+    }
+
+    fn commit_loaded_shared_alloc(
+        &mut self,
+        plan_epoch: u64,
+        loaded: Vec<LoadedSharedAllocSpan>,
+    ) -> bool {
+        if self.fallback_epoch != plan_epoch || !self.shared_fallback {
+            return false;
+        }
+        self.ensure_shared_alloc_track();
+        let blk_bytes = self.block_size as usize;
+        let bitmap_len = bitmap_bytes(self.nentries) as usize;
+        let alloc_pages = self.alloc_pages;
+        for item in loaded {
+            let chunk = item.span.chunk;
+            let base = self.chunk_alloc_offset(chunk);
+            let track = self.shared_alloc.as_mut().expect("shared alloc");
+            for (idx, local_page) in (item.span.start_local..item.span.end_local).enumerate() {
+                let global_page = chunk * alloc_pages + local_page;
+                if page_bit_test(&track.resident, global_page) {
+                    continue;
+                }
+                let dst_start = base + local_page * blk_bytes;
+                let dst_end = (dst_start + blk_bytes).min(base + bitmap_len);
+                let page_len = dst_end.saturating_sub(dst_start);
+                if page_len > 0 {
+                    let src_start = idx * blk_bytes;
+                    track.alloc[dst_start..dst_end]
+                        .copy_from_slice(&item.bytes[src_start..src_start + page_len]);
+                }
+                page_bit_set(&mut track.resident, global_page);
+            }
+        }
+        true
     }
 
     fn ensure_alloc_blk(&mut self, chunk: usize, blk: u32) -> Result<()> {
         if blk == 0 {
             return Ok(());
         }
-        let local_page = alloc_page_for_block(blk, self.block_size);
-        let page = chunk * self.alloc_pages + local_page;
-        if local_page >= self.alloc_pages || page_bit_test(&self.alloc_resident, page) {
+        let Some(plan) = self.plan_alloc_load_for_blk(chunk, blk) else {
             return Ok(());
-        }
-        let fd = self.local_fd.as_raw_fd();
-        if (page as u32) < self.alloc_loaded {
-            self.read_alloc_pages(fd, chunk, local_page, local_page + 1)?;
-            if !self.block_remap {
-                self.merge_shared_alloc_pages(chunk, local_page, local_page + 1)?;
-            }
-            page_bit_set(&mut self.alloc_resident, page);
-            return Ok(());
-        }
-        // Pull any unloaded pages from `alloc_loaded` through `page` so a
-        // later-chunk allocation keeps `alloc_loaded` a contiguous prefix.
-        for earlier in (self.alloc_loaded as usize)..=page {
-            if page_bit_test(&self.alloc_resident, earlier) {
-                continue;
-            }
-            let earlier_chunk = earlier / self.alloc_pages;
-            let earlier_local = earlier % self.alloc_pages;
-            self.read_alloc_pages(fd, earlier_chunk, earlier_local, earlier_local + 1)?;
-            if !self.block_remap {
-                self.merge_shared_alloc_pages(earlier_chunk, earlier_local, earlier_local + 1)?;
-            }
-            page_bit_set(&mut self.alloc_resident, earlier);
-        }
-        self.advance_alloc_loaded()?;
+        };
+        let epoch = plan.epoch;
+        let loaded = plan.execute(&self.name)?;
+        self.commit_loaded_alloc(epoch, loaded)?;
         Ok(())
     }
 
@@ -1839,17 +2147,17 @@ impl Image {
     fn attach_local_meta(&mut self) -> Result<()> {
         let len = usize::try_from(self.data_begin)
             .map_err(|_| Error::einval(format!("{}: metadata region is too large", self.name)))?;
-        self.meta = Some(LocalMeta::map(
+        self.meta = Some(Arc::new(LocalMeta::map(
             self.local_fd.as_raw_fd(),
             len,
             self.writable,
-        )?);
+        )?));
         let extra = self.chunk_count.saturating_sub(1) as usize;
         self.chunk_metas = (0..extra).map(|_| OnceLock::new()).collect();
         Ok(())
     }
 
-    fn chunk_meta_mapping(&self, off: u64) -> Option<(&LocalMeta, usize)> {
+    fn chunk_meta_mapping(&self, off: u64) -> Option<(&Arc<LocalMeta>, usize)> {
         if let Some(meta) = &self.meta {
             if let Ok(rel) = usize::try_from(off) {
                 if rel < meta.len {
@@ -1874,6 +2182,7 @@ impl Image {
                             self.writable,
                         )
                         .ok()
+                        .map(Arc::new)
                     });
                     if let Some(meta) = mapped {
                         if let Ok(rel) = usize::try_from(in_chunk) {
@@ -1922,9 +2231,103 @@ impl Image {
         Ok(raw[0])
     }
 
-    /// Returns `true` when it is safe to store into `MAP_SHARED` metadata, or
-    /// `false` when `fallocate` failed with a space/I/O error (e.g., `ENOSPC` /
-    /// `EDQUOT`), telling `mirror_bytes` to fall back to `pwrite_full` instead
+    /// Plan unmaterialized 512 KiB metadata bands covering `[off, off + len)`
+    /// for unlocked `FIEMAP` + `fallocate` + `touch_range_in_place` execution.
+    /// Does not perform any blocking I/O.
+    fn plan_meta_bands_for_range(&self, off: u64, len: usize, out: &mut Vec<PlannedMetaBand>) {
+        if self.meta_band_bytes == 0
+            || !self.writable
+            || len == 0
+            || off < self.chunk_meta_offset
+            || self.prealloc_disabled.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let stride = chunk_stride(self.chunk_meta_bytes, self.chunk_blocks, self.block_size);
+        let rel_total = off - self.chunk_meta_offset;
+        let chunk = (rel_total / stride) as usize;
+        if chunk >= self.chunk_count as usize {
+            return;
+        }
+        let in_chunk = rel_total % stride;
+        if in_chunk >= self.meta_materializable_len {
+            return;
+        }
+        let start_blks = (PREALLOC_RAMP_START_BYTES / u64::from(self.block_size)).max(1) as u32;
+        let before_ramp = self.prealloc_seq_run.get(chunk).copied().unwrap_or(0) < start_blks
+            && self.prealloc_end.get(chunk).copied().unwrap_or(0) == 0;
+        if before_ramp {
+            return;
+        }
+        let end_in_chunk = in_chunk
+            .saturating_add(len as u64)
+            .min(self.meta_materializable_len);
+        let first_band = (in_chunk / self.meta_band_bytes) as usize;
+        let last_band = ((end_in_chunk - 1) / self.meta_band_bytes) as usize;
+        let meta_at = self.chunk_meta_at(chunk);
+        for band in first_band..=last_band {
+            let bit_idx = chunk * self.meta_bands_per_chunk + band;
+            let word = bit_idx / 64;
+            if word >= self.meta_band_bits.len() {
+                break;
+            }
+            let mask = 1u64 << (bit_idx % 64);
+            if (self.meta_band_bits[word] & mask) != 0
+                || (self.meta_band_shared_bits[word] & mask) != 0
+            {
+                continue;
+            }
+            if out.iter().any(|p| p.chunk == chunk && p.band == band) {
+                continue;
+            }
+            let band_rel_start = (band as u64) * self.meta_band_bytes;
+            let band_rel_end =
+                (band_rel_start + self.meta_band_bytes).min(self.meta_materializable_len);
+            let band_len = band_rel_end - band_rel_start;
+            let band_file_off = meta_at + band_rel_start;
+            if usize::try_from(band_len).is_err() {
+                continue;
+            }
+            let Some((meta, rel)) = self.chunk_meta_mapping(band_file_off) else {
+                continue;
+            };
+            out.push(PlannedMetaBand {
+                chunk,
+                band,
+                file_off: band_file_off,
+                len: band_len,
+                rel,
+                meta: Arc::clone(meta),
+            });
+        }
+    }
+
+    fn plan_meta_bands_for_pages(
+        &self,
+        chunk: usize,
+        start_local: u32,
+        count: usize,
+        out: &mut Vec<PlannedMetaBand>,
+    ) {
+        if count == 0 || self.meta_band_bytes == 0 || !self.writable {
+            return;
+        }
+        let meta_at = self.chunk_meta_at(chunk);
+        let map_off = chunk_map_begin(meta_at) + u64::from(start_local) * 4;
+        self.plan_meta_bands_for_range(map_off, count * 4, out);
+        let first_local = start_local as usize;
+        let last_local = first_local + count - 1;
+        let first_rel_byte = first_local / 8;
+        let last_rel_byte = last_local / 8;
+        let delta_off = chunk_delta_bitmap_begin(meta_at, self.chunk_blocks, self.block_size)
+            + first_rel_byte as u64;
+        self.plan_meta_bands_for_range(delta_off, last_rel_byte - first_rel_byte + 1, out);
+    }
+
+    /// Pure non-blocking check: returns `true` when it is safe to store into
+    /// `MAP_SHARED` metadata, or `false` when any covered band has not yet been
+    /// materialized (below ramp-up threshold, reflink-shared, or `ENOSPC` /
+    /// `EDQUOT` fallback), telling `mirror_bytes` to use `pwrite_full` instead
     /// of risking `SIGBUS` on a sparse `MAP_SHARED` fault.
     fn maybe_materialize_meta_bands(&mut self, off: u64, len: usize) -> bool {
         if self.meta_band_bytes == 0
@@ -1950,12 +2353,6 @@ impl Image {
             .min(self.meta_materializable_len);
         let first_band = (in_chunk / self.meta_band_bytes) as usize;
         let last_band = ((end_in_chunk - 1) / self.meta_band_bytes) as usize;
-        let start_blks = (PREALLOC_RAMP_START_BYTES / u64::from(self.block_size)).max(1) as u32;
-        let before_ramp = self.prealloc_seq_run.get(chunk).copied().unwrap_or(0) < start_blks
-            && self.prealloc_end.get(chunk).copied().unwrap_or(0) == 0;
-        let meta_at = self.chunk_meta_at(chunk);
-        let fd = self.local_fd.as_raw_fd();
-        let mut all_ready = true;
         for band in first_band..=last_band {
             let bit_idx = chunk * self.meta_bands_per_chunk + band;
             let word = bit_idx / 64;
@@ -1963,67 +2360,11 @@ impl Image {
                 break;
             }
             let mask = 1u64 << (bit_idx % 64);
-            if (self.meta_band_bits[word] & mask) != 0 {
-                continue;
-            }
-            if (self.meta_band_shared_bits[word] & mask) != 0 || before_ramp {
-                // Before the 256 KiB ramp-up threshold (or on a reflink-shared
-                // band intentionally left un-unshared), route writes through
-                // `pwrite_full` instead of `MAP_SHARED` so ENOSPC/EDQUOT
-                // returns an I/O error rather than risking SIGBUS, while
-                // avoiding `FIEMAP`, `UNSHARE_RANGE`, and 512 KiB `fallocate`.
-                all_ready = false;
-                continue;
-            }
-            let band_rel_start = (band as u64) * self.meta_band_bytes;
-            let band_rel_end =
-                (band_rel_start + self.meta_band_bytes).min(self.meta_materializable_len);
-            let band_len = band_rel_end - band_rel_start;
-            let band_file_off = meta_at + band_rel_start;
-            let Ok(band_len_usize) = usize::try_from(band_len) else {
-                continue;
-            };
-            let Some((meta, rel)) = self.chunk_meta_mapping(band_file_off) else {
-                continue;
-            };
-            let extents = probe_range_extents(fd, band_file_off, band_len);
-            if extents.is_private_written() {
-                self.meta_band_bits[word] |= mask;
-                continue;
-            }
-            // A reflink-shared metadata band already has physical extents on
-            // disk from its cloned parent. Avoid synchronously calling
-            // `FALLOC_FL_UNSHARE_RANGE` on 512 KiB inside the image write lock
-            // (which stalls concurrent Resume/Pause on XFS AG locks); record
-            // the band and route writes via `pwrite_full` so XFS CoWs only the
-            // dirtied 4 KiB metadata pages without risking MAP_SHARED SIGBUS.
-            if extents.has_shared {
-                self.meta_band_shared_bits[word] |= mask;
-                all_ready = false;
-                continue;
-            }
-            // Reserve backing blocks via fallocate before faulting MAP_SHARED
-            // pages so ENOSPC/EDQUOT falls back to `pwrite_full` instead of
-            // risking SIGBUS, and XFS allocates one contiguous physical extent
-            // before `touch_range_in_place` converts the entire band to written.
-            if let Err(err) = fallocate_keep_size(fd, band_file_off, band_len) {
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
-                ) {
-                    self.prealloc_disabled.store(true, Ordering::Relaxed);
-                    break;
-                }
-                all_ready = false;
-                continue;
-            }
-            if meta.touch_range_in_place(rel, band_len_usize) {
-                self.meta_band_bits[word] |= mask;
-            } else {
-                all_ready = false;
+            if (self.meta_band_bits[word] & mask) == 0 {
+                return false;
             }
         }
-        all_ready
+        true
     }
 
     fn mirror_bytes(&mut self, off: u64, src: &[u8]) -> Result<()> {
@@ -2600,22 +2941,23 @@ impl Image {
             .map_err(|e| Error::from_io(&format!("fdatasync shared {}", self.name), e))
     }
 
-    /// OR the local allocation prefix into the shared bitmap. Pages the daemon
-    /// has not loaded are read from the local file; resident pages use memory.
-    fn publish_alloc_prefix(&mut self) -> Result<()> {
+    /// Snapshot the local allocation prefix `[0, alloc_loaded)` so it can be
+    /// OR-published into the shared bitmap outside `RwLock::write`.
+    fn build_publish_alloc_plan(&self) -> Result<Option<PublishAllocPlan>> {
         let pages = self.alloc_loaded as usize;
         if pages == 0 {
-            return Ok(());
+            return Ok(None);
         }
-        if self.shared.is_none() {
+        let Some(shared) = self.shared.as_ref() else {
             return Err(Error::einval(format!(
                 "{}: shared fallback needs a shared file",
                 self.name
             )));
-        }
-        let local = self.local_fd.as_raw_fd();
+        };
+        let local_fd = self.local_fd.as_raw_fd();
         let block = self.block_size as usize;
         let bitmap_len = bitmap_bytes(self.nentries) as usize;
+        let mut plan_pages = Vec::with_capacity(pages);
         for page in 0..pages {
             let chunk = page / self.alloc_pages;
             let local_page = page % self.alloc_pages;
@@ -2625,38 +2967,35 @@ impl Image {
             if start >= end {
                 continue;
             }
-            let mut local_bytes = vec![0u8; end - start];
             let off = chunk_alloc_bitmap_begin(
                 self.chunk_meta_at(chunk),
                 self.chunk_blocks,
                 self.block_size,
             ) + (local_page as u64) * (self.block_size as u64);
-            if page_bit_test(&self.alloc_resident, page) {
-                local_bytes.copy_from_slice(&self.alloc[start..end]);
+            let resident_bytes = if page_bit_test(&self.alloc_resident, page) {
+                Some(self.alloc[start..end].to_vec())
             } else {
-                pread_full(local, &mut local_bytes, off).map_err(|e| {
-                    Error::from_io(&format!("read allocation bitmap {}", self.name), e)
-                })?;
-            }
-            let mut shared_bytes = vec![0u8; end - start];
-            {
-                let volume = self.shared.as_deref().expect("shared volume");
-                volume_read(volume, off, &mut shared_bytes).map_err(|e| {
-                    Error::from_io(&format!("read shared allocation bitmap {}", self.name), e)
-                })?;
-            }
-            let mut changed = false;
-            for (dst, src) in shared_bytes.iter_mut().zip(&local_bytes) {
-                let merged = *dst | *src;
-                changed |= merged != *dst;
-                *dst = merged;
-            }
-            if changed {
-                let volume = self.shared.as_deref().expect("shared volume");
-                volume_write(volume, off, &shared_bytes).map_err(|e| {
-                    Error::from_io(&format!("write shared allocation bitmap {}", self.name), e)
-                })?;
-            }
+                None
+            };
+            plan_pages.push(PublishAllocPage {
+                off,
+                len: end - start,
+                resident_bytes,
+            });
+        }
+        Ok(Some(PublishAllocPlan {
+            name: self.name.clone(),
+            local_fd,
+            shared: Arc::clone(shared),
+            pages: plan_pages,
+        }))
+    }
+
+    /// OR the local allocation prefix into the shared bitmap. Pages the daemon
+    /// has not loaded are read from the local file; resident pages use memory.
+    fn publish_alloc_prefix(&mut self) -> Result<()> {
+        if let Some(plan) = self.build_publish_alloc_plan()? {
+            plan.execute()?;
         }
         Ok(())
     }
@@ -2842,6 +3181,113 @@ impl Image {
             .ok_or_else(|| Error::new(libc::ENOSPC, format!("{}: no free block", self.name)))
     }
 
+    /// Claim the next free shared block in memory only (no remote I/O).
+    /// Callers must preload any non-resident shared allocation bitmap pages
+    /// outside `RwLock::write` via `plan_shared_alloc_load_for_chunk_alloc` and
+    /// persist the updated bitmap byte outside `RwLock::write`.
+    fn claim_shared_block_mem(&mut self, chunk: usize) -> Result<u32> {
+        self.ensure_shared_alloc_track();
+        let n = self.shared_block_count;
+        if n == 0 {
+            return Err(Error::new(
+                libc::ENOSPC,
+                format!("{}: no free block", self.name),
+            ));
+        }
+        let bits_per_page = self.block_size.saturating_mul(8);
+        if bits_per_page == 0 {
+            return Err(Error::new(
+                libc::ENOSPC,
+                format!("{}: no free block", self.name),
+            ));
+        }
+        let base = self.chunk_alloc_offset(chunk);
+        let bitmap_len = bitmap_bytes(self.nentries) as usize;
+        let alloc_pages = self.alloc_pages;
+        let track = self.shared_alloc.as_mut().expect("shared alloc");
+        let mut checked = 0u64;
+        let mut at_page_start = track.cursor[chunk] % n % bits_per_page == 0;
+        while checked < u64::from(n) {
+            let bit = track.cursor[chunk] % n;
+            let local_page = (u64::from(bit) / u64::from(bits_per_page)) as usize;
+            let page = chunk * alloc_pages + local_page;
+            let page_first = (local_page as u32).saturating_mul(bits_per_page);
+            let page_end = page_first.saturating_add(bits_per_page).min(n);
+            if page_end <= bit {
+                break;
+            }
+            if page_bit_test(&track.page_full, page) {
+                let skip = u64::from(page_end - bit);
+                if skip == 0 {
+                    break;
+                }
+                checked = checked.saturating_add(skip);
+                track.cursor[chunk] = page_end % n;
+                at_page_start = true;
+                continue;
+            }
+            debug_assert!(page_bit_test(&track.resident, page));
+            let start = if at_page_start { page_first } else { bit };
+            if let Some(found_bit) =
+                first_free_bit(&track.alloc[base..base + bitmap_len], start, page_end)
+            {
+                let blk = found_bit + 1;
+                let bit_idx = base * 8 + found_bit as usize;
+                track.alloc[bit_idx / 8] |= 1u8 << (bit_idx % 8);
+                track.cursor[chunk] = blk % n;
+                return Ok(blk);
+            }
+            checked = checked.saturating_add(u64::from(page_end - start));
+            if start == page_first {
+                page_bit_set(&mut track.page_full, page);
+            }
+            track.cursor[chunk] = page_end % n;
+            at_page_start = true;
+        }
+        Err(Error::new(
+            libc::ENOSPC,
+            format!("{}: no free block", self.name),
+        ))
+    }
+
+    fn unclaim_shared_block_mem(&mut self, chunk: usize, blk: u32) {
+        let base = self.chunk_alloc_offset(chunk);
+        let bit = base * 8 + (blk - 1) as usize;
+        let page = chunk * self.alloc_pages + alloc_page_for_block(blk, self.block_size);
+        if let Some(track) = self.shared_alloc.as_mut() {
+            if bit / 8 < track.alloc.len() {
+                track.alloc[bit / 8] &= !(1u8 << (bit % 8));
+            }
+            page_bit_clear(&mut track.page_full, page);
+            if track.cursor[chunk] > 0 {
+                track.cursor[chunk] = track.cursor[chunk].min(blk - 1);
+            }
+        }
+    }
+
+    fn shared_alloc_byte_at(&self, chunk: usize, blk: u32) -> Result<(u64, u8)> {
+        let track = self.shared_alloc.as_ref().ok_or_else(|| {
+            Error::eio(format!(
+                "{}: shared allocation bitmap is not initialized",
+                self.name
+            ))
+        })?;
+        let base = self.chunk_alloc_offset(chunk);
+        let index = base + (blk as usize - 1) / 8;
+        if index >= track.alloc.len() {
+            return Err(Error::eio(format!(
+                "{}: allocation bit {blk} is out of range",
+                self.name
+            )));
+        }
+        let off = chunk_alloc_bitmap_begin(
+            self.chunk_meta_at(chunk),
+            self.chunk_blocks,
+            self.block_size,
+        ) + (index - base) as u64;
+        Ok((off, track.alloc[index]))
+    }
+
     fn release_shared_claim(&mut self, chunk: usize, blk: u32) -> Result<()> {
         let base = self.chunk_alloc_offset(chunk);
         let bit = base * 8 + (blk - 1) as usize;
@@ -3013,9 +3459,9 @@ impl Image {
                 self.name
             ))
         })?;
-        // Only unlocked reads clone the handle, under the image lock. Avoid
-        // punching through a buffered read that started before fallback.
-        if volume.can_punch_hole() && Arc::strong_count(volume) == 1 {
+        // Avoid punching through a buffered unlocked read that started before
+        // fallback.
+        if volume.can_punch_hole() && self.unlocked_shared_reads.load(Ordering::Acquire) == 0 {
             return volume
                 .zero_range(off, len)
                 .map_err(|e| Error::from_io(&format!("discard {}", self.name), e));
@@ -3417,11 +3863,14 @@ impl ExportSession {
                         volume_read(volume.as_ref(), off, dst)
                     } else {
                         let volume = Arc::clone(volume);
+                        let _shared_read_guard =
+                            UnlockedSharedReadGuard::enter(&self.img.unlocked_shared_reads);
                         drop(img);
                         // Rate limiting can sleep outside deferred I/O workers.
                         self.img.storage.shared.read.charge_request(1, bytes)?;
                         let result = volume_read(volume.as_ref(), off, dst);
                         drop(volume);
+                        drop(_shared_read_guard);
                         img = read_unpoison(&self.img.inner);
                         // Even the next run's first mapping may have changed.
                         pending = None;
@@ -3902,6 +4351,224 @@ struct FlushGate {
     on_wait: Option<std::sync::mpsc::Sender<()>>,
 }
 
+struct PlannedMetaBand {
+    chunk: usize,
+    band: usize,
+    file_off: u64,
+    len: u64,
+    rel: usize,
+    meta: Arc<LocalMeta>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetaBandOutcome {
+    Ready,
+    Shared,
+}
+
+struct AllocLoadSpan {
+    chunk: usize,
+    start_local: usize,
+    end_local: usize,
+    file_off: u64,
+    byte_len: usize,
+}
+
+struct AllocLoadPlan {
+    epoch: u64,
+    fd: RawFd,
+    shared: Option<Arc<dyn SharedVolume>>,
+    block_remap: bool,
+    block_size: usize,
+    spans: Vec<AllocLoadSpan>,
+}
+
+struct LoadedAllocSpan {
+    span: AllocLoadSpan,
+    merged: Vec<u8>,
+    page_changed: Vec<bool>,
+}
+
+impl AllocLoadPlan {
+    fn execute(&self, name: &str) -> Result<Vec<LoadedAllocSpan>> {
+        let mut out = Vec::with_capacity(self.spans.len());
+        for span in &self.spans {
+            let mut local_buf = vec![0u8; span.byte_len];
+            pread_full(self.fd, &mut local_buf, span.file_off)
+                .map_err(|e| Error::from_io(&format!("read allocation bitmap {name}"), e))?;
+            let page_count = span.end_local - span.start_local;
+            let mut page_changed = vec![false; page_count];
+            if !self.block_remap {
+                if let Some(volume) = self.shared.as_deref() {
+                    let mut shared_buf = vec![0u8; span.byte_len];
+                    volume_read(volume, span.file_off, &mut shared_buf).map_err(|e| {
+                        Error::from_io(&format!("read shared allocation bitmap {name}"), e)
+                    })?;
+                    for (idx, changed) in page_changed.iter_mut().enumerate() {
+                        let start = idx * self.block_size;
+                        let end = (start + self.block_size).min(span.byte_len);
+                        for (dst, &src) in local_buf[start..end]
+                            .iter_mut()
+                            .zip(&shared_buf[start..end])
+                        {
+                            let merged = *dst | src;
+                            if merged != *dst {
+                                *dst = merged;
+                                *changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(LoadedAllocSpan {
+                span: AllocLoadSpan {
+                    chunk: span.chunk,
+                    start_local: span.start_local,
+                    end_local: span.end_local,
+                    file_off: span.file_off,
+                    byte_len: span.byte_len,
+                },
+                merged: local_buf,
+                page_changed,
+            });
+        }
+        Ok(out)
+    }
+}
+
+struct SharedAllocLoadSpan {
+    chunk: usize,
+    start_local: usize,
+    end_local: usize,
+    file_off: u64,
+    byte_len: usize,
+}
+
+struct SharedAllocLoadPlan {
+    epoch: u64,
+    shared: Arc<dyn SharedVolume>,
+    spans: Vec<SharedAllocLoadSpan>,
+}
+
+struct LoadedSharedAllocSpan {
+    span: SharedAllocLoadSpan,
+    bytes: Vec<u8>,
+}
+
+impl SharedAllocLoadPlan {
+    fn execute(&self, name: &str) -> Result<Vec<LoadedSharedAllocSpan>> {
+        let mut out = Vec::with_capacity(self.spans.len());
+        for span in &self.spans {
+            let mut bytes = vec![0u8; span.byte_len];
+            volume_read(self.shared.as_ref(), span.file_off, &mut bytes)
+                .map_err(|e| Error::from_io(&format!("read shared allocation bitmap {name}"), e))?;
+            out.push(LoadedSharedAllocSpan {
+                span: SharedAllocLoadSpan {
+                    chunk: span.chunk,
+                    start_local: span.start_local,
+                    end_local: span.end_local,
+                    file_off: span.file_off,
+                    byte_len: span.byte_len,
+                },
+                bytes,
+            });
+        }
+        Ok(out)
+    }
+}
+
+struct PublishAllocPage {
+    off: u64,
+    len: usize,
+    resident_bytes: Option<Vec<u8>>,
+}
+
+struct PublishAllocPlan {
+    name: String,
+    local_fd: RawFd,
+    shared: Arc<dyn SharedVolume>,
+    pages: Vec<PublishAllocPage>,
+}
+
+impl PublishAllocPlan {
+    fn execute(&self) -> Result<()> {
+        for page in &self.pages {
+            let local_bytes = if let Some(bytes) = &page.resident_bytes {
+                bytes.clone()
+            } else {
+                let mut buf = vec![0u8; page.len];
+                pread_full(self.local_fd, &mut buf, page.off).map_err(|e| {
+                    Error::from_io(&format!("read allocation bitmap {}", self.name), e)
+                })?;
+                buf
+            };
+            let mut shared_bytes = vec![0u8; page.len];
+            volume_read(self.shared.as_ref(), page.off, &mut shared_bytes).map_err(|e| {
+                Error::from_io(&format!("read shared allocation bitmap {}", self.name), e)
+            })?;
+            let mut changed = false;
+            for (dst, src) in shared_bytes.iter_mut().zip(&local_bytes) {
+                let merged = *dst | *src;
+                changed |= merged != *dst;
+                *dst = merged;
+            }
+            if changed {
+                volume_write(self.shared.as_ref(), page.off, &shared_bytes).map_err(|e| {
+                    Error::from_io(&format!("write shared allocation bitmap {}", self.name), e)
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum SharedPageOp<'a> {
+    Write(&'a [u8]),
+    Discard,
+}
+
+struct SharedPageClaim {
+    page: u64,
+    chunk: usize,
+    local: u32,
+    blk: u32,
+    fresh: bool,
+    local_ent: u32,
+    shared_ent: u32,
+    data_begin: u64,
+    chunk_meta: u64,
+}
+
+struct ReclaimPreallocPlan {
+    fd: RawFd,
+    punches: Vec<(u64, u64)>,
+}
+
+impl ReclaimPreallocPlan {
+    fn execute(self) {
+        for (off, len) in self.punches {
+            punch_hole_best_effort(self.fd, off, len);
+        }
+    }
+}
+
+struct UnlockedSharedReadGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> UnlockedSharedReadGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for UnlockedSharedReadGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct ImageEntry {
     pub name: String,
     pub writable: AtomicBool,
@@ -3912,10 +4579,78 @@ pub struct ImageEntry {
     page_locks: Vec<RwLock<()>>,
     flush_gate: Mutex<FlushGate>,
     flush_cv: Condvar,
+    /// Deduplicates unlocked 512 KiB metadata-band materialization I/O.
+    meta_materialize_lock: Mutex<()>,
+    /// Serializes unlocked `enter_shared_fallback` transitions.
+    fallback_gate: Mutex<bool>,
+    fallback_cv: Condvar,
+    /// Serializes remote writes to the shared allocation bitmap so concurrent
+    /// bit claims never clobber each other with stale bytes.
+    shared_alloc_io_lock: Mutex<()>,
+    /// Serializes `set_local_flags` updates outside `inner.write()`.
+    flags_lock: Mutex<()>,
+    /// Number of unlocked shared reads currently in flight.
+    unlocked_shared_reads: Arc<AtomicUsize>,
     /// Set if the underlying filesystem rejects `fallocate(FALLOC_FL_KEEP_SIZE)`.
     prealloc_disabled: Arc<AtomicBool>,
     /// Incremented whenever `reclaim_unused_prealloc` runs on `inner`.
     prealloc_epoch: Arc<AtomicU64>,
+}
+
+impl ImageEntry {
+    /// Flush dirty data and metadata using the staged "short lock extract ->
+    /// unlocked fdatasync / volume_sync -> short lock restore on error" pattern.
+    /// When `reclaim_prealloc` is `true`, unused preallocation tails are also
+    /// extracted under the short write lock and punched outside `inner`.
+    fn flush_unlocked(&self, reclaim_prealloc: bool, force_fdatasync: bool) -> Result<()> {
+        let generation = self.data_io.writebehind.snapshot_gen();
+        let (writable, fd, name, reclaim_plan, plan, shared) = {
+            let mut img = write_unpoison(&self.inner);
+            if !img.writable {
+                return Ok(());
+            }
+            let reclaim_plan = reclaim_prealloc.then(|| img.take_reclaim_prealloc_plan());
+            let plan = img.extract_flush_plan()?;
+            (
+                img.writable,
+                img.local_fd.as_raw_fd(),
+                img.name.clone(),
+                reclaim_plan,
+                plan,
+                img.shared.clone(),
+            )
+        };
+        if !writable {
+            return Ok(());
+        }
+        if let Some(reclaim_plan) = reclaim_plan {
+            reclaim_plan.execute();
+        }
+        let Some(plan) = plan else {
+            if force_fdatasync {
+                fdatasync_fd(fd).map_err(|e| Error::from_io(&format!("fdatasync {name}"), e))?;
+                self.data_io.writebehind.clear_if_unchanged(generation);
+            }
+            return Ok(());
+        };
+        let sync_shared = plan.sync_shared;
+        if let Err(err) = plan.execute(fd) {
+            plan.restore(&mut write_unpoison(&self.inner));
+            return Err(err);
+        }
+        self.data_io.writebehind.clear_if_unchanged(generation);
+        if sync_shared {
+            if let Some(volume) = shared.as_deref() {
+                if let Err(err) = volume_sync(volume)
+                    .map_err(|e| Error::from_io(&format!("fdatasync shared {name}"), e))
+                {
+                    write_unpoison(&self.inner).shared_data_dirty = true;
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Arc<ImageEntry> {
@@ -3923,6 +4658,7 @@ fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Ar
     let storage = Arc::clone(&img.storage);
     let prealloc_disabled = Arc::clone(&img.prealloc_disabled);
     let prealloc_epoch = Arc::clone(&img.prealloc_epoch);
+    let unlocked_shared_reads = Arc::clone(&img.unlocked_shared_reads);
     Arc::new(ImageEntry {
         name,
         writable: AtomicBool::new(writable),
@@ -3938,6 +4674,12 @@ fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Ar
             on_wait: None,
         }),
         flush_cv: Condvar::new(),
+        meta_materialize_lock: Mutex::new(()),
+        fallback_gate: Mutex::new(false),
+        fallback_cv: Condvar::new(),
+        shared_alloc_io_lock: Mutex::new(()),
+        flags_lock: Mutex::new(()),
+        unlocked_shared_reads,
         prealloc_disabled,
         prealloc_epoch,
     })
@@ -4539,7 +5281,9 @@ impl CubestorState {
             block_remap: false,
             flags_dirty: false,
             shared_fallback: false,
+            fallback_transitioning: false,
             fallback_epoch: 0,
+            unlocked_shared_reads: Arc::new(AtomicUsize::new(0)),
             shared_alloc: None,
             shared_data_dirty: false,
             cache_shared: false,
@@ -4747,7 +5491,9 @@ impl CubestorState {
             block_remap: linfo.block_remap(),
             flags_dirty: false,
             shared_fallback: (linfo.local_flags & CUBESTOR_L_F_FALLBACK) != 0,
+            fallback_transitioning: false,
             fallback_epoch: 0,
+            unlocked_shared_reads: Arc::new(AtomicUsize::new(0)),
             shared_alloc: None,
             shared_data_dirty: false,
             cache_shared: self.cache_shared,
@@ -4888,88 +5634,145 @@ impl CubestorState {
         }
         .ok_or_else(|| Error::new(libc::ENOENT, format!("{name}: export is not attached")))?;
 
-        let mut img = write_unpoison(&entry.inner);
-        let want_ro = img.readonly || (mask & CUBESTOR_L_F_READONLY) != 0;
-        let want_reclaim = img.reclaimable || (mask & CUBESTOR_L_F_RECLAIMABLE) != 0;
-        if want_reclaim && !want_ro {
-            return Err(Error::einval(format!(
-                "{name}: --reclaimable requires READONLY"
-            )));
-        }
-        if want_ro == img.readonly && want_reclaim == img.reclaimable {
-            return Ok(());
-        }
-        if want_reclaim && !img.reclaimable {
-            if img.shared_fallback {
+        let _flags_guard = lock_unpoison(&entry.flags_lock);
+
+        let (
+            writable,
+            want_ro,
+            want_reclaim,
+            local_fd,
+            local_header_begin,
+            img_name,
+            need_dev_write_check,
+        ) = {
+            let img = read_unpoison(&entry.inner);
+            let want_ro = img.readonly || (mask & CUBESTOR_L_F_READONLY) != 0;
+            let want_reclaim = img.reclaimable || (mask & CUBESTOR_L_F_RECLAIMABLE) != 0;
+            if want_reclaim && !want_ro {
                 return Err(Error::einval(format!(
-                    "{name}: cannot set RECLAIMABLE while shared fallback is active"
+                    "{name}: --reclaimable requires READONLY"
                 )));
             }
-            if img.live_sync_state() != CUBESTOR_SYNC_SYNCED {
-                if !img.delta {
+            if want_ro == img.readonly && want_reclaim == img.reclaimable {
+                return Ok(());
+            }
+            let mut need_dev_write_check = false;
+            if want_reclaim && !img.reclaimable {
+                if img.shared_fallback {
                     return Err(Error::einval(format!(
-                        "{name}: cannot set RECLAIMABLE on an unsynced non-delta volume"
+                        "{name}: cannot set RECLAIMABLE while shared fallback is active"
                     )));
                 }
-                let stamped = img.stamped_dev_write_sec.load(Ordering::Acquire);
-                let dev_write_time = if stamped != 0 {
-                    stamped
-                } else {
-                    let mut raw = [0u8; 8];
-                    let off = img.local_header_begin + CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME as u64;
-                    pread_full(img.local_fd.as_raw_fd(), &mut raw, off)
-                        .map_err(|e| Error::from_io(&format!("read metadata {}", img.name), e))?;
-                    u64::from_le_bytes(raw)
-                };
-                if dev_write_time != 0 {
-                    return Err(Error::einval(format!(
-                        "{name}: cannot set RECLAIMABLE on a volume with unpublished writes"
-                    )));
+                if img.live_sync_state() != CUBESTOR_SYNC_SYNCED {
+                    if !img.delta {
+                        return Err(Error::einval(format!(
+                            "{name}: cannot set RECLAIMABLE on an unsynced non-delta volume"
+                        )));
+                    }
+                    let stamped = img.stamped_dev_write_sec.load(Ordering::Acquire);
+                    if stamped != 0 {
+                        return Err(Error::einval(format!(
+                            "{name}: cannot set RECLAIMABLE on a volume with unpublished writes"
+                        )));
+                    }
+                    need_dev_write_check = true;
                 }
+            }
+            (
+                img.writable,
+                want_ro,
+                want_reclaim,
+                img.local_fd.as_raw_fd(),
+                img.local_header_begin,
+                img.name.clone(),
+                need_dev_write_check,
+            )
+        };
+
+        if need_dev_write_check {
+            let mut raw = [0u8; 8];
+            let off = local_header_begin + CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME as u64;
+            pread_full(local_fd, &mut raw, off)
+                .map_err(|e| Error::from_io(&format!("read metadata {img_name}"), e))?;
+            if u64::from_le_bytes(raw) != 0 {
+                return Err(Error::einval(format!(
+                    "{name}: cannot set RECLAIMABLE on a volume with unpublished writes"
+                )));
             }
         }
 
         let now = unix_time();
-        if img.writable {
-            let prev_ro = img.readonly;
-            let prev_reclaim = img.reclaimable;
-            img.readonly = want_ro;
-            img.reclaimable = want_reclaim;
-            if let Err(err) = img.mirror_local_flags().and_then(|()| {
+        if writable {
+            let (prev_ro, prev_reclaim, fd) = {
+                let mut img = write_unpoison(&entry.inner);
+                let cur_want_ro = img.readonly || (mask & CUBESTOR_L_F_READONLY) != 0;
+                let cur_want_reclaim = img.reclaimable || (mask & CUBESTOR_L_F_RECLAIMABLE) != 0;
+                if cur_want_ro == img.readonly && cur_want_reclaim == img.reclaimable {
+                    return Ok(());
+                }
+                if cur_want_reclaim && !img.reclaimable {
+                    if img.shared_fallback {
+                        return Err(Error::einval(format!(
+                            "{name}: cannot set RECLAIMABLE while shared fallback is active"
+                        )));
+                    }
+                    if img.live_sync_state() != CUBESTOR_SYNC_SYNCED {
+                        if !img.delta {
+                            return Err(Error::einval(format!(
+                                "{name}: cannot set RECLAIMABLE on an unsynced non-delta volume"
+                            )));
+                        }
+                        if img.stamped_dev_write_sec.load(Ordering::Acquire) != 0 {
+                            return Err(Error::einval(format!(
+                                "{name}: cannot set RECLAIMABLE on a volume with unpublished writes"
+                            )));
+                        }
+                    }
+                }
+                let prev_ro = img.readonly;
+                let prev_reclaim = img.reclaimable;
+                img.readonly = cur_want_ro;
+                img.reclaimable = cur_want_reclaim;
+                if let Err(err) = img.mirror_local_flags() {
+                    img.readonly = prev_ro;
+                    img.reclaimable = prev_reclaim;
+                    return Err(err);
+                }
                 img.stamp_local_time_at(CUBESTOR_LOCAL_OFF_META_WRITE_TIME, now);
-                fdatasync_fd(img.local_fd.as_raw_fd())
-                    .map_err(|e| Error::from_io(&format!("fdatasync {}", img.name), e))
-            }) {
+                (prev_ro, prev_reclaim, img.local_fd.as_raw_fd())
+            };
+            if let Err(e) = fdatasync_fd(fd) {
+                let mut img = write_unpoison(&entry.inner);
                 img.readonly = prev_ro;
                 img.reclaimable = prev_reclaim;
-                return Err(err);
+                let _ = img.mirror_local_flags();
+                return Err(Error::from_io(&format!("fdatasync {img_name}"), e));
             }
         } else {
-            let cur_st = fstat_fd(img.local_fd.as_raw_fd())
-                .map_err(|e| Error::from_io(&format!("fstat local {}", img.name), e))?;
+            let cur_st = fstat_fd(local_fd)
+                .map_err(|e| Error::from_io(&format!("fstat local {img_name}"), e))?;
             let wfd = openat_fd(
                 self.local_dirfd.as_raw_fd(),
                 name,
                 libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY,
                 0,
             )
-            .map_err(|e| Error::from_io(&format!("open local {}", img.name), e))?;
+            .map_err(|e| Error::from_io(&format!("open local {img_name}"), e))?;
             let wst = fstat_fd(wfd.as_raw_fd())
-                .map_err(|e| Error::from_io(&format!("fstat local {}", img.name), e))?;
+                .map_err(|e| Error::from_io(&format!("fstat local {img_name}"), e))?;
             if cur_st.st_nlink == 0
                 || wst.st_nlink == 0
                 || wst.st_dev != cur_st.st_dev
                 || wst.st_ino != cur_st.st_ino
             {
                 return Err(Error::eio(format!(
-                    "{}: local file changed while updating local flags",
-                    img.name
+                    "{img_name}: local file changed while updating local flags"
                 )));
             }
-            let flags_off = img.local_header_begin + CUBESTOR_LOCAL_OFF_FLAGS as u64;
+            let flags_off = local_header_begin + CUBESTOR_LOCAL_OFF_FLAGS as u64;
             let mut raw = [0u8; 8];
             pread_full(wfd.as_raw_fd(), &mut raw, flags_off)
-                .map_err(|e| Error::from_io(&format!("read local flags {}", img.name), e))?;
+                .map_err(|e| Error::from_io(&format!("read local flags {img_name}"), e))?;
             let mut flags = u64::from_le_bytes(raw);
             if want_ro {
                 flags |= CUBESTOR_L_F_READONLY;
@@ -4978,16 +5781,22 @@ impl CubestorState {
                 flags |= CUBESTOR_L_F_RECLAIMABLE;
             }
             pwrite_full(wfd.as_raw_fd(), &flags.to_le_bytes(), flags_off)
-                .map_err(|e| Error::from_io(&format!("write local flags {}", img.name), e))?;
+                .map_err(|e| Error::from_io(&format!("write local flags {img_name}"), e))?;
             if now != 0 {
-                let ts_off = img.local_header_begin + CUBESTOR_LOCAL_OFF_META_WRITE_TIME as u64;
+                let ts_off = local_header_begin + CUBESTOR_LOCAL_OFF_META_WRITE_TIME as u64;
                 pwrite_full(wfd.as_raw_fd(), &now.to_le_bytes(), ts_off)
-                    .map_err(|e| Error::from_io(&format!("write metadata {}", img.name), e))?;
+                    .map_err(|e| Error::from_io(&format!("write metadata {img_name}"), e))?;
             }
             fdatasync_fd(wfd.as_raw_fd())
-                .map_err(|e| Error::from_io(&format!("fdatasync {}", img.name), e))?;
-            img.readonly = want_ro;
-            img.reclaimable = want_reclaim;
+                .map_err(|e| Error::from_io(&format!("fdatasync {img_name}"), e))?;
+            let mut img = write_unpoison(&entry.inner);
+            if img.local_fd.as_raw_fd() != local_fd {
+                return Err(Error::eio(format!(
+                    "{img_name}: local file changed while updating local flags"
+                )));
+            }
+            img.readonly = img.readonly || want_ro;
+            img.reclaimable = img.reclaimable || want_reclaim;
         }
         Ok(())
     }
@@ -5012,11 +5821,7 @@ impl CubestorState {
         if !removed {
             return;
         }
-        let mut img = write_unpoison(&entry.inner);
-        if img.writable {
-            img.reclaim_unused_prealloc();
-            let _ = img.flush_locked();
-        }
+        let _ = entry.flush_unlocked(true, false);
     }
 
     pub fn flush_all_and_drain(&self) {
@@ -5026,11 +5831,7 @@ impl CubestorState {
         };
         if drained.len() <= 1 {
             for c in drained {
-                let mut img = write_unpoison(&c.entry.inner);
-                if img.writable {
-                    img.reclaim_unused_prealloc();
-                    let _ = img.flush_locked();
-                }
+                let _ = c.entry.flush_unlocked(true, false);
             }
             return;
         }
@@ -5047,11 +5848,7 @@ impl CubestorState {
                     let Some(c) = drained.get(idx) else {
                         break;
                     };
-                    let mut img = write_unpoison(&c.entry.inner);
-                    if img.writable {
-                        img.reclaim_unused_prealloc();
-                        let _ = img.flush_locked();
-                    }
+                    let _ = c.entry.flush_unlocked(true, false);
                 });
             }
         });
@@ -5272,6 +6069,720 @@ impl ExportSession {
         (succeeded, failed)
     }
 
+    /// Materialize planned 512 KiB metadata bands outside `RwLock::write`.
+    /// Serialized by `meta_materialize_lock` so concurrent writers do not
+    /// duplicate `FIEMAP` + `fallocate` + `touch_range_in_place` on the same
+    /// band. On `ENOSPC`/`EDQUOT`, the band stays unmarked so `mirror_bytes`
+    /// safely falls back to `pwrite_full` without risking `SIGBUS`.
+    fn finish_meta_bands(&self, fd: RawFd, bands: &[PlannedMetaBand]) {
+        if bands.is_empty() || self.img.prealloc_disabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
+        let mut updates: Vec<(usize, usize, MetaBandOutcome)> = Vec::new();
+        {
+            let _guard = lock_unpoison(&self.img.meta_materialize_lock);
+            for band in bands {
+                if self.img.prealloc_disabled.load(Ordering::Relaxed) {
+                    break;
+                }
+                let already_settled = {
+                    let img = read_unpoison(&self.img.inner);
+                    let bit_idx = band.chunk * img.meta_bands_per_chunk + band.band;
+                    let word = bit_idx / 64;
+                    if word >= img.meta_band_bits.len() {
+                        true
+                    } else {
+                        let mask = 1u64 << (bit_idx % 64);
+                        (img.meta_band_bits[word] & mask) != 0
+                            || (img.meta_band_shared_bits[word] & mask) != 0
+                    }
+                };
+                if already_settled {
+                    continue;
+                }
+                let Ok(band_len_usize) = usize::try_from(band.len) else {
+                    continue;
+                };
+                let extents = probe_range_extents(fd, band.file_off, band.len);
+                if extents.is_private_written() {
+                    updates.push((band.chunk, band.band, MetaBandOutcome::Ready));
+                    continue;
+                }
+                if extents.has_shared {
+                    updates.push((band.chunk, band.band, MetaBandOutcome::Shared));
+                    continue;
+                }
+                if let Err(err) = fallocate_keep_size(fd, band.file_off, band.len) {
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+                    ) {
+                        self.img.prealloc_disabled.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    continue;
+                }
+                if band.meta.touch_range_in_place(band.rel, band_len_usize) {
+                    updates.push((band.chunk, band.band, MetaBandOutcome::Ready));
+                }
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        let mut img = write_unpoison(&self.img.inner);
+        for (chunk, band, outcome) in updates {
+            let bit_idx = chunk * img.meta_bands_per_chunk + band;
+            let word = bit_idx / 64;
+            if word >= img.meta_band_bits.len() {
+                continue;
+            }
+            let mask = 1u64 << (bit_idx % 64);
+            match outcome {
+                MetaBandOutcome::Ready => img.meta_band_bits[word] |= mask,
+                MetaBandOutcome::Shared => img.meta_band_shared_bits[word] |= mask,
+            }
+        }
+    }
+
+    fn load_alloc_unlocked(&self, plan: AllocLoadPlan) -> Result<bool> {
+        let epoch = plan.epoch;
+        let loaded = plan.execute(&self.img.name)?;
+        let mut img = write_unpoison(&self.img.inner);
+        img.commit_loaded_alloc(epoch, loaded)
+    }
+
+    fn wait_for_fallback_transition(&self) {
+        let mut active = lock_unpoison(&self.img.fallback_gate);
+        while *active {
+            active = self
+                .img
+                .fallback_cv
+                .wait(active)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Reconcile shared-fallback state without holding `RwLock::write` across
+    /// `punch_hole_best_effort`, `publish_alloc_prefix`, or `fdatasync_shared`.
+    fn reconcile_image_unlocked(&self) -> Result<()> {
+        let low = self.state.fallback_low_bytes;
+        let high = self.state.fallback_high_bytes;
+        {
+            let img = read_unpoison(&self.img.inner);
+            if !img.fallback_transitioning && !self.needs_fallback_reconcile(&img) {
+                return Ok(());
+            }
+        }
+        loop {
+            let mut active = lock_unpoison(&self.img.fallback_gate);
+            if *active {
+                while *active {
+                    active = self
+                        .img
+                        .fallback_cv
+                        .wait(active)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                continue;
+            }
+            *active = true;
+            drop(active);
+
+            let res = self.reconcile_image_transition(low, high);
+
+            let mut active = lock_unpoison(&self.img.fallback_gate);
+            *active = false;
+            self.img.fallback_cv.notify_all();
+            return res;
+        }
+    }
+
+    fn reconcile_image_transition(&self, low: u64, high: u64) -> Result<()> {
+        let available = self.state.local_available.load(Ordering::Relaxed);
+        let phase1 = {
+            let mut img = write_unpoison(&self.img.inner);
+            if !img.has_shared() || img.device_writes_closed() {
+                return Ok(());
+            }
+            if low == 0 {
+                if img.shared_fallback {
+                    img.exit_shared_fallback()?;
+                }
+                return Ok(());
+            }
+            let want = shared_fallback_active(img.shared_fallback, available, low, high);
+            if want && (!img.shared_fallback || (!img.block_remap && img.alloc_loaded > 0)) {
+                img.fallback_transitioning = true;
+                img.data_io.writebehind.expedite();
+                let reclaim_plan = img.take_reclaim_prealloc_plan();
+                img.full = false;
+                if let Err(err) = img.mirror_global_flags() {
+                    img.fallback_transitioning = false;
+                    return Err(err);
+                }
+                img.reclaimable = false;
+                img.fallback_epoch = img.fallback_epoch.wrapping_add(1);
+                img.shared_fallback = true;
+                img.flags_dirty = true;
+                if let Err(err) = img.mirror_local_flags() {
+                    img.fallback_transitioning = false;
+                    return Err(err);
+                }
+                let publish_plan = if !img.block_remap && img.alloc_loaded > 0 {
+                    match img.build_publish_alloc_plan() {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            img.fallback_transitioning = false;
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    None
+                };
+                img.shared_alloc = Some(SharedAllocTrack::new(
+                    img.chunk_blocks,
+                    img.chunk_count,
+                    img.alloc_pages,
+                ));
+                Some((
+                    reclaim_plan,
+                    publish_plan,
+                    img.name.clone(),
+                    img.shared.clone(),
+                ))
+            } else if !want && img.shared_fallback {
+                img.exit_shared_fallback()?;
+                None
+            } else {
+                None
+            }
+        };
+
+        let Some((reclaim_plan, publish_plan, img_name, shared)) = phase1 else {
+            return Ok(());
+        };
+
+        reclaim_plan.execute();
+
+        let publish_res = if let Some(plan) = &publish_plan {
+            plan.execute().and_then(|()| {
+                if let Some(volume) = shared.as_deref() {
+                    volume_sync(volume)
+                        .map_err(|e| Error::from_io(&format!("fdatasync shared {img_name}"), e))
+                } else {
+                    Ok(())
+                }
+            })
+        } else {
+            Ok(())
+        };
+
+        let mut img = write_unpoison(&self.img.inner);
+        let commit_res = if publish_res.is_ok() && publish_plan.is_some() {
+            img.alloc.fill(0);
+            img.alloc_resident.fill(0);
+            img.alloc_dirty.fill(0);
+            img.alloc_page_full.fill(0);
+            img.any_alloc_dirty = false;
+            img.alloc_cursor.fill(0);
+            img.alloc_loaded = 0;
+            let alloc_loaded_off = img.local_header_begin + CUBESTOR_LOCAL_OFF_ALLOC_LOADED as u64;
+            img.mirror_u32(alloc_loaded_off, 0)
+        } else {
+            Ok(())
+        };
+        img.fallback_transitioning = false;
+        publish_res.and(commit_res)
+    }
+
+    fn persist_shared_alloc_byte_unlocked(
+        &self,
+        chunk: usize,
+        blk: u32,
+        shared: &Arc<dyn SharedVolume>,
+        epoch: u64,
+    ) -> Result<()> {
+        let _io_guard = lock_unpoison(&self.img.shared_alloc_io_lock);
+        let (off, byte, name) = {
+            let img = read_unpoison(&self.img.inner);
+            if img.fallback_epoch != epoch || !img.shared_fallback {
+                return Ok(());
+            }
+            let (off, byte) = img.shared_alloc_byte_at(chunk, blk)?;
+            (off, byte, img.name.clone())
+        };
+        volume_write(shared.as_ref(), off, &[byte])
+            .map_err(|e| Error::from_io(&format!("write shared allocation bitmap {name}"), e))
+    }
+
+    fn rollback_shared_claims_unlocked(
+        &self,
+        claims: &[SharedPageClaim],
+        shared: &Arc<dyn SharedVolume>,
+        epoch: u64,
+    ) {
+        let mut to_persist: Vec<(usize, u32)> = Vec::new();
+        {
+            let mut img = write_unpoison(&self.img.inner);
+            if img.fallback_epoch == epoch && img.shared_fallback {
+                for c in claims {
+                    if c.fresh {
+                        img.unclaim_shared_block_mem(c.chunk, c.blk);
+                        to_persist.push((c.chunk, c.blk));
+                    }
+                }
+            }
+        }
+        for (chunk, blk) in to_persist {
+            let _ = self.persist_shared_alloc_byte_unlocked(chunk, blk, shared, epoch);
+        }
+    }
+
+    fn commit_shared_claims_unlocked(
+        &self,
+        claims: &[SharedPageClaim],
+        crcs: &[Option<u32>],
+        epoch: u64,
+        vol_id: u64,
+        block_size: u32,
+        block_remap: bool,
+    ) -> Result<()> {
+        if claims.is_empty() {
+            return Ok(());
+        }
+        // Preload any local alloc bitmap pages needed for `release_local_block_on_fallback`
+        // and pre-materialize local meta bands outside `inner.write()`.
+        if block_remap {
+            loop {
+                let plan = {
+                    let img = read_unpoison(&self.img.inner);
+                    let mut found = None;
+                    for c in claims {
+                        if cubestor_is_block(c.local_ent) {
+                            let lblk = cubestor_block(c.local_ent);
+                            if lblk > 0 && lblk <= img.block_count {
+                                if let Some(p) = img.plan_alloc_load_for_blk(c.chunk, lblk) {
+                                    found = Some(p);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    found
+                };
+                match plan {
+                    Some(p) => {
+                        if !self.load_alloc_unlocked(p)? {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        let (meta_fd, meta_bands) = {
+            let img = read_unpoison(&self.img.inner);
+            let mut bands = Vec::new();
+            for c in claims {
+                img.plan_meta_bands_for_pages(c.chunk, c.local, 1, &mut bands);
+            }
+            (img.local_fd.as_raw_fd(), bands)
+        };
+        self.finish_meta_bands(meta_fd, &meta_bands);
+
+        let entries_per_page = (block_size as usize) / 4;
+        let mut img = write_unpoison(&self.img.inner);
+        for (idx, c) in claims.iter().enumerate() {
+            if let Some(crc) = crcs[idx] {
+                let pi = (c.local as usize) / entries_per_page;
+                let slot = (c.local as usize) % entries_per_page;
+                let key = SharedMetaKey {
+                    vol_id,
+                    kind: META_KIND_SHARED_CRC,
+                    chunk: c.chunk as u32,
+                    page: pi as u32,
+                };
+                img.shared_meta_cache.update_word(key, slot, crc);
+            }
+            if c.shared_ent != c.blk {
+                let key = SharedMetaKey {
+                    vol_id,
+                    kind: META_KIND_SHARED_MAP,
+                    chunk: c.chunk as u32,
+                    page: ((c.local as usize) / entries_per_page) as u32,
+                };
+                img.shared_meta_cache.update_word(
+                    key,
+                    (c.local as usize) % entries_per_page,
+                    c.blk,
+                );
+            }
+            if c.local_ent != CUBESTOR_ABSENT {
+                img.local_map_set(c.page, CUBESTOR_ABSENT)?;
+                img.mark_map(c.page);
+                if img.block_remap && cubestor_is_block(c.local_ent) {
+                    img.release_local_block_on_fallback(c.chunk, cubestor_block(c.local_ent))?;
+                }
+            }
+            img.delta_clear(c.page)?;
+        }
+        if img.fallback_epoch == epoch {
+            img.shared_data_dirty = true;
+            img.stamp_device_write();
+        }
+        Ok(())
+    }
+
+    /// Execute `shared_fallback` page writes or discards without holding
+    /// `RwLock::write` across remote `volume_write` / `zero_range`.
+    /// Caller must hold `page_locks` covering all `pages`.
+    /// Returns `Ok(true)` if executed in `shared_fallback`, or `Ok(false)` if
+    /// `shared_fallback` exited before claims were taken (caller should retry).
+    fn store_shared_pages_unlocked(&self, pages: &[u64], ops: &[SharedPageOp<'_>]) -> Result<bool> {
+        debug_assert_eq!(pages.len(), ops.len());
+        if pages.is_empty() {
+            return Ok(true);
+        }
+        // Pre-warm `shared_meta_cache` under `inner.read()` so `shared_map_get`
+        // inside the short `inner.write()` below does not block on `volume_read`.
+        {
+            let img = read_unpoison(&self.img.inner);
+            if img.has_shared() {
+                for &page in pages {
+                    let _ = img.shared_map_get(page)?;
+                }
+            }
+        }
+
+        let (
+            claims,
+            epoch,
+            shared,
+            data_verify,
+            block_size,
+            chunk_blocks,
+            vol_id,
+            block_remap,
+            name,
+        ) = loop {
+            let mut img = write_unpoison(&self.img.inner);
+            if img.device_writes_closed() {
+                return Err(img.device_write_error());
+            }
+            if img.fallback_transitioning {
+                drop(img);
+                self.wait_for_fallback_transition();
+                continue;
+            }
+            if !img.shared_fallback {
+                return Ok(false);
+            }
+            let Some(shared) = img.shared.as_ref().map(Arc::clone) else {
+                return Err(Error::einval(format!(
+                    "{}: shared fallback needs a shared file",
+                    img.name
+                )));
+            };
+            let mut claims: Vec<SharedPageClaim> = Vec::with_capacity(pages.len());
+            let mut need_load: Option<SharedAllocLoadPlan> = None;
+            let mut claim_err: Option<Error> = None;
+            for &page in pages {
+                let (chunk, local) = match img.split_page(page) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        claim_err = Some(e);
+                        break;
+                    }
+                };
+                let local_ent = match img.local_map_get(page) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        claim_err = Some(e);
+                        break;
+                    }
+                };
+                let shared_ent = match img.shared_map_get(page) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        claim_err = Some(e);
+                        break;
+                    }
+                };
+                let (blk, fresh) = if cubestor_is_block(shared_ent) {
+                    match img.checked_block(cubestor_block(shared_ent)) {
+                        Ok(b) => (b, false),
+                        Err(e) => {
+                            claim_err = Some(e);
+                            break;
+                        }
+                    }
+                } else if !img.block_remap && cubestor_is_block(local_ent) {
+                    match img.checked_block(cubestor_block(local_ent)) {
+                        Ok(b) => (b, false),
+                        Err(e) => {
+                            claim_err = Some(e);
+                            break;
+                        }
+                    }
+                } else {
+                    if let Some(plan) = img.plan_shared_alloc_load_for_chunk_alloc(chunk) {
+                        need_load = Some(plan);
+                        break;
+                    }
+                    match img.claim_shared_block_mem(chunk) {
+                        Ok(b) => (b, true),
+                        Err(e) => {
+                            claim_err = Some(e);
+                            break;
+                        }
+                    }
+                };
+                let data_begin = match img.data_begin_for_page(page) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if fresh {
+                            img.unclaim_shared_block_mem(chunk, blk);
+                        }
+                        claim_err = Some(e);
+                        break;
+                    }
+                };
+                let chunk_meta = img.chunk_meta_at(chunk);
+                claims.push(SharedPageClaim {
+                    page,
+                    chunk,
+                    local,
+                    blk,
+                    fresh,
+                    local_ent,
+                    shared_ent,
+                    data_begin,
+                    chunk_meta,
+                });
+            }
+            if let Some(plan) = need_load {
+                for c in &claims {
+                    if c.fresh {
+                        img.unclaim_shared_block_mem(c.chunk, c.blk);
+                    }
+                }
+                drop(img);
+                self.load_shared_alloc_unlocked(plan)?;
+                continue;
+            }
+            if let Some(err) = claim_err {
+                for c in &claims {
+                    if c.fresh {
+                        img.unclaim_shared_block_mem(c.chunk, c.blk);
+                    }
+                }
+                return Err(err);
+            }
+            break (
+                claims,
+                img.fallback_epoch,
+                shared,
+                img.data_verify,
+                img.block_size,
+                img.chunk_blocks,
+                img.vol_id,
+                img.block_remap,
+                img.name.clone(),
+            );
+        };
+
+        // Persist freshly claimed shared allocation bits outside `inner.write()`.
+        for (i, c) in claims.iter().enumerate() {
+            if c.fresh {
+                if let Err(err) =
+                    self.persist_shared_alloc_byte_unlocked(c.chunk, c.blk, &shared, epoch)
+                {
+                    self.rollback_shared_claims_unlocked(&claims[i..], &shared, epoch);
+                    // Also rollback earlier fresh claims since no data was written yet.
+                    self.rollback_shared_claims_unlocked(&claims[..i], &shared, epoch);
+                    return Err(err);
+                }
+            }
+        }
+
+        let mut crcs: Vec<Option<u32>> = vec![None; claims.len()];
+        let mut zero_buf: Option<Vec<u8>> = None;
+        for (i, (c, op)) in claims.iter().zip(ops.iter()).enumerate() {
+            let nbytes = match op {
+                SharedPageOp::Write(buf) => buf.len() as u64,
+                SharedPageOp::Discard => u64::from(block_size),
+            };
+            let step_res: Result<()> = (|| {
+                self.img.storage.shared.write.charge_request(1, nbytes)?;
+                let data_off = c.data_begin + (u64::from(c.blk) - 1) * u64::from(block_size);
+                match op {
+                    SharedPageOp::Write(data) => {
+                        volume_write(shared.as_ref(), data_off, data)
+                            .map_err(|e| Error::from_io(&format!("pwrite shared {name}"), e))?;
+                    }
+                    SharedPageOp::Discard => {
+                        let len = u64::from(block_size);
+                        if shared.can_punch_hole()
+                            && self.img.unlocked_shared_reads.load(Ordering::Acquire) == 0
+                        {
+                            shared
+                                .zero_range(data_off, len)
+                                .map_err(|e| Error::from_io(&format!("discard {name}"), e))?;
+                        } else {
+                            let zeros =
+                                zero_buf.get_or_insert_with(|| vec![0u8; block_size as usize]);
+                            volume_write(shared.as_ref(), data_off, zeros)
+                                .map_err(|e| Error::from_io(&format!("discard {name}"), e))?;
+                        }
+                    }
+                }
+                if data_verify {
+                    let crc = match op {
+                        SharedPageOp::Write(data) => crc32c(data),
+                        SharedPageOp::Discard => crc32c_zero_page(block_size),
+                    };
+                    let mut raw = [0u8; 4];
+                    store_crc32c(&mut raw, crc);
+                    let crc_off = chunk_crc_begin(c.chunk_meta, chunk_blocks, block_size)
+                        + u64::from(c.local) * 4;
+                    volume_write(shared.as_ref(), crc_off, &raw)
+                        .map_err(|e| Error::from_io(&format!("write shared CRC {name}"), e))?;
+                    crcs[i] = Some(crc);
+                }
+                if c.shared_ent != c.blk {
+                    let map_off = chunk_map_begin(c.chunk_meta) + u64::from(c.local) * 4;
+                    volume_write(shared.as_ref(), map_off, &c.blk.to_ne_bytes())
+                        .map_err(|e| Error::from_io(&format!("write shared map {name}"), e))?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = step_res {
+                if i > 0 {
+                    let _ = self.commit_shared_claims_unlocked(
+                        &claims[..i],
+                        &crcs[..i],
+                        epoch,
+                        vol_id,
+                        block_size,
+                        block_remap,
+                    );
+                }
+                self.rollback_shared_claims_unlocked(&claims[i..], &shared, epoch);
+                return Err(err);
+            }
+        }
+
+        self.commit_shared_claims_unlocked(&claims, &crcs, epoch, vol_id, block_size, block_remap)?;
+        Ok(true)
+    }
+
+    /// Execute `shared_fallback` zero/discard for `pages` without holding
+    /// `RwLock::write` across remote I/O. Returns `Ok(true)` if handled in
+    /// `shared_fallback`, or `Ok(false)` if `shared_fallback` exited.
+    fn zero_fallback_pages_unlocked(&self, pages: &[u64], punch: bool) -> Result<bool> {
+        if pages.is_empty() {
+            return Ok(true);
+        }
+        let block_size = {
+            let img = read_unpoison(&self.img.inner);
+            if img.has_shared() {
+                for &page in pages {
+                    let _ = img.shared_map_get(page)?;
+                }
+            }
+            img.block_size as usize
+        };
+        let mut remote_pages: Vec<u64> = Vec::new();
+        loop {
+            let mut img = write_unpoison(&self.img.inner);
+            if img.device_writes_closed() {
+                return Err(img.device_write_error());
+            }
+            if img.fallback_transitioning {
+                drop(img);
+                self.wait_for_fallback_transition();
+                continue;
+            }
+            if !img.shared_fallback {
+                return Ok(false);
+            }
+            // Preload any local alloc bitmap pages needed for local zero releases
+            // before mutating metadata.
+            if img.block_remap && punch {
+                let mut need_alloc = None;
+                for &page in pages {
+                    let local_ent = img.local_map_get(page)?;
+                    if cubestor_is_block(local_ent) {
+                        let shared_ent = img.shared_map_get(page)?;
+                        if !cubestor_is_block(shared_ent) {
+                            let (chunk, _) = img.split_page(page)?;
+                            let lblk = cubestor_block(local_ent);
+                            if lblk > 0 && lblk <= img.block_count {
+                                if let Some(p) = img.plan_alloc_load_for_blk(chunk, lblk) {
+                                    need_alloc = Some(p);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(plan) = need_alloc {
+                    drop(img);
+                    self.load_alloc_unlocked(plan)?;
+                    continue;
+                }
+            }
+            remote_pages.clear();
+            for &page in pages {
+                let (chunk, _) = img.split_page(page)?;
+                let local_ent = img.local_map_get(page)?;
+                if local_ent == CUBESTOR_ZERO {
+                    continue;
+                }
+                let shared_ent = img.shared_map_get(page)?;
+                if !cubestor_is_block(shared_ent)
+                    && (local_ent == CUBESTOR_ABSENT || (img.block_remap && punch))
+                {
+                    img.local_map_set(page, CUBESTOR_ZERO)?;
+                    img.mark_map(page);
+                    if img.block_remap && cubestor_is_block(local_ent) {
+                        img.release_local_block_on_fallback(chunk, cubestor_block(local_ent))?;
+                    }
+                    img.delta_clear(page)?;
+                    img.crc_set_zero_page(page)?;
+                    img.stamp_device_write();
+                } else {
+                    remote_pages.push(page);
+                }
+            }
+            break;
+        }
+        if remote_pages.is_empty() {
+            return Ok(true);
+        }
+        if punch {
+            let ops: Vec<SharedPageOp<'_>> = (0..remote_pages.len())
+                .map(|_| SharedPageOp::Discard)
+                .collect();
+            self.store_shared_pages_unlocked(&remote_pages, &ops)
+        } else {
+            let zeros = vec![0u8; block_size];
+            let ops: Vec<SharedPageOp<'_>> = (0..remote_pages.len())
+                .map(|_| SharedPageOp::Write(&zeros))
+                .collect();
+            self.store_shared_pages_unlocked(&remote_pages, &ops)
+        }
+    }
+
+    fn load_shared_alloc_unlocked(&self, plan: SharedAllocLoadPlan) -> Result<bool> {
+        let epoch = plan.epoch;
+        let loaded = plan.execute(&self.img.name)?;
+        let mut img = write_unpoison(&self.img.inner);
+        Ok(img.commit_loaded_shared_alloc(epoch, loaded))
+    }
+
     /// Execute planned `fallocate` ranges outside `RwLock::write`, rolling back
     /// failed windows and reconciling if a concurrent `reclaim_unused_prealloc`
     /// (e.g., `enter_shared_fallback`) ran while `fallocate` was in flight.
@@ -5284,37 +6795,53 @@ impl ExportSession {
         if failed.is_empty() && self.img.prealloc_epoch.load(Ordering::Acquire) == planned_epoch {
             return;
         }
-        let mut img = write_unpoison(&self.img.inner);
-        if img.prealloc_epoch.load(Ordering::Acquire) == planned_epoch {
-            if !failed.is_empty() {
-                img.rollback_prealloc_windows(&failed);
+        let mut plans_to_punch: Vec<ReclaimPreallocPlan> = Vec::new();
+        {
+            let mut img = write_unpoison(&self.img.inner);
+            if img.prealloc_epoch.load(Ordering::Acquire) == planned_epoch {
+                if !failed.is_empty() {
+                    img.rollback_prealloc_windows(&failed);
+                }
+                return;
             }
-            return;
-        }
-        if succeeded.is_empty() {
-            return;
-        }
-        if img.shared_fallback && !img.block_remap {
-            // Non-remap `enter_shared_fallback` cleared `alloc_resident` after
-            // publishing local's allocation prefix to shared. Reclaim unused
-            // blocks using the shared bitmap so the freshly-fallocated tail is
-            // punched immediately instead of leaked.
-            for r in succeeded {
-                img.reclaim_prealloc_range_from_shared(r);
+            if succeeded.is_empty() {
+                return;
             }
-            img.reclaim_unused_prealloc();
-            return;
+            if img.shared_fallback && !img.block_remap {
+                // Non-remap `enter_shared_fallback` cleared `alloc_resident` after
+                // publishing local's allocation prefix to shared. Preload any
+                // needed shared bitmap pages outside `inner.write()`, then build
+                // punch plans under a short lock.
+                let mut shared_plans = Vec::new();
+                for &r in &succeeded {
+                    let end_blk = r.end_blk.min(img.block_count);
+                    let start_page = alloc_page_for_block(r.start_blk, img.block_size);
+                    let end_page = alloc_page_for_block(end_blk, img.block_size);
+                    if let Some(p) =
+                        img.plan_shared_alloc_load_for_pages(r.chunk, start_page, end_page + 1)
+                    {
+                        shared_plans.push(p);
+                    }
+                }
+                drop(img);
+                for p in shared_plans {
+                    let _ = self.load_shared_alloc_unlocked(p);
+                }
+                let mut img = write_unpoison(&self.img.inner);
+                for &r in &succeeded {
+                    plans_to_punch.push(img.plan_reclaim_prealloc_range_from_shared(r));
+                }
+                plans_to_punch.push(img.take_reclaim_prealloc_plan());
+            } else {
+                for r in succeeded {
+                    img.record_prealloc_window(r.chunk, r.start_blk, r.end_blk);
+                }
+                plans_to_punch.push(img.take_reclaim_prealloc_plan());
+            }
         }
-        for r in succeeded {
-            img.record_prealloc_window(r.chunk, r.start_blk, r.end_blk);
+        for plan in plans_to_punch {
+            plan.execute();
         }
-        // Reclaim unconditionally after an epoch mismatch: if the concurrent
-        // reclaim ran before `fallocate` (e.g., `flush_all_and_drain` or
-        // `enter_shared_fallback`), this punches the freshly fallocated tail
-        // immediately; if it ran after `fallocate`, punching the already-holed
-        // range is a no-op and clearing `prealloc_end` avoids suppressing later
-        // sequential preallocation.
-        img.reclaim_unused_prealloc();
     }
 
     pub fn pread(&self, buf: &mut [u8], offset: u64) -> Result<()> {
@@ -5506,10 +7033,36 @@ impl ExportSession {
         epoch: u64,
     ) -> Result<()> {
         let _guards = lock_page_range(&self.img.page_locks, first_page, count, write_unpoison);
-        let mut claims = [(0u32, false); MAX_BATCH_PAGES];
-        let mut present = [false; MAX_BATCH_PAGES];
-        let mut any_claimed = false;
-        let (meta_fd, data_fd, data_begin, chunk, start_local, prealloc_ranges, prealloc_epoch) = {
+        // Pre-warm `shared_meta_cache` under `inner.read()` so `block_for_unmapped`
+        // does not perform `volume_read` inside `inner.write()`.
+        {
+            let img = read_unpoison(&self.img.inner);
+            if img.fallback_epoch != epoch || !img.shared_cache_active() {
+                return Ok(());
+            }
+            if !img.block_remap && !img.full && img.has_shared() {
+                for i in 0..count {
+                    let _ = img.shared_map_get(first_page + i as u64)?;
+                }
+            }
+        }
+
+        let mut claims;
+        let mut present;
+        let mut any_claimed;
+        let (
+            meta_fd,
+            data_fd,
+            data_begin,
+            chunk,
+            start_local,
+            prealloc_ranges,
+            meta_bands,
+            prealloc_epoch,
+        ) = loop {
+            claims = [(0u32, false); MAX_BATCH_PAGES];
+            present = [false; MAX_BATCH_PAGES];
+            any_claimed = false;
             let mut img = write_unpoison(&self.img.inner);
             if img.fallback_epoch != epoch || !img.shared_cache_active() {
                 return Ok(());
@@ -5524,18 +7077,38 @@ impl ExportSession {
             img.begin_alloc_mirror_batch();
             let mut claimed_upto = 0usize;
             let mut claim_err: Option<Error> = None;
+            let mut need_alloc_load: Option<AllocLoadPlan> = None;
             for i in 0..count {
                 let page = first_page + i as u64;
-                match img.local_map_get(page) {
+                let ent = match img.local_map_get(page) {
                     Ok(ent) if ent != CUBESTOR_ABSENT => {
                         claimed_upto = i + 1;
                         continue;
                     }
-                    Ok(_) => {}
+                    Ok(ent) => ent,
                     Err(err) => {
                         claim_err = Some(err);
                         break;
                     }
+                };
+                if !img.block_remap && !img.full && img.has_shared() && ent == CUBESTOR_ABSENT {
+                    if let Ok(sent) = img.shared_map_get(page) {
+                        if cubestor_is_block(sent) {
+                            let sblk = cubestor_block(sent);
+                            if sblk > 0 && sblk <= img.block_count {
+                                if let Some(plan) = img.plan_alloc_load_for_blk(chunk, sblk) {
+                                    need_alloc_load = Some(plan);
+                                    break;
+                                }
+                            }
+                        } else if let Some(plan) = img.plan_alloc_load_for_chunk_alloc(chunk) {
+                            need_alloc_load = Some(plan);
+                            break;
+                        }
+                    }
+                } else if let Some(plan) = img.plan_alloc_load_for_chunk_alloc(chunk) {
+                    need_alloc_load = Some(plan);
+                    break;
                 }
                 match img.block_for_unmapped(page) {
                     Ok(claimed) => {
@@ -5551,9 +7124,21 @@ impl ExportSession {
                 }
             }
             if let Err(err) = img.finish_alloc_mirror_batch() {
-                if claim_err.is_none() {
+                if claim_err.is_none() && need_alloc_load.is_none() {
                     claim_err = Some(err);
                 }
+            }
+            if let Some(plan) = need_alloc_load {
+                for k in 0..claimed_upto {
+                    if present[k] {
+                        img.release_claim(first_page + k as u64, claims[k].0, claims[k].1);
+                    }
+                }
+                drop(img);
+                if !self.load_alloc_unlocked(plan)? {
+                    return Ok(());
+                }
+                continue;
             }
             if let Some(err) = claim_err {
                 for k in 0..claimed_upto {
@@ -5574,19 +7159,25 @@ impl ExportSession {
                     }
                 }
             }
-            (
+            let mut meta_bands = Vec::new();
+            if any_claimed {
+                img.plan_meta_bands_for_pages(chunk, start_local, count, &mut meta_bands);
+            }
+            break (
                 meta_fd,
                 data_fd,
                 data_begin,
                 chunk,
                 start_local,
                 prealloc_ranges,
+                meta_bands,
                 prealloc_epoch,
-            )
+            );
         };
         if !any_claimed {
             return Ok(());
         }
+        self.finish_meta_bands(meta_fd, &meta_bands);
         self.finish_prealloc_ranges(meta_fd, &prealloc_ranges, prealloc_epoch);
 
         let mut written = [false; MAX_BATCH_PAGES];
@@ -5716,102 +7307,204 @@ impl ExportSession {
         F: FnOnce(&mut [u8]),
     {
         let _page = lock_page(&self.img.page_locks, page as usize);
-        let (meta_fd, data_fd, data_begin, blk, fresh, was_cached, prealloc, prealloc_epoch) = {
-            let mut img = write_unpoison(&self.img.inner);
+        let verify_policy = self.io_verify_policy();
+
+        // Stage 1: read the baseline page without holding `inner.write()`
+        // (`page_locks` already serializes concurrent writers/copy-ups on `page`).
+        {
+            let img = read_unpoison(&self.img.inner);
             if img.device_writes_closed() {
                 return Err(img.device_write_error());
             }
-            self.reconcile_image(&mut img)?;
-            if img.shared_fallback {
-                img.try_read_page_shared(
-                    page,
-                    scratch,
-                    self.state.follow_enabled,
-                    self.io_verify_policy(),
-                )?;
-                mutate(scratch);
-                return img.write_page_on_shared(page, scratch);
-            }
-            img.read_page_mut(
-                page,
-                scratch,
-                self.state.follow_enabled,
-                self.io_verify_policy(),
-            )?;
-            mutate(scratch);
+            let _guard = self.read_aligned_pages(img, page, scratch, verify_policy, None)?;
+        }
 
-            let ent = img.local_map_get(page)?;
-            let meta_fd = img.local_fd.as_raw_fd();
-            let data_fd = img.data_write_fd();
-            let data_begin = img.data_begin_for_page(page)?;
-            let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
-            if img.can_overwrite_mapped(ent) {
-                let b = cubestor_block(ent);
-                if b == 0 || b > img.block_count {
-                    return Err(Error::eio(format!(
-                        "{}: map entry {b} is out of range",
-                        img.name
-                    )));
+        // Stage 2: mutate the full page completely outside `inner`.
+        mutate(scratch);
+
+        // Stage 3-5: claim block (short write lock) -> unlocked I/O -> verify & commit.
+        loop {
+            self.reconcile_image_unlocked()?;
+
+            // Pre-warm `shared_meta_cache` under `inner.read()` before taking `inner.write()`.
+            {
+                let img = read_unpoison(&self.img.inner);
+                if img.device_writes_closed() {
+                    return Err(img.device_write_error());
                 }
-                (
-                    meta_fd,
-                    data_fd,
-                    data_begin,
-                    b,
-                    false,
-                    (ent & CUBESTOR_FROM_SHARED) != 0,
-                    None,
-                    prealloc_epoch,
-                )
-            } else {
-                let (b, fresh) = img.block_for_unmapped(page)?;
-                let prealloc = if fresh {
-                    let (chunk, _) = img.split_page(page)?;
-                    img.plan_prealloc_for_alloc(chunk, b, self.prealloc_window_bytes())
-                } else {
-                    None
-                };
-                (
-                    meta_fd,
-                    data_fd,
-                    data_begin,
-                    b,
-                    fresh,
-                    false,
-                    prealloc,
-                    prealloc_epoch,
-                )
+                if img.fallback_transitioning {
+                    drop(img);
+                    self.wait_for_fallback_transition();
+                    continue;
+                }
+                if img.shared_fallback {
+                    drop(img);
+                    if self.store_shared_pages_unlocked(&[page], &[SharedPageOp::Write(scratch)])? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if !img.block_remap && !img.full && img.has_shared() {
+                    let _ = img.shared_map_get(page)?;
+                }
             }
-        };
 
-        if let Some(planned) = prealloc {
-            self.finish_prealloc_ranges(meta_fd, &[planned], prealloc_epoch);
-        }
-        if let Err(err) = self
-            .img
-            .storage
-            .local
-            .write
-            .charge_request(1, scratch.len() as u64)
-        {
-            write_unpoison(&self.img.inner).release_claim(page, blk, fresh);
-            return Err(err);
-        }
-        if let Err(err) = self.img.data_io.write(data_fd, data_begin, blk, scratch) {
-            write_unpoison(&self.img.inner).release_claim(page, blk, fresh);
-            return Err(Error::from_io(&format!("pwrite {}", self.img.name), err));
-        }
+            let (
+                meta_fd,
+                data_fd,
+                data_begin,
+                blk,
+                fresh,
+                was_cached,
+                prealloc,
+                meta_bands,
+                prealloc_epoch,
+                claimed_epoch,
+            ) = {
+                let mut img = write_unpoison(&self.img.inner);
+                if img.device_writes_closed() {
+                    return Err(img.device_write_error());
+                }
+                if img.fallback_transitioning {
+                    drop(img);
+                    self.wait_for_fallback_transition();
+                    continue;
+                }
+                if self.needs_fallback_reconcile(&img) {
+                    drop(img);
+                    continue;
+                }
+                if img.shared_fallback {
+                    drop(img);
+                    if self.store_shared_pages_unlocked(&[page], &[SharedPageOp::Write(scratch)])? {
+                        return Ok(());
+                    }
+                    continue;
+                }
 
-        let mut img = write_unpoison(&self.img.inner);
-        if fresh || was_cached || img.local_map_get(page)? != blk {
-            img.local_map_set(page, blk)?;
-            img.mark_map(page);
+                let ent = img.local_map_get(page)?;
+                let (chunk, local) = img.split_page(page)?;
+                let meta_fd = img.local_fd.as_raw_fd();
+                let data_fd = img.data_write_fd();
+                let data_begin = img.data_begin_for_page(page)?;
+                let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
+                let claimed_epoch = img.fallback_epoch;
+                if img.can_overwrite_mapped(ent) {
+                    let b = cubestor_block(ent);
+                    if b == 0 || b > img.block_count {
+                        return Err(Error::eio(format!(
+                            "{}: map entry {b} is out of range",
+                            img.name
+                        )));
+                    }
+                    let mut meta_bands = Vec::new();
+                    img.plan_meta_bands_for_pages(chunk, local, 1, &mut meta_bands);
+                    (
+                        meta_fd,
+                        data_fd,
+                        data_begin,
+                        b,
+                        false,
+                        (ent & CUBESTOR_FROM_SHARED) != 0,
+                        None,
+                        meta_bands,
+                        prealloc_epoch,
+                        claimed_epoch,
+                    )
+                } else {
+                    if !img.block_remap && !img.full && img.has_shared() && ent == CUBESTOR_ABSENT {
+                        if let Ok(sent) = img.shared_map_get(page) {
+                            if cubestor_is_block(sent) {
+                                let sblk = cubestor_block(sent);
+                                if sblk > 0 && sblk <= img.block_count {
+                                    if let Some(plan) = img.plan_alloc_load_for_blk(chunk, sblk) {
+                                        drop(img);
+                                        self.load_alloc_unlocked(plan)?;
+                                        continue;
+                                    }
+                                }
+                            } else if let Some(plan) = img.plan_alloc_load_for_chunk_alloc(chunk) {
+                                drop(img);
+                                self.load_alloc_unlocked(plan)?;
+                                continue;
+                            }
+                        }
+                    } else if let Some(plan) = img.plan_alloc_load_for_chunk_alloc(chunk) {
+                        drop(img);
+                        self.load_alloc_unlocked(plan)?;
+                        continue;
+                    }
+                    let (b, fresh) = img.block_for_unmapped(page)?;
+                    let prealloc = if fresh {
+                        img.plan_prealloc_for_alloc(chunk, b, self.prealloc_window_bytes())
+                    } else {
+                        None
+                    };
+                    let mut meta_bands = Vec::new();
+                    img.plan_meta_bands_for_pages(chunk, local, 1, &mut meta_bands);
+                    (
+                        meta_fd,
+                        data_fd,
+                        data_begin,
+                        b,
+                        fresh,
+                        false,
+                        prealloc,
+                        meta_bands,
+                        prealloc_epoch,
+                        claimed_epoch,
+                    )
+                }
+            };
+
+            self.finish_meta_bands(meta_fd, &meta_bands);
+            if let Some(planned) = prealloc {
+                self.finish_prealloc_ranges(meta_fd, &[planned], prealloc_epoch);
+            }
+            if let Err(err) = self
+                .img
+                .storage
+                .local
+                .write
+                .charge_request(1, scratch.len() as u64)
+            {
+                let mut img = write_unpoison(&self.img.inner);
+                if img.fallback_epoch == claimed_epoch && !img.shared_fallback {
+                    img.release_claim(page, blk, fresh);
+                }
+                return Err(err);
+            }
+            if let Err(err) = self.img.data_io.write(data_fd, data_begin, blk, scratch) {
+                let mut img = write_unpoison(&self.img.inner);
+                if img.fallback_epoch == claimed_epoch && !img.shared_fallback {
+                    img.release_claim(page, blk, fresh);
+                }
+                return Err(Error::from_io(&format!("pwrite {}", self.img.name), err));
+            }
+
+            let mut img = write_unpoison(&self.img.inner);
+            if img.device_writes_closed() {
+                if img.fallback_epoch == claimed_epoch && !img.shared_fallback {
+                    img.release_claim(page, blk, fresh);
+                }
+                return Err(img.device_write_error());
+            }
+            if img.fallback_epoch != claimed_epoch || img.shared_fallback {
+                // Fallback transitioned while unlocked; retry in the new mode
+                // using the already-mutated `scratch`.
+                drop(img);
+                continue;
+            }
+            if fresh || was_cached || img.local_map_get(page)? != blk {
+                img.local_map_set(page, blk)?;
+                img.mark_map(page);
+            }
+            img.delta_set(page)?;
+            img.crc_set_page(page, scratch)?;
+            img.data_dirty = true;
+            img.stamp_device_write();
+            return Ok(());
         }
-        img.delta_set(page)?;
-        img.crc_set_page(page, scratch)?;
-        img.data_dirty = true;
-        img.stamp_device_write();
-        Ok(())
     }
 
     fn pwrite_inner(&self, buf: &[u8], mut offset: u64) -> Result<()> {
@@ -5882,17 +7575,6 @@ impl ExportSession {
         want != img.shared_fallback || (!img.block_remap && want && img.alloc_loaded > 0)
     }
 
-    fn reconcile_image(&self, img: &mut Image) -> Result<()> {
-        if self.state.fallback_low_bytes == 0 && !img.shared_fallback {
-            return Ok(());
-        }
-        img.reconcile_shared_fallback(
-            self.state.fallback_low_bytes,
-            self.state.fallback_high_bytes,
-            self.state.local_available.load(Ordering::Relaxed),
-        )
-    }
-
     fn write_aligned_pages(
         &self,
         mut start_page: u64,
@@ -5932,7 +7614,10 @@ impl ExportSession {
             if img.device_writes_closed() {
                 return Err(img.device_write_error());
             }
-            if self.needs_fallback_reconcile(&img) || img.shared_fallback {
+            if img.fallback_transitioning
+                || self.needs_fallback_reconcile(&img)
+                || img.shared_fallback
+            {
                 None
             } else {
                 let mut all_mapped = true;
@@ -5957,11 +7642,18 @@ impl ExportSession {
                 }
                 if all_mapped {
                     let (chunk, start_local) = img.split_page(start_page)?;
+                    let mut meta_bands = Vec::new();
+                    if meta_needed {
+                        img.plan_meta_bands_for_pages(chunk, start_local, count, &mut meta_bands);
+                    }
                     Some((
+                        img.local_fd.as_raw_fd(),
                         img.data_write_fd(),
                         img.data_begin_for_page(start_page)?,
                         chunk,
                         start_local,
+                        img.fallback_epoch,
+                        meta_bands,
                     ))
                 } else {
                     None
@@ -5969,12 +7661,17 @@ impl ExportSession {
             }
         };
 
-        if let Some((fd, data_begin, chunk, start_local)) = fast_mapped {
+        if let Some((meta_fd, fd, data_begin, chunk, start_local, fast_epoch, meta_bands)) =
+            fast_mapped
+        {
+            self.finish_meta_bands(meta_fd, &meta_bands);
             self.write_physical_runs(fd, data_begin, blk, &blks[..count], buf)?;
             if !meta_needed {
                 let now = unix_time();
                 let img = read_unpoison(&self.img.inner);
                 if !img.data_verify
+                    && !img.shared_fallback
+                    && img.fallback_epoch == fast_epoch
                     && img.data_dirty
                     && now != 0
                     && img.stamped_dev_write_sec.load(Ordering::Acquire) == now
@@ -5998,185 +7695,284 @@ impl ExportSession {
                 }
             }
             let mut img = write_unpoison(&self.img.inner);
-            let mut still_same = true;
-            for (i, &expected_blk) in blks.iter().enumerate().take(count) {
-                let ent = img.local_map_get(start_page + i as u64)?;
-                if !cubestor_is_block(ent) || cubestor_block(ent) != expected_blk {
-                    still_same = false;
-                    break;
+            if img.shared_fallback {
+                drop(img);
+                let pages: Vec<u64> = (0..count).map(|i| start_page + i as u64).collect();
+                let ops: Vec<SharedPageOp<'_>> = (0..count)
+                    .map(|i| SharedPageOp::Write(&buf[i * blk..(i + 1) * blk]))
+                    .collect();
+                if self.store_shared_pages_unlocked(&pages, &ops)? {
+                    return Ok(());
                 }
-            }
-            if still_same {
-                for i in 0..count {
-                    img.crc_set_page(start_page + i as u64, &buf[i * blk..(i + 1) * blk])?;
-                }
-                return img.commit_local_run(chunk, start_local, &blks[..count], 0, false);
-            }
-            for i in 0..count {
-                let page = start_page + i as u64;
-                let slice = &buf[i * blk..(i + 1) * blk];
-                let ent = img.local_map_get(page)?;
-                if cubestor_is_block(ent) && cubestor_block(ent) == blks[i] {
-                    if (ent & CUBESTOR_FROM_SHARED) != 0 {
-                        img.local_map_set(page, blks[i])?;
-                        img.mark_map(page);
+            } else {
+                let mut still_same = true;
+                for (i, &expected_blk) in blks.iter().enumerate().take(count) {
+                    let ent = img.local_map_get(start_page + i as u64)?;
+                    if !cubestor_is_block(ent) || cubestor_block(ent) != expected_blk {
+                        still_same = false;
+                        break;
                     }
-                    img.delta_set(page)?;
-                    img.crc_set_page(page, slice)?;
-                    img.data_dirty = true;
-                    img.stamp_device_write();
-                } else {
-                    img.write_full_page(page, slice)?;
                 }
+                if still_same {
+                    for i in 0..count {
+                        img.crc_set_page(start_page + i as u64, &buf[i * blk..(i + 1) * blk])?;
+                    }
+                    return img.commit_local_run(chunk, start_local, &blks[..count], 0, false);
+                }
+                drop(img);
             }
-            return Ok(());
         }
 
-        // Allocation or fallback path: claim blocks and capture file geometry
-        // inside one RwLock::write scope (no redundant follow-up read lock).
-        let mut claims = [(0u32, false); MAX_BATCH_PAGES];
-        let (meta_fd, data_fd, data_begin, chunk, start_local, prealloc_ranges, prealloc_epoch) = {
-            let mut img = write_unpoison(&self.img.inner);
-            if img.device_writes_closed() {
-                return Err(img.device_write_error());
-            }
-            if self.needs_fallback_reconcile(&img) {
-                self.reconcile_image(&mut img)?;
-            }
-            if img.shared_fallback {
-                for i in 0..count {
-                    img.write_page_on_shared(start_page + i as u64, &buf[i * blk..(i + 1) * blk])?;
+        // Allocation or fallback path: reconcile unlocked, preload alloc bitmap
+        // unlocked, claim blocks in a short write lock, execute prealloc + meta
+        // bands + data writes outside `inner.write()`, then verify & commit.
+        loop {
+            self.reconcile_image_unlocked()?;
+            {
+                let img = read_unpoison(&self.img.inner);
+                if img.device_writes_closed() {
+                    return Err(img.device_write_error());
                 }
-                return Ok(());
-            }
-            let (chunk, start_local) = img.split_page(start_page)?;
-            let meta_fd = img.local_fd.as_raw_fd();
-            let data_fd = img.data_write_fd();
-            let data_begin = img.data_begin_for_page(start_page)?;
-            let prealloc_window = self.prealloc_window_bytes();
-            let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
-            let mut prealloc_ranges: Vec<PlannedPrealloc> = Vec::new();
-            img.begin_alloc_mirror_batch();
-            let mut claimed_upto = 0usize;
-            let mut claim_err: Option<Error> = None;
-            for i in 0..count {
-                let page = start_page + i as u64;
-                let ent = match img.local_map_get(page) {
-                    Ok(ent) => ent,
-                    Err(err) => {
-                        claim_err = Some(err);
-                        break;
+                if img.fallback_transitioning {
+                    drop(img);
+                    self.wait_for_fallback_transition();
+                    continue;
+                }
+                if img.shared_fallback {
+                    drop(img);
+                    let pages: Vec<u64> = (0..count).map(|i| start_page + i as u64).collect();
+                    let ops: Vec<SharedPageOp<'_>> = (0..count)
+                        .map(|i| SharedPageOp::Write(&buf[i * blk..(i + 1) * blk]))
+                        .collect();
+                    if self.store_shared_pages_unlocked(&pages, &ops)? {
+                        return Ok(());
                     }
-                };
-                if img.can_overwrite_mapped(ent) {
-                    let b = cubestor_block(ent);
-                    if b == 0 || b > img.block_count {
-                        claim_err = Some(Error::eio(format!(
-                            "{}: map entry {b} is out of range",
-                            img.name
-                        )));
-                        break;
-                    }
-                    claims[i] = (b, false);
-                } else {
-                    match img.block_for_unmapped(page) {
-                        Ok(claimed) => {
-                            claims[i] = claimed;
-                        }
-                        Err(err) => {
-                            claim_err = Some(err);
-                            break;
-                        }
-                    }
+                    continue;
                 }
-                blks[i] = claims[i].0;
-                claimed_upto = i + 1;
-            }
-            if let Err(err) = img.finish_alloc_mirror_batch() {
-                if claim_err.is_none() {
-                    claim_err = Some(err);
-                }
-            }
-            if let Some(err) = claim_err {
-                for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(claimed_upto) {
-                    img.release_claim(start_page + k as u64, blk_no, is_new);
-                }
-                return Err(err);
-            }
-            // Plan preallocation windows only after all claims succeed so a
-            // partial-batch error rollback never leaves prealloc state ahead
-            // of on-disk allocations.
-            if prealloc_window > 0 {
-                for &(blk_no, is_new) in &claims[..count] {
-                    if is_new {
-                        if let Some(range) =
-                            img.plan_prealloc_for_alloc(chunk, blk_no, prealloc_window)
-                        {
-                            push_prealloc_range(&mut prealloc_ranges, range);
-                        }
+                if !img.block_remap && !img.full && img.has_shared() {
+                    for i in 0..count {
+                        let _ = img.shared_map_get(start_page + i as u64)?;
                     }
                 }
             }
-            (
+
+            let mut claims = [(0u32, false); MAX_BATCH_PAGES];
+            let (
                 meta_fd,
                 data_fd,
                 data_begin,
                 chunk,
                 start_local,
                 prealloc_ranges,
+                meta_bands,
                 prealloc_epoch,
-            )
-        };
-        self.finish_prealloc_ranges(meta_fd, &prealloc_ranges, prealloc_epoch);
-
-        let mut i = 0usize;
-        while i < count {
-            let start_blk = blks[i];
-            let mut sub_len = 1usize;
-            while i + sub_len < count && blks[i + sub_len] == start_blk + sub_len as u32 {
-                sub_len += 1;
-            }
-            let sub_bytes = sub_len * blk;
-            let sub_off = i * blk;
-            if let Err(err) = self
-                .img
-                .storage
-                .local
-                .write
-                .charge_request(1, sub_bytes as u64)
-            {
+                claimed_epoch,
+            ) = {
                 let mut img = write_unpoison(&self.img.inner);
-                if i > 0 {
-                    let _ = img.commit_local_run(chunk, start_local, &blks[..i], 0, false);
+                if img.device_writes_closed() {
+                    return Err(img.device_write_error());
                 }
-                for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(count).skip(i) {
-                    img.release_claim(start_page + k as u64, blk_no, is_new);
+                if img.fallback_transitioning {
+                    drop(img);
+                    self.wait_for_fallback_transition();
+                    continue;
                 }
-                return Err(err);
-            }
-            if let Err(err) = self.img.data_io.write(
-                data_fd,
-                data_begin,
-                start_blk,
-                &buf[sub_off..sub_off + sub_bytes],
-            ) {
-                let mut img = write_unpoison(&self.img.inner);
-                if i > 0 {
-                    let _ = img.commit_local_run(chunk, start_local, &blks[..i], 0, false);
+                if self.needs_fallback_reconcile(&img) {
+                    drop(img);
+                    continue;
                 }
-                for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(count).skip(i) {
-                    img.release_claim(start_page + k as u64, blk_no, is_new);
+                if img.shared_fallback {
+                    drop(img);
+                    continue;
                 }
-                return Err(Error::from_io(&format!("pwrite {}", img.name), err));
-            }
-            i += sub_len;
-        }
+                let (chunk, start_local) = img.split_page(start_page)?;
+                let meta_fd = img.local_fd.as_raw_fd();
+                let data_fd = img.data_write_fd();
+                let data_begin = img.data_begin_for_page(start_page)?;
+                let prealloc_window = self.prealloc_window_bytes();
+                let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
+                let claimed_epoch = img.fallback_epoch;
+                let mut prealloc_ranges: Vec<PlannedPrealloc> = Vec::new();
+                img.begin_alloc_mirror_batch();
+                let mut claimed_upto = 0usize;
+                let mut claim_err: Option<Error> = None;
+                let mut need_alloc_load: Option<AllocLoadPlan> = None;
+                for i in 0..count {
+                    let page = start_page + i as u64;
+                    let ent = match img.local_map_get(page) {
+                        Ok(ent) => ent,
+                        Err(err) => {
+                            claim_err = Some(err);
+                            break;
+                        }
+                    };
+                    if img.can_overwrite_mapped(ent) {
+                        let b = cubestor_block(ent);
+                        if b == 0 || b > img.block_count {
+                            claim_err = Some(Error::eio(format!(
+                                "{}: map entry {b} is out of range",
+                                img.name
+                            )));
+                            break;
+                        }
+                        claims[i] = (b, false);
+                    } else {
+                        if !img.block_remap
+                            && !img.full
+                            && img.has_shared()
+                            && ent == CUBESTOR_ABSENT
+                        {
+                            if let Ok(sent) = img.shared_map_get(page) {
+                                if cubestor_is_block(sent) {
+                                    let sblk = cubestor_block(sent);
+                                    if sblk > 0 && sblk <= img.block_count {
+                                        if let Some(plan) = img.plan_alloc_load_for_blk(chunk, sblk)
+                                        {
+                                            need_alloc_load = Some(plan);
+                                            break;
+                                        }
+                                    }
+                                } else if let Some(plan) =
+                                    img.plan_alloc_load_for_chunk_alloc(chunk)
+                                {
+                                    need_alloc_load = Some(plan);
+                                    break;
+                                }
+                            }
+                        } else if let Some(plan) = img.plan_alloc_load_for_chunk_alloc(chunk) {
+                            need_alloc_load = Some(plan);
+                            break;
+                        }
+                        match img.block_for_unmapped(page) {
+                            Ok(claimed) => {
+                                claims[i] = claimed;
+                            }
+                            Err(err) => {
+                                claim_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    blks[i] = claims[i].0;
+                    claimed_upto = i + 1;
+                }
+                if let Err(err) = img.finish_alloc_mirror_batch() {
+                    if claim_err.is_none() && need_alloc_load.is_none() {
+                        claim_err = Some(err);
+                    }
+                }
+                if let Some(plan) = need_alloc_load {
+                    for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(claimed_upto) {
+                        img.release_claim(start_page + k as u64, blk_no, is_new);
+                    }
+                    drop(img);
+                    self.load_alloc_unlocked(plan)?;
+                    continue;
+                }
+                if let Some(err) = claim_err {
+                    for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(claimed_upto) {
+                        img.release_claim(start_page + k as u64, blk_no, is_new);
+                    }
+                    return Err(err);
+                }
+                // Plan preallocation windows only after all claims succeed so a
+                // partial-batch error rollback never leaves prealloc state ahead
+                // of on-disk allocations.
+                if prealloc_window > 0 {
+                    for &(blk_no, is_new) in &claims[..count] {
+                        if is_new {
+                            if let Some(range) =
+                                img.plan_prealloc_for_alloc(chunk, blk_no, prealloc_window)
+                            {
+                                push_prealloc_range(&mut prealloc_ranges, range);
+                            }
+                        }
+                    }
+                }
+                let mut meta_bands = Vec::new();
+                img.plan_meta_bands_for_pages(chunk, start_local, count, &mut meta_bands);
+                (
+                    meta_fd,
+                    data_fd,
+                    data_begin,
+                    chunk,
+                    start_local,
+                    prealloc_ranges,
+                    meta_bands,
+                    prealloc_epoch,
+                    claimed_epoch,
+                )
+            };
+            self.finish_meta_bands(meta_fd, &meta_bands);
+            self.finish_prealloc_ranges(meta_fd, &prealloc_ranges, prealloc_epoch);
 
-        let mut img = write_unpoison(&self.img.inner);
-        for i in 0..count {
-            img.crc_set_page(start_page + i as u64, &buf[i * blk..(i + 1) * blk])?;
+            let mut i = 0usize;
+            while i < count {
+                let start_blk = blks[i];
+                let mut sub_len = 1usize;
+                while i + sub_len < count && blks[i + sub_len] == start_blk + sub_len as u32 {
+                    sub_len += 1;
+                }
+                let sub_bytes = sub_len * blk;
+                let sub_off = i * blk;
+                if let Err(err) = self
+                    .img
+                    .storage
+                    .local
+                    .write
+                    .charge_request(1, sub_bytes as u64)
+                {
+                    let mut img = write_unpoison(&self.img.inner);
+                    if img.fallback_epoch == claimed_epoch && !img.shared_fallback {
+                        if i > 0 {
+                            let _ = img.commit_local_run(chunk, start_local, &blks[..i], 0, false);
+                        }
+                        for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(count).skip(i)
+                        {
+                            img.release_claim(start_page + k as u64, blk_no, is_new);
+                        }
+                    }
+                    return Err(err);
+                }
+                if let Err(err) = self.img.data_io.write(
+                    data_fd,
+                    data_begin,
+                    start_blk,
+                    &buf[sub_off..sub_off + sub_bytes],
+                ) {
+                    let mut img = write_unpoison(&self.img.inner);
+                    if img.fallback_epoch == claimed_epoch && !img.shared_fallback {
+                        if i > 0 {
+                            let _ = img.commit_local_run(chunk, start_local, &blks[..i], 0, false);
+                        }
+                        for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(count).skip(i)
+                        {
+                            img.release_claim(start_page + k as u64, blk_no, is_new);
+                        }
+                    }
+                    return Err(Error::from_io(&format!("pwrite {}", img.name), err));
+                }
+                i += sub_len;
+            }
+
+            let mut img = write_unpoison(&self.img.inner);
+            if img.device_writes_closed() {
+                if img.fallback_epoch == claimed_epoch && !img.shared_fallback {
+                    for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(count) {
+                        img.release_claim(start_page + k as u64, blk_no, is_new);
+                    }
+                }
+                return Err(img.device_write_error());
+            }
+            if img.fallback_epoch != claimed_epoch || img.shared_fallback {
+                drop(img);
+                continue;
+            }
+            for i in 0..count {
+                img.crc_set_page(start_page + i as u64, &buf[i * blk..(i + 1) * blk])?;
+            }
+            return img.commit_local_run(chunk, start_local, &blks[..count], 0, false);
         }
-        img.commit_local_run(chunk, start_local, &blks[..count], 0, false)
     }
 
     fn write_physical_runs(
@@ -6323,33 +8119,7 @@ impl ExportSession {
     }
 
     fn flush_once(&self) -> Result<()> {
-        let fd = read_unpoison(&self.img.inner).local_fd.as_raw_fd();
-        let generation = self.img.data_io.writebehind.snapshot_gen();
-        let plan = {
-            let mut img = write_unpoison(&self.img.inner);
-            img.extract_flush_plan()?
-        };
-        let Some(plan) = plan else {
-            let name = read_unpoison(&self.img.inner).name.clone();
-            fdatasync_fd(fd).map_err(|e| Error::from_io(&format!("fdatasync {name}"), e))?;
-            self.img.data_io.writebehind.clear_if_unchanged(generation);
-            return Ok(());
-        };
-        let sync_shared = plan.sync_shared;
-        if let Err(err) = plan.execute(fd) {
-            plan.restore(&mut write_unpoison(&self.img.inner));
-            return Err(err);
-        }
-        self.img.data_io.writebehind.clear_if_unchanged(generation);
-        if sync_shared {
-            // Drop the read guard before taking the write lock on error.
-            let result = read_unpoison(&self.img.inner).fdatasync_shared();
-            if let Err(err) = result {
-                write_unpoison(&self.img.inner).shared_data_dirty = true;
-                return Err(err);
-            }
-        }
-        Ok(())
+        self.img.flush_unlocked(false, true)
     }
 
     pub fn write_zeroes(
@@ -6465,11 +8235,54 @@ impl ExportSession {
         if owned.is_empty() {
             return Ok(());
         }
+        // Preload any local alloc bitmap pages needed for `from_absent_shared`
+        // entries and pre-materialize local meta bands outside `inner.write()`.
+        loop {
+            let need_alloc = {
+                let img = read_unpoison(&self.img.inner);
+                if img.shared_fallback {
+                    None
+                } else {
+                    let mut found = None;
+                    for &(page, blk_no, from_absent_shared) in owned {
+                        if from_absent_shared {
+                            if let Ok((chunk, _)) = img.split_page(page) {
+                                if let Some(plan) = img.plan_alloc_load_for_blk(chunk, blk_no) {
+                                    found = Some(plan);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    found
+                }
+            };
+            match need_alloc {
+                Some(plan) => {
+                    if !self.load_alloc_unlocked(plan)? {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        let (meta_fd, meta_bands) = {
+            let img = read_unpoison(&self.img.inner);
+            let mut bands = Vec::new();
+            for &(page, _, _) in owned {
+                if let Ok((chunk, local)) = img.split_page(page) {
+                    img.plan_meta_bands_for_pages(chunk, local, 1, &mut bands);
+                }
+            }
+            (img.local_fd.as_raw_fd(), bands)
+        };
+        self.finish_meta_bands(meta_fd, &meta_bands);
+
         let mut img = write_unpoison(&self.img.inner);
         if img.shared_fallback {
-            for &(page, _, _) in owned {
-                img.zero_fallback_page(page, punch)?;
-            }
+            drop(img);
+            let pages: Vec<u64> = owned.iter().map(|&(p, _, _)| p).collect();
+            let _ = self.zero_fallback_pages_unlocked(&pages, punch)?;
             return Ok(());
         }
         for &(page, blk_no, from_absent_shared) in owned {
@@ -6507,25 +8320,61 @@ impl ExportSession {
     ) -> Result<()> {
         let _guards = lock_page_range(&self.img.page_locks, start_page, count, write_unpoison);
         let mut owned: Vec<(u64, u32, bool)> = Vec::new();
-        let (meta_fd, data_fd, data_begin, block_size) = {
+        let (meta_fd, data_fd, data_begin, block_size) = loop {
+            self.reconcile_image_unlocked()?;
+            let (meta_fd, meta_bands) = {
+                let img = read_unpoison(&self.img.inner);
+                if img.device_writes_closed() {
+                    return Err(img.device_write_error());
+                }
+                if img.fallback_transitioning {
+                    drop(img);
+                    self.wait_for_fallback_transition();
+                    continue;
+                }
+                if img.shared_fallback {
+                    drop(img);
+                    let pages: Vec<u64> = (0..count).map(|i| start_page + i as u64).collect();
+                    if self.zero_fallback_pages_unlocked(&pages, punch)? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if !img.block_remap && !img.full && img.has_shared() {
+                    for i in 0..count {
+                        let _ = img.shared_map_get(start_page + i as u64)?;
+                    }
+                }
+                let (chunk, start_local) = img.split_page(start_page)?;
+                let mut bands = Vec::new();
+                img.plan_meta_bands_for_pages(chunk, start_local, count, &mut bands);
+                (img.local_fd.as_raw_fd(), bands)
+            };
+            self.finish_meta_bands(meta_fd, &meta_bands);
+
             let mut img = write_unpoison(&self.img.inner);
             if img.device_writes_closed() {
                 return Err(img.device_write_error());
             }
+            if img.fallback_transitioning {
+                drop(img);
+                self.wait_for_fallback_transition();
+                continue;
+            }
             if self.needs_fallback_reconcile(&img) {
-                self.reconcile_image(&mut img)?;
+                drop(img);
+                continue;
             }
             if img.shared_fallback {
-                for i in 0..count {
-                    img.zero_page(start_page + i as u64, punch)?;
-                }
-                return Ok(());
+                drop(img);
+                continue;
             }
             let _ = img.split_page(start_page)?;
             let meta_fd = img.local_fd.as_raw_fd();
             let data_fd = img.data_write_fd();
             let data_begin = img.data_begin_for_page(start_page)?;
             let block_size = img.block_size;
+            owned.clear();
             for i in 0..count {
                 let page = start_page + i as u64;
                 let ent = img.local_map_get(page)?;
@@ -6567,7 +8416,7 @@ impl ExportSession {
                 }
                 return Err(Error::eio(format!("{}: invalid map entry {ent}", img.name)));
             }
-            (meta_fd, data_fd, data_begin, block_size)
+            break (meta_fd, data_fd, data_begin, block_size);
         };
 
         if owned.is_empty() {
@@ -11610,5 +13459,436 @@ mod tests {
         write_shared_hdr(&orig_hdr);
         let sess = state.open_session("vol", false).unwrap();
         drop(sess);
+    }
+
+    #[test]
+    fn concurrent_write_partial_page_same_and_cross_page_integrity() {
+        let dir = TempDir::new("staged-partial-rmw");
+        let block = 4096usize;
+        let (local, shared) =
+            make_overlay_pair_with_verify(dir.path(), "vol", 4 << 20, block as u32, true);
+        let local_fd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local.to_string_lossy().into_owned(),
+                shared.to_string_lossy().into_owned(),
+                false,
+                local_fd,
+                shared_store,
+                true,
+                0,
+                0,
+                true,
+                0,
+            )
+            .unwrap(),
+        );
+        state.set_verify_policy(VerifyPolicy::Error);
+
+        // Seed page 0 and page 1 with known baseline bytes and keep a read-write
+        // session open so concurrent read-only and read-write sessions can share
+        // the export.
+        let s_seed = state.open_session("vol", false).unwrap();
+        s_seed.pwrite(&vec![0xAAu8; 2 * block], 0).unwrap();
+        s_seed.flush().unwrap();
+
+        // 8 writers concurrently update non-overlapping 512-byte slices of page 0
+        // (same-page RMW) and distinct pages 2..10 (cross-page RMW), while a
+        // reader continuously executes pread and collect_extents.
+        let s_read = state.open_session("vol", true).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_r = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; block];
+            let mut extents = Vec::new();
+            let mut reads = 0usize;
+            while !done_r.load(Ordering::Relaxed) {
+                s_read.pread(&mut buf, block as u64).unwrap();
+                assert_eq!(buf, vec![0xAAu8; block]);
+                s_read
+                    .collect_extents((4 * block) as u32, 0, false, &mut extents)
+                    .unwrap();
+                reads += 1;
+            }
+            reads
+        });
+
+        let mut writers = Vec::new();
+        for tid in 0..8usize {
+            let st = Arc::clone(&state);
+            writers.push(std::thread::spawn(move || {
+                let s = st.open_session("vol", false).unwrap();
+                let marker = (0x10 + tid) as u8;
+                let slice = vec![marker; 512];
+                for _ in 0..4 {
+                    // Same-page partial write on page 0.
+                    s.pwrite(&slice, (tid * 512) as u64).unwrap();
+                    // Cross-page partial write on page (2 + tid).
+                    s.pwrite(&slice, ((2 + tid) * block + 128) as u64).unwrap();
+                }
+            }));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        let _ = reader.join().unwrap();
+
+        let verify = state.open_session("vol", true).unwrap();
+        let mut page0 = vec![0u8; block];
+        verify.pread(&mut page0, 0).unwrap();
+        for tid in 0..8usize {
+            let expected = vec![(0x10 + tid) as u8; 512];
+            assert_eq!(
+                &page0[tid * 512..(tid + 1) * 512],
+                &expected[..],
+                "same-page partial write lost update for slice {tid}"
+            );
+        }
+        for tid in 0..8usize {
+            let mut page = vec![0u8; block];
+            verify.pread(&mut page, ((2 + tid) * block) as u64).unwrap();
+            let expected = vec![(0x10 + tid) as u8; 512];
+            assert_eq!(&page[..128], &vec![0u8; 128][..]);
+            assert_eq!(&page[128..640], &expected[..]);
+            assert_eq!(&page[640..], &vec![0u8; block - 640][..]);
+        }
+    }
+
+    #[test]
+    fn concurrent_ensure_alloc_high_chunk_and_fallback_race() {
+        let dir = TempDir::new("alloc-load-fallback-race");
+        let block = 4096usize;
+        // Create 1 MiB (1 chunk) then resize both local and shared to 2 MiB (2 chunks).
+        let (local, shared) =
+            make_overlay_pair_with_verify(dir.path(), "vol", 1 << 20, block as u32, false);
+        crate::backend::local::resize(&local, "vol", 2 << 20).unwrap();
+        crate::backend::local::resize(&shared, "vol", 2 << 20).unwrap();
+        let local_fd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local.to_string_lossy().into_owned(),
+                shared.to_string_lossy().into_owned(),
+                false,
+                local_fd,
+                shared_store,
+                true,
+                1 << 20,
+                2 << 20,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+        state.local_available.store(10 << 20, Ordering::Relaxed);
+
+        let session = state.open_session("vol", false).unwrap();
+        let chunk_blocks = {
+            let img = read_unpoison(&session.img.inner);
+            assert!(img.chunk_count >= 2, "expected multi-chunk volume");
+            img.chunk_blocks as u64
+        };
+
+        // Write a page in chunk 0 first so alloc_loaded > 0.
+        session.pwrite(&vec![0x33u8; block], 0).unwrap();
+
+        // Concurrently allocate in chunk 1 (triggering batched AllocLoadPlan
+        // across chunks) while triggering shared_fallback transition.
+        let st1 = Arc::clone(&state);
+        let st2 = Arc::clone(&state);
+        let high_off = chunk_blocks * block as u64;
+        let t_alloc = std::thread::spawn(move || {
+            let s = st1.open_session("vol", false).unwrap();
+            for i in 0..8u64 {
+                let data = vec![(0x40 + i) as u8; block];
+                s.pwrite(&data, high_off + i * block as u64).unwrap();
+            }
+        });
+        let t_fallback = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            st2.local_available.store(0, Ordering::Relaxed);
+            let s = st2.open_session("vol", false).unwrap();
+            s.pwrite(&vec![0x77u8; block], block as u64).unwrap();
+        });
+        t_alloc.join().unwrap();
+        t_fallback.join().unwrap();
+
+        session.flush().unwrap();
+        let mut buf = vec![0u8; block];
+        session.pread(&mut buf, 0).unwrap();
+        assert_eq!(buf, vec![0x33u8; block]);
+        session.pread(&mut buf, block as u64).unwrap();
+        assert_eq!(buf, vec![0x77u8; block]);
+        for i in 0..8u64 {
+            session
+                .pread(&mut buf, high_off + i * block as u64)
+                .unwrap();
+            assert_eq!(buf, vec![(0x40 + i) as u8; block]);
+        }
+    }
+
+    #[test]
+    fn shared_fallback_slow_remote_io_does_not_block_concurrent_reads_and_extents() {
+        use std::time::{Duration, Instant};
+
+        struct SlowSharedVolume {
+            inner: Arc<dyn SharedVolume>,
+            write_delay: Duration,
+        }
+
+        impl SharedVolume for SlowSharedVolume {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                self.inner.read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+                std::thread::sleep(self.write_delay);
+                self.inner.write_at(offset, buf)
+            }
+            fn get_size(&self) -> io::Result<u64> {
+                self.inner.get_size()
+            }
+            fn sync_data(&self) -> io::Result<()> {
+                std::thread::sleep(self.write_delay);
+                self.inner.sync_data()
+            }
+            fn can_punch_hole(&self) -> bool {
+                self.inner.can_punch_hole()
+            }
+            fn zero_range(&self, offset: u64, len: u64) -> io::Result<()> {
+                std::thread::sleep(self.write_delay);
+                self.inner.zero_range(offset, len)
+            }
+        }
+
+        let dir = TempDir::new("slow-fallback-p99");
+        let block = 4096usize;
+        let (local, shared) =
+            make_overlay_pair_with_verify(dir.path(), "vol", 4 << 20, block as u32, true);
+        let local_fd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local.to_string_lossy().into_owned(),
+                shared.to_string_lossy().into_owned(),
+                false,
+                local_fd,
+                shared_store,
+                true,
+                1 << 20,
+                2 << 20,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+        state.set_verify_policy(VerifyPolicy::Error);
+        state.local_available.store(10 << 20, Ordering::Relaxed);
+
+        let writer = state.open_session("vol", false).unwrap();
+        // Seed page 0 locally so concurrent reads on page 0 hit local disk.
+        writer.pwrite(&vec![0x55u8; block], 0).unwrap();
+
+        // Inject 60 ms latency on every remote shared write / zero / sync.
+        let injected_delay = Duration::from_millis(60);
+        {
+            let mut img = write_unpoison(&writer.img.inner);
+            let orig = img.shared.take().expect("shared volume");
+            img.shared = Some(Arc::new(SlowSharedVolume {
+                inner: orig,
+                write_delay: injected_delay,
+            }));
+        }
+
+        // Trigger shared_fallback on the next write.
+        state.local_available.store(0, Ordering::Relaxed);
+
+        let reader = state.open_session("vol", true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_r = Arc::clone(&stop);
+        let read_handle = std::thread::spawn(move || {
+            let mut buf = vec![0u8; block];
+            let mut extents = Vec::new();
+            let mut samples = Vec::new();
+            while !stop_r.load(Ordering::Relaxed) {
+                let t0 = Instant::now();
+                reader.pread(&mut buf, 0).unwrap();
+                reader
+                    .collect_extents((4 * block) as u32, 0, false, &mut extents)
+                    .unwrap();
+                samples.push(t0.elapsed());
+                assert_eq!(buf, vec![0x55u8; block]);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            samples
+        });
+
+        // Execute fallback entry, batch writes, partial write, and write_zeroes
+        // on pages 2..6 while reader continuously reads page 0 + collects extents.
+        writer
+            .pwrite(&vec![0xABu8; 3 * block], (2 * block) as u64)
+            .unwrap();
+        writer
+            .pwrite(&vec![0xCDu8; 512], (5 * block + 256) as u64)
+            .unwrap();
+        writer
+            .write_zeroes(block as u32, (3 * block) as u64, false, false)
+            .unwrap();
+        writer.flush().unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        let mut samples = read_handle.join().unwrap();
+        assert!(
+            samples.len() >= 10,
+            "expected concurrent reads to proceed during slow remote writes, got {}",
+            samples.len()
+        );
+        samples.sort();
+        let p99 = samples[(samples.len() * 99) / 100];
+        assert!(
+            p99 < injected_delay / 2,
+            "concurrent pread/collect_extents P99 ({p99:?}) was blocked by slow shared_fallback write ({injected_delay:?})"
+        );
+
+        // Verify fallback written and zeroed data.
+        let mut check = vec![0u8; block];
+        writer.pread(&mut check, (2 * block) as u64).unwrap();
+        assert_eq!(check, vec![0xABu8; block]);
+        writer.pread(&mut check, (3 * block) as u64).unwrap();
+        assert_eq!(check, vec![0u8; block]);
+        writer.pread(&mut check, (4 * block) as u64).unwrap();
+        assert_eq!(check, vec![0xABu8; block]);
+        writer.pread(&mut check, (5 * block) as u64).unwrap();
+        assert_eq!(&check[256..768], &vec![0xCDu8; 512][..]);
+    }
+
+    #[test]
+    fn set_local_flags_fdatasync_failure_rolls_back_in_memory_and_header() {
+        let dir = TempDir::new("set-flags-rollback");
+        let block = 4096usize;
+        let (local, shared) =
+            make_overlay_pair_with_verify(dir.path(), "vol", 1 << 20, block as u32, false);
+        let local_fd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local.to_string_lossy().into_owned(),
+                shared.to_string_lossy().into_owned(),
+                false,
+                local_fd,
+                shared_store,
+                true,
+                0,
+                0,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+
+        let sess = state.open_session("vol", false).unwrap();
+
+        // Replace `local_fd` temporarily with a pipe write-end so `fdatasync_fd`
+        // deterministically fails with EINVAL outside `inner.write()`.
+        use std::os::fd::FromRawFd;
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let pipe_rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let pipe_wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let orig_fd = {
+            let mut img = write_unpoison(&sess.img.inner);
+            std::mem::replace(&mut img.local_fd, Arc::new(pipe_wr))
+        };
+
+        let err = state
+            .set_local_flags("vol", CUBESTOR_L_F_READONLY)
+            .unwrap_err();
+        assert_eq!(err.errno, libc::EINVAL);
+
+        // Restore original fd and verify both in-memory flag and MAP_SHARED
+        // header rolled back cleanly.
+        {
+            let mut img = write_unpoison(&sess.img.inner);
+            img.local_fd = orig_fd;
+            assert!(
+                !img.readonly,
+                "readonly flag must roll back when fdatasync fails"
+            );
+            let off = img.local_header_begin as usize + CUBESTOR_LOCAL_OFF_FLAGS;
+            let hdr_flags = img.meta.as_ref().unwrap().load_u64(off).unwrap();
+            assert_eq!(
+                hdr_flags & CUBESTOR_L_F_READONLY,
+                0,
+                "MAP_SHARED local header flags must roll back on fdatasync failure"
+            );
+        }
+        drop(pipe_rd);
+
+        // Subsequent valid set_local_flags succeeds.
+        state.set_local_flags("vol", CUBESTOR_L_F_READONLY).unwrap();
+        assert!(read_unpoison(&sess.img.inner).readonly);
+    }
+
+    #[test]
+    fn meta_band_unmaterialized_fallback_routes_via_pwrite_without_sigbus() {
+        let dir = TempDir::new("meta-band-unmaterialized-pwrite");
+        let block = 4096usize;
+        crate::backend::local::create(dir.path(), "vol", 64 << 20, 0, block as u32).unwrap();
+        let dirfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        state.set_local_prealloc_window_bytes(DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES);
+        let sess = state.open_session("vol", false).unwrap();
+
+        // Simulate ENOSPC preventing band 0 materialization: band 0 stays clear
+        // in `meta_band_bits`, `maybe_materialize_meta_bands` must return false
+        // without blocking I/O, and `mirror_bytes` must succeed via `pwrite_full`.
+        {
+            let mut img = write_unpoison(&sess.img.inner);
+            img.meta_band_bits.fill(0);
+            let off = img.chunk_meta_at(0);
+            assert!(
+                !img.maybe_materialize_meta_bands(off, 4),
+                "unmaterialized band must return false so mirror_bytes falls back to pwrite_full"
+            );
+            let val = 42u32;
+            img.mirror_u32(off, val).unwrap();
+            assert_eq!(img.read_local_meta_u32(off).unwrap(), val);
+            // Band bit remains unset (confirming maybe_materialize_meta_bands did
+            // not synchronously materialize inside inner.write()).
+            assert_eq!(img.meta_band_bits[0] & 1, 0);
+        }
     }
 }
