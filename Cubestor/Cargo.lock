@@ -137,8 +137,16 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "cubestor"
 version = "0.9.1"
 dependencies = [
+ "cubestor-fd-reopen",
  "cubestor-shared-fs-grpc",
  "io-uring",
+ "libc",
+]
+
+[[package]]
+name = "cubestor-fd-reopen"
+version = "0.9.1"
+dependencies = [
  "libc",
 ]
 
@@ -146,6 +154,7 @@ dependencies = [
 name = "cubestor-shared-fs-grpc"
 version = "0.9.1"
 dependencies = [
+ "cubestor-fd-reopen",
  "libc",
  "prost",
  "prost-build",
@@ -160,6 +169,7 @@ dependencies = [
 name = "cubestor-shared-fs-so"
 version = "0.9.1"
 dependencies = [
+ "cubestor-fd-reopen",
  "libc",
 ]
 

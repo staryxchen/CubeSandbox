@@ -12,4 +12,8 @@ path = "src/lib.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
+cubestor-fd-reopen = { path = "../../crates/fd-reopen" }
 libc = "0.2"
+
+[dev-dependencies]
+cubestor-fd-reopen = { path = "../../crates/fd-reopen", features = ["test-support"] }

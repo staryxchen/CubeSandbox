@@ -1,0 +1,18 @@
+[package]
+name = "cubestor-fd-reopen"
+version = "0.9.1"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Shared StableFd reopen and flock state machine for cubestor and its plugins"
+
+[lib]
+name = "cubestor_fd_reopen"
+path = "src/lib.rs"
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+libc = "0.2"

@@ -24,7 +24,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use crate::fd_reopen::{open_at, StableFd};
+use cubestor_fd_reopen::{open_at, StableFd};
 
 use tonic::{Request, Response, Status};
 

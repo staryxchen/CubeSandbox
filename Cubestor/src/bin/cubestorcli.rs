@@ -1277,22 +1277,22 @@ fn open_directory_volume(
     mode: u32,
 ) -> cubestor::Result<OwnedFd> {
     let store = DirectoryShared::open(Path::new(dir))?;
-    Ok(store.open_file(name, flags, mode)?.into_fd())
+    Ok(store.open_file(name, flags, mode)?.try_into_fd()?)
 }
 
 fn open_directory_volume_or_die(dir: &str, name: &str, flags: i32) -> OwnedFd {
     let store = DirectoryShared::open(Path::new(dir))
         .unwrap_or_else(|error| die_error(context(error, format!("open {dir}/{name}"))));
-    store
-        .open_file(name, flags, 0)
-        .unwrap_or_else(|error| {
-            let mut err = context(error, format!("open {dir}/{name}"));
-            if err.errno == libc::ENOENT && err.code.is_none() {
-                err.code = Some(ErrorCode::VolumeNotFound);
-            }
-            die_error(err)
-        })
-        .into_fd()
+    let volume = store.open_file(name, flags, 0).unwrap_or_else(|error| {
+        let mut err = context(error, format!("open {dir}/{name}"));
+        if err.errno == libc::ENOENT && err.code.is_none() {
+            err.code = Some(ErrorCode::VolumeNotFound);
+        }
+        die_error(err)
+    });
+    volume
+        .try_into_fd()
+        .unwrap_or_else(|error| die_error(context(error, format!("open {dir}/{name}"))))
 }
 
 fn create_sparse_image(

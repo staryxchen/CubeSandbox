@@ -681,13 +681,22 @@ fn inspect_store(store: &dyn SharedStore, name: &str) -> SharedState {
 }
 
 fn shared_state(shared: &DirectoryShared, name: &str, shared_dir: &Path) -> SharedState {
-    let fd = match shared.open_file(
+    let volume = match shared.open_file(
         name,
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         0,
     ) {
-        Ok(volume) => volume.into_fd(),
+        Ok(volume) => volume,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return SharedState::Absent,
+        Err(error) => {
+            return SharedState::Unavailable(format!(
+                "open {}: {error}",
+                shared_dir.join(name).display()
+            ));
+        }
+    };
+    let fd = match volume.try_into_fd() {
+        Ok(fd) => fd,
         Err(error) => {
             return SharedState::Unavailable(format!(
                 "open {}: {error}",

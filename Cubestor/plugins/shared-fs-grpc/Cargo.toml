@@ -15,11 +15,15 @@ name = "cubestor-shared-fs-grpc"
 path = "src/main.rs"
 
 [dependencies]
+cubestor-fd-reopen = { path = "../../crates/fd-reopen" }
 libc = "0.2"
 prost = "0.13"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-stream = "0.1"
 tonic = { version = "0.12", features = ["transport"] }
+
+[dev-dependencies]
+cubestor-fd-reopen = { path = "../../crates/fd-reopen", features = ["test-support"] }
 
 [build-dependencies]
 protoc-bin-vendored = "3"

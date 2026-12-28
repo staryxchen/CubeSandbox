@@ -26,9 +26,7 @@ use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::{Arc, Mutex};
 
-#[path = "../../fd_reopen.rs"]
-mod fd_reopen;
-use fd_reopen::{open_at, StableFd};
+use cubestor_fd_reopen::{open_at, StableFd};
 
 const ABI: u32 = 1;
 const CAP_FALLBACK: u32 = 1;

@@ -19,8 +19,6 @@
 compile_error!("cubestor-shared-fs-grpc only supports Linux");
 
 pub mod client;
-#[path = "../../fd_reopen.rs"]
-mod fd_reopen;
 pub mod proto {
     tonic::include_proto!("sharedfs");
 }

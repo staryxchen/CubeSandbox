@@ -18,12 +18,11 @@
 
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::path::Path;
+use std::sync::Arc;
+
+use cubestor_fd_reopen::StableFd;
 
 use super::format::{
     apply_local_header, header_load, local_header_written, valid_export_name, valid_storage_name,
@@ -31,8 +30,8 @@ use super::format::{
 };
 use crate::core::{Error, Result};
 use crate::io_util::{
-    fdatasync_fd, fstat_fd, open_path, openat_fd, pread_full, punch_hole_or_zero, pwrite_full,
-    read_unpoison, renameat_noreplace, write_unpoison,
+    fdatasync_fd, fstat_fd, openat_fd, pread_full, punch_hole_or_zero, pwrite_full,
+    renameat_noreplace,
 };
 
 /// What a shared store can do beyond ranged reads.
@@ -166,210 +165,6 @@ pub fn blocks_in_file(len: u64, data_begin: u64, block_size: u32) -> Result<u32>
     u32::try_from(blocks).map_err(|_| Error::eio("shared file is too large"))
 }
 
-/// How long a stale descriptor may wait for the FUSE mount to accept a new
-/// open. NBD's default kernel timeout and the NVMe default I/O timeout are
-/// also 30s, so an outage that lasts this long can still be aborted by the
-/// guest. Raise `attach --timeout` above this budget when that matters.
-const REOPEN_BUDGET: Duration = Duration::from_secs(30);
-const REOPEN_BACKOFF: Duration = Duration::from_millis(20);
-const REOPEN_BACKOFF_MAX: Duration = Duration::from_millis(200);
-
-struct FdSlot {
-    fd: Arc<OwnedFd>,
-    epoch: u64,
-}
-
-/// An open shared file that can be replaced when a FUSE daemon restarts.
-///
-/// JuiceFS keeps the mount and starts a new process on the same `/dev/fuse`
-/// connection. Descriptors opened by the old process then fail `pread` with
-/// `EBADF` or `ENOTCONN`, while the path and `(st_dev, st_ino)` stay valid.
-/// The next I/O opens that path and retries. The fast path only clones an
-/// `Arc` under a read lock; it does not `dup` or hold the lock across `pread`.
-struct StableFd {
-    slot: RwLock<FdSlot>,
-    path: PathBuf,
-    reopen_flags: i32,
-    expect_dir: bool,
-    dev: u64,
-    ino: u64,
-    exclusive: AtomicBool,
-}
-
-fn is_stale_io(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EBADF) | Some(libc::ENOTCONN) | Some(libc::ESTALE)
-    )
-}
-
-fn is_reopen_wait(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::ENOTCONN)
-            | Some(libc::ENODEV)
-            | Some(libc::EIO)
-            | Some(libc::EAGAIN)
-            | Some(libc::EINTR)
-            | Some(libc::ETIMEDOUT)
-    )
-}
-
-fn check_fd_type(st: &libc::stat, expect_dir: bool) -> io::Result<()> {
-    let kind = st.st_mode & libc::S_IFMT;
-    let want = if expect_dir {
-        libc::S_IFDIR
-    } else {
-        libc::S_IFREG
-    };
-    if kind != want {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
-    }
-    Ok(())
-}
-
-impl StableFd {
-    fn open(path: PathBuf, flags: i32, mode: u32, expect_dir: bool) -> io::Result<Self> {
-        let fd = open_path(&path, flags, mode)?;
-        Self::adopt(fd, path, flags, expect_dir)
-    }
-
-    fn adopt(fd: OwnedFd, path: PathBuf, flags: i32, expect_dir: bool) -> io::Result<Self> {
-        let st = fstat_fd(fd.as_raw_fd())?;
-        check_fd_type(&st, expect_dir)?;
-        Ok(Self {
-            slot: RwLock::new(FdSlot {
-                fd: Arc::new(fd),
-                epoch: 1,
-            }),
-            path,
-            reopen_flags: flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC),
-            expect_dir,
-            dev: st.st_dev as u64,
-            ino: st.st_ino as u64,
-            exclusive: AtomicBool::new(false),
-        })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn current(&self) -> (Arc<OwnedFd>, u64) {
-        let slot = read_unpoison(&self.slot);
-        (Arc::clone(&slot.fd), slot.epoch)
-    }
-
-    fn with_fd<T>(&self, mut op: impl FnMut(RawFd) -> io::Result<T>) -> io::Result<T> {
-        let deadline = Instant::now() + REOPEN_BUDGET;
-        let mut backoff = REOPEN_BACKOFF;
-        let mut last;
-        let mut spins = 0u32;
-        loop {
-            let (fd, epoch) = self.current();
-            match op(fd.as_raw_fd()) {
-                Ok(value) => return Ok(value),
-                Err(err) if is_stale_io(&err) => last = err,
-                Err(err) => return Err(err),
-            }
-            if Instant::now() >= deadline {
-                return Err(last);
-            }
-            match self.reopen(epoch) {
-                Ok(()) => {
-                    spins += 1;
-                    if spins > 1 {
-                        thread::sleep(backoff);
-                        backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                    }
-                }
-                Err(err) if is_reopen_wait(&err) => {
-                    last = err;
-                    if Instant::now() >= deadline {
-                        return Err(last);
-                    }
-                    thread::sleep(backoff);
-                    backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-    }
-
-    /// Open `path` again. `seen` is the epoch observed by the failed I/O, so a
-    /// thread that already replaced the descriptor is not opened a second time.
-    fn reopen(&self, seen: u64) -> io::Result<()> {
-        let opened = open_path(&self.path, self.reopen_flags, 0)?;
-        let st = fstat_fd(opened.as_raw_fd())?;
-        check_fd_type(&st, self.expect_dir)?;
-        if st.st_dev as u64 != self.dev || st.st_ino as u64 != self.ino {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "shared path identity changed",
-            ));
-        }
-        let mut slot = write_unpoison(&self.slot);
-        if slot.epoch != seen {
-            return Ok(());
-        }
-        if self.exclusive.load(Ordering::Acquire) {
-            let old = slot.fd.as_raw_fd();
-            // flock is per open file description and does not follow the new fd.
-            let _ = unsafe { libc::flock(old, libc::LOCK_UN) };
-            if unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                let err = io::Error::last_os_error();
-                let _ = unsafe { libc::flock(old, libc::LOCK_EX) };
-                return Err(err);
-            }
-        }
-        slot.fd = Arc::new(opened);
-        slot.epoch = slot.epoch.wrapping_add(1);
-        Ok(())
-    }
-
-    fn lock_exclusive(&self, nonblock: bool) -> io::Result<bool> {
-        let flags = if nonblock {
-            libc::LOCK_EX | libc::LOCK_NB
-        } else {
-            libc::LOCK_EX
-        };
-        let acquired = self.with_fd(|fd| {
-            if unsafe { libc::flock(fd, flags) } == 0 {
-                return Ok(true);
-            }
-            let err = io::Error::last_os_error();
-            if nonblock && err.raw_os_error() == Some(libc::EAGAIN) {
-                return Ok(false);
-            }
-            Err(err)
-        })?;
-        if acquired {
-            self.exclusive.store(true, Ordering::Release);
-        }
-        Ok(acquired)
-    }
-
-    fn unlock(&self) -> io::Result<()> {
-        self.exclusive.store(false, Ordering::Release);
-        self.with_fd(|fd| {
-            if unsafe { libc::flock(fd, libc::LOCK_UN) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        })
-    }
-
-    #[cfg(test)]
-    fn poison(&self) -> io::Result<()> {
-        // `O_PATH` is a live descriptor whose `pread` returns `EBADF`.
-        let fd = open_path(&self.path, libc::O_PATH | libc::O_CLOEXEC, 0)?;
-        let mut slot = write_unpoison(&self.slot);
-        slot.fd = Arc::new(fd);
-        slot.epoch = slot.epoch.wrapping_add(1);
-        Ok(())
-    }
-}
-
 /// In-process shared directory. This is the production path for a POSIX
 /// directory, including one backed by JuiceFS.
 pub struct DirectoryShared {
@@ -419,7 +214,7 @@ impl SharedStore for DirectoryShared {
         }
         // Pin the directory for both names. A failed RPC to a mounted
         // filesystem may have committed; do not replay a namespace change.
-        let (fd, _) = self.dir.current();
+        let fd = self.dir.fd_guard();
         renameat_noreplace(fd.as_raw_fd(), Path::new(src), Path::new(dst))
             .map_err(|e| Error::from_io(&format!("rename shared {src} to {dst}"), e))
     }
@@ -441,7 +236,8 @@ impl SharedStore for DirectoryShared {
         let volume = self
             .open_file(name, flags, 0)
             .map_err(|e| Error::from_io(&format!("open shared {name}"), e))?;
-        let stat = fstat_fd(volume.as_raw_fd())
+        let fd = volume.fd_guard();
+        let stat = fstat_fd(fd.as_raw_fd())
             .map_err(|e| Error::from_io(&format!("fstat shared {name}"), e))?;
         if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(Error::einval(format!(
@@ -587,32 +383,32 @@ impl SharedStore for DirectoryShared {
 }
 
 impl DirectoryVolume {
-    pub fn as_raw_fd(&self) -> RawFd {
-        self.io.current().0.as_raw_fd()
+    /// Clone a reference-counted handle to the current descriptor so it stays
+    /// open even if another thread concurrently replaces it via `reopen`.
+    pub fn fd_guard(&self) -> Arc<OwnedFd> {
+        self.io.fd_guard()
     }
 
+    /// Consume `self` and return an owned file descriptor without panicking.
+    ///
+    /// If another `Arc<OwnedFd>` guard is still alive, duplicates the descriptor
+    /// via `libc::dup` and propagates any OS error.
+    pub fn try_into_fd(self) -> io::Result<OwnedFd> {
+        self.io.try_into_fd()
+    }
+
+    #[deprecated(note = "use `fd_guard()` to keep the descriptor alive across concurrent reopen")]
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.fd_guard().as_raw_fd()
+    }
+
+    #[deprecated(
+        note = "use `try_into_fd()` to handle descriptor duplication errors without panicking"
+    )]
     pub fn into_fd(self) -> OwnedFd {
-        let path = self.io.path.clone();
-        let flags = self.io.reopen_flags;
-        let slot = self
-            .io
-            .slot
-            .into_inner()
-            .unwrap_or_else(|err| err.into_inner());
-        match Arc::try_unwrap(slot.fd) {
-            Ok(owned) => owned,
-            Err(shared) => {
-                let dup = unsafe { libc::dup(shared.as_raw_fd()) };
-                if dup < 0 {
-                    open_path(&path, flags, 0).unwrap_or_else(|_| {
-                        panic!("dup shared volume fd");
-                    })
-                } else {
-                    // SAFETY: `dup >= 0` is a new descriptor exclusively owned here.
-                    unsafe { OwnedFd::from_raw_fd(dup) }
-                }
-            }
-        }
+        self.try_into_fd().unwrap_or_else(|err| {
+            panic!("dup shared volume fd: {err}");
+        })
     }
 }
 
@@ -669,7 +465,12 @@ impl SharedVolume for DirectoryVolume {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use super::*;
+    use crate::io_util::open_path;
 
     #[test]
     fn plugin_local_header_error_preserves_errno() {
@@ -853,6 +654,104 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fd_guard_stays_valid_across_concurrent_reopen() {
+        let dir = temp_dir("fd-guard");
+        std::fs::write(dir.join("vol"), b"guard-keeps-fd-alive").unwrap();
+        let store = DirectoryShared::open(&dir).unwrap();
+        let volume = store
+            .open_file("vol", libc::O_RDWR | libc::O_CLOEXEC, 0)
+            .unwrap();
+
+        let guard = volume.fd_guard();
+        let old_raw = guard.as_raw_fd();
+
+        // Poison and reopen the volume so `StableFd` replaces the slot fd.
+        volume.io.poison().unwrap();
+        let mut reopened_buf = [0u8; 20];
+        volume.read_at(0, &mut reopened_buf).unwrap();
+        assert_eq!(&reopened_buf, b"guard-keeps-fd-alive");
+        assert_ne!(volume.fd_guard().as_raw_fd(), old_raw);
+
+        // The earlier `guard` must still refer to a live, readable descriptor.
+        let mut guard_buf = [0u8; 20];
+        pread_full(guard.as_raw_fd(), &mut guard_buf, 0).unwrap();
+        assert_eq!(&guard_buf, b"guard-keeps-fd-alive");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_into_fd_returns_err_on_dup_failure_without_panicking() {
+        const CHILD_ENV: &str = "CUBESTOR_TEST_TRY_INTO_FD_DUP_EMFILE";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let output = std::process::Command::new(exe)
+                .env(CHILD_ENV, "1")
+                .arg("--exact")
+                .arg("backend::overlay::shared::tests::try_into_fd_returns_err_on_dup_failure_without_panicking")
+                .arg("--test-threads=1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated dup-EMFILE child failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = temp_dir("try-into-fd-emfile");
+        std::fs::write(dir.join("vol"), b"emfile-test").unwrap();
+        let store = DirectoryShared::open(&dir).unwrap();
+        let volume = store
+            .open_file("vol", libc::O_RDWR | libc::O_CLOEXEC, 0)
+            .unwrap();
+        // Hold an extra guard so `Arc::try_unwrap` fails and `try_into_fd` falls back to `dup`.
+        let guard = volume.fd_guard();
+
+        // Lower soft `RLIMIT_NOFILE` to force `libc::dup` to fail with `EMFILE`.
+        let mut orig_limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `orig_limit` is a valid mutable `rlimit` struct.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut orig_limit) },
+            0
+        );
+        let tight = libc::rlimit {
+            rlim_cur: (guard.as_raw_fd() as libc::rlim_t) + 1,
+            rlim_max: orig_limit.rlim_max,
+        };
+        // SAFETY: Lowering `rlim_cur` within `rlim_max` is permitted without root.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &tight) }, 0);
+
+        // Fill any free lower fd slots so `dup` has no available descriptor below `rlim_cur`.
+        let mut fillers = Vec::new();
+        loop {
+            // SAFETY: `guard` is a valid open descriptor.
+            let fd = unsafe { libc::dup(guard.as_raw_fd()) };
+            if fd < 0 {
+                break;
+            }
+            // SAFETY: `fd >= 0` is owned exclusively here.
+            fillers.push(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+        }
+
+        let err = volume
+            .try_into_fd()
+            .expect_err("expected EMFILE error from dup");
+        assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+
+        drop(fillers);
+        drop(guard);
+        // SAFETY: Restoring the original soft limit.
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &orig_limit) };
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

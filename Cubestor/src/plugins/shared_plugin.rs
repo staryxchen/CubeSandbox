@@ -713,6 +713,47 @@ mod tests {
         build_plugin_library(false)
     }
 
+    fn find_rlibs(profile_dir: &Path, pkg_dir: &str, lib_prefix: &str) -> Vec<std::path::PathBuf> {
+        let mut candidates = Vec::new();
+        let deps = profile_dir.join("deps");
+        if let Ok(entries) = fs::read_dir(&deps) {
+            for entry in entries.flatten() {
+                candidates.push(entry.path());
+            }
+        }
+        let build_pkg = profile_dir.join("build").join(pkg_dir);
+        if let Ok(hashes) = fs::read_dir(&build_pkg) {
+            for hash_dir in hashes.flatten() {
+                if let Ok(entries) = fs::read_dir(hash_dir.path().join("out")) {
+                    for entry in entries.flatten() {
+                        candidates.push(entry.path());
+                    }
+                }
+            }
+        }
+        let mut matches: Vec<_> = candidates
+            .into_iter()
+            .filter(|path| {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                name.starts_with(lib_prefix) && name.ends_with(".rlib")
+            })
+            .collect();
+        matches.sort_by_key(|path| {
+            fs::metadata(path)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH)
+        });
+        assert!(
+            !matches.is_empty(),
+            "{lib_prefix}*.rlib not found under {}",
+            profile_dir.display()
+        );
+        matches
+    }
+
     fn build_plugin_library(legacy: bool) -> std::path::PathBuf {
         use std::io::Write;
 
@@ -720,25 +761,18 @@ mod tests {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
         let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
-        let deps = target.join(profile).join("deps").canonicalize().unwrap();
-        let libc_rlib = fs::read_dir(&deps)
-            .unwrap_or_else(|error| panic!("read {}: {error}", deps.display()))
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| {
-                let name = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("");
-                name.starts_with("liblibc-") && name.ends_with(".rlib")
-            })
-            .max_by_key(|path| {
-                fs::metadata(path)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH)
-            })
-            .unwrap_or_else(|| panic!("libc rlib not found in {}", deps.display()));
-        let output = deps.join(if legacy {
+        let profile_dir = target.join(profile).canonicalize().unwrap();
+        let libc_rlibs = find_rlibs(&profile_dir, "libc", "liblibc-");
+        let libc_rlib = libc_rlibs.last().unwrap();
+        let fd_reopen_rlibs =
+            find_rlibs(&profile_dir, "cubestor-fd-reopen", "libcubestor_fd_reopen-");
+        let fd_reopen_rlib = fd_reopen_rlibs.last().unwrap();
+        let out_dir = if profile_dir.join("deps").is_dir() {
+            profile_dir.join("deps")
+        } else {
+            profile_dir.clone()
+        };
+        let output = out_dir.join(if legacy {
             "libcubestor_shared_fs_so_legacy.so"
         } else {
             "libcubestor_shared_fs_so.so"
@@ -751,9 +785,17 @@ mod tests {
             .arg("--crate-name=cubestor_shared_fs_so")
             .arg("--crate-type=cdylib")
             .arg("-C")
-            .arg("opt-level=0")
+            .arg("opt-level=0");
+        for rlib in libc_rlibs.iter().chain(fd_reopen_rlibs.iter()) {
+            rustc
+                .arg("-L")
+                .arg(format!("dependency={}", rlib.parent().unwrap().display()));
+        }
+        rustc
             .arg("--extern")
             .arg(format!("libc={}", libc_rlib.display()))
+            .arg("--extern")
+            .arg(format!("cubestor_fd_reopen={}", fd_reopen_rlib.display()))
             .arg("-o")
             .arg(&output);
         let status = if legacy {
