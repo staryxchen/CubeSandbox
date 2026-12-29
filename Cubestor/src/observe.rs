@@ -1067,6 +1067,7 @@ fn latency(out: &mut String, name: &str, buckets: &[AtomicU64; 5]) {
 }
 
 const METRICS_MAX_CONNS: usize = 32;
+const METRICS_MAX_ACCEPTS_PER_TICK: usize = METRICS_MAX_CONNS * 2;
 const METRICS_MAX_REQ_BYTES: usize = 4096;
 const METRICS_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const METRICS_ACCEPT_BACKOFF: Duration = Duration::from_millis(25);
@@ -1171,8 +1172,8 @@ fn reject_service_unavailable(stream: TcpStream) {
             SERVICE_UNAVAILABLE_RESPONSE.len(),
             libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
         );
-        let _ = libc::shutdown(fd, libc::SHUT_WR);
     }
+    let _ = stream.shutdown(Shutdown::Write);
     drain_nonblocking(fd);
     drop(stream);
 }
@@ -1355,7 +1356,7 @@ fn metrics_event_loop(listener: TcpListener, wake_fd: Arc<OwnedFd>, stop: Arc<At
         }
 
         if (pfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
-            loop {
+            for _ in 0..METRICS_MAX_ACCEPTS_PER_TICK {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         if stop.load(Ordering::Acquire) {
