@@ -36,7 +36,7 @@ use crate::backend::overlay::{
 };
 use crate::core::{Backend, Error, Result};
 use crate::io_util::{
-    copy_file_at, fdatasync_fd, fstat_fd, fsync_dir, ftruncate_fd, lock_file_try,
+    copy_file_at, fdatasync_fd, fstat_fd, fsync_dir, fsync_fd, ftruncate_fd, lock_file_try,
     lock_file_try_shared, open_path, openat_fd, pread_full, punch_hole_or_zero, pwrite_full,
     read_header, renameat_noreplace, unlinkat_name,
 };
@@ -148,15 +148,7 @@ pub fn check_name(name: &str) -> Result<()> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StageHookPoint {
-    CreateFtruncate,
-    CreateCrcWrite,
-    CreateGlobalHeaderWrite,
-    CreateLocalHeaderWrite,
-    CreateFdatasync,
-    CloneFtruncate,
-    CloneCopy,
-    CloneHeaderWrite,
-    CloneFdatasync,
+    MidStage,
     BeforePublish,
     PublishRename,
 }
@@ -220,14 +212,13 @@ fn ensure_target_absent(dfd: RawFd, name: &str) -> Result<()> {
 /// `CubestorState::list_exports` ignore it until atomically published via
 /// `renameat_noreplace`.
 struct StagedLocalFile<'a> {
-    dir: &'a Path,
-    dfd: RawFd,
+    dfd: &'a OwnedFd,
     tmp_name: Option<String>,
     fd: Option<OwnedFd>,
 }
 
 impl<'a> StagedLocalFile<'a> {
-    fn create(dir: &'a Path, dfd: &'a OwnedFd, target_name: &str) -> Result<Self> {
+    fn create(dfd: &'a OwnedFd, target_name: &str) -> Result<Self> {
         const MAX_ATTEMPTS: usize = 16;
         for _ in 0..MAX_ATTEMPTS {
             let tmp_name = staged_temp_name(target_name)?;
@@ -239,8 +230,7 @@ impl<'a> StagedLocalFile<'a> {
             ) {
                 Ok(fd) => {
                     return Ok(Self {
-                        dir,
-                        dfd: dfd.as_raw_fd(),
+                        dfd,
                         tmp_name: Some(tmp_name),
                         fd: Some(fd),
                     });
@@ -263,7 +253,11 @@ impl<'a> StagedLocalFile<'a> {
             .map_err(|e| Error::from_io(&format!("publish {target_name}"), e))?;
         let tmp_name = self.tmp_name.as_deref().expect("staged file unpublished");
         let rename_res = run_stage_hook(StageHookPoint::PublishRename).and_then(|()| {
-            renameat_noreplace(self.dfd, Path::new(tmp_name), Path::new(target_name))
+            renameat_noreplace(
+                self.dfd.as_raw_fd(),
+                Path::new(tmp_name),
+                Path::new(target_name),
+            )
         });
         rename_res.map_err(|e| match e.raw_os_error() {
             Some(libc::EEXIST) => Error::eexist(format!("{target_name} already exists"))
@@ -274,11 +268,11 @@ impl<'a> StagedLocalFile<'a> {
             .with_code(crate::ErrorCode::Unsupported),
             _ => Error::from_io(&format!("publish {target_name}"), e),
         })?;
-        // The atomic rename succeeded; disarm cleanup before fsync_dir so a
+        // The atomic rename succeeded; disarm cleanup before fsync_fd so a
         // directory sync failure never removes the published or temporary name.
         self.tmp_name = None;
         drop(self.fd.take());
-        fsync_dir(self.dir).map_err(|e| Error::from_io("fsync dir", e))?;
+        fsync_fd(self.dfd.as_raw_fd()).map_err(|e| Error::from_io("fsync dir", e))?;
         Ok(())
     }
 }
@@ -287,8 +281,8 @@ impl Drop for StagedLocalFile<'_> {
     fn drop(&mut self) {
         drop(self.fd.take());
         if let Some(tmp_name) = self.tmp_name.take() {
-            unlinkat_name(self.dfd, &tmp_name);
-            let _ = fsync_dir(self.dir);
+            unlinkat_name(self.dfd.as_raw_fd(), &tmp_name);
+            let _ = fsync_fd(self.dfd.as_raw_fd());
         }
     }
 }
@@ -341,7 +335,7 @@ pub fn create_with_cache(
     let dfd = open_path(dir, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0)
         .map_err(|e| Error::from_io("open dir", e))?;
     ensure_target_absent(dfd.as_raw_fd(), name)?;
-    let staged = StagedLocalFile::create(dir, &dfd, name)?;
+    let staged = StagedLocalFile::create(&dfd, name)?;
     let end = volume_image_len(
         info.chunk_meta_offset,
         info.chunk_meta_bytes,
@@ -349,9 +343,7 @@ pub fn create_with_cache(
         info.block_size,
         info.chunk_count,
     );
-    run_stage_hook(StageHookPoint::CreateFtruncate)
-        .and_then(|()| ftruncate_fd(staged.fd(), end))
-        .map_err(|e| Error::from_io(&format!("ftruncate {name}"), e))?;
+    ftruncate_fd(staged.fd(), end).map_err(|e| Error::from_io(&format!("ftruncate {name}"), e))?;
     if info.data_verify() {
         let mut crc_raw = vec![0u8; crc_bytes(info.chunk_blocks) as usize];
         let zero_crc = crc32c_zero_page(info.block_size);
@@ -366,30 +358,24 @@ pub fn create_with_cache(
                 info.block_size,
                 chunk,
             );
-            run_stage_hook(StageHookPoint::CreateCrcWrite)
-                .and_then(|()| {
-                    pwrite_full(
-                        staged.fd(),
-                        &crc_raw,
-                        chunk_crc_begin(meta, info.chunk_blocks, info.block_size),
-                    )
-                })
-                .map_err(|e| Error::from_io(&format!("write CRC table {name}"), e))?;
+            pwrite_full(
+                staged.fd(),
+                &crc_raw,
+                chunk_crc_begin(meta, info.chunk_blocks, info.block_size),
+            )
+            .map_err(|e| Error::from_io(&format!("write CRC table {name}"), e))?;
         }
     }
     let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
     info.store(&mut raw);
-    run_stage_hook(StageHookPoint::CreateGlobalHeaderWrite)
-        .and_then(|()| pwrite_full(staged.fd(), &raw, 0))
-        .map_err(|e| Error::from_io(&format!("write {name}"), e))?;
+    pwrite_full(staged.fd(), &raw, 0).map_err(|e| Error::from_io(&format!("write {name}"), e))?;
     let mut local = [0u8; CUBESTOR_HEADER_SIZE];
     info.store_local(&mut local);
-    run_stage_hook(StageHookPoint::CreateLocalHeaderWrite)
-        .and_then(|()| pwrite_full(staged.fd(), &local, info.local_header_begin))
+    pwrite_full(staged.fd(), &local, info.local_header_begin)
         .map_err(|e| Error::from_io(&format!("write local header {name}"), e))?;
-    run_stage_hook(StageHookPoint::CreateFdatasync)
-        .and_then(|()| fdatasync_fd(staged.fd()))
-        .map_err(|e| Error::from_io(&format!("fdatasync {name}"), e))?;
+    run_stage_hook(StageHookPoint::MidStage)
+        .map_err(|e| Error::from_io(&format!("stage {name}"), e))?;
+    fdatasync_fd(staged.fd()).map_err(|e| Error::from_io(&format!("fdatasync {name}"), e))?;
     staged.publish(name)?;
     Ok(())
 }
@@ -543,21 +529,26 @@ pub fn clone_with_cache(
             Error::ebusy(format!("{src} is in use")).with_code(crate::ErrorCode::VolumeBusy)
         );
     }
-    let src_info = read_header(src_fd.as_raw_fd())?;
-    cache.validate_block_size(src_info.block_size, src_info.global_cache_policy)?;
     let st =
         fstat_fd(src_fd.as_raw_fd()).map_err(|e| Error::from_io(&format!("fstat {src}"), e))?;
+    if st.st_nlink == 0 {
+        return Err(Error::from_io(
+            &format!("open {src}"),
+            io::Error::from_raw_os_error(libc::ENOENT),
+        )
+        .with_code(crate::ErrorCode::SourceNotFound));
+    }
+    let src_info = read_header(src_fd.as_raw_fd())?;
+    cache.validate_block_size(src_info.block_size, src_info.global_cache_policy)?;
     let base_name = src_info.name_str().to_string();
 
     ensure_target_absent(dfd.as_raw_fd(), dst)?;
-    let staged = StagedLocalFile::create(dir, &dfd, dst)?;
+    let staged = StagedLocalFile::create(&dfd, dst)?;
     let dst_size = (st.st_size as u64).max(CUBESTOR_HEADER_SIZE as u64);
-    run_stage_hook(StageHookPoint::CloneFtruncate)
-        .and_then(|()| ftruncate_fd(staged.fd(), dst_size))
+    ftruncate_fd(staged.fd(), dst_size)
         .map_err(|e| Error::from_io(&format!("ftruncate {dst}"), e))?;
     if st.st_size > 0 {
-        run_stage_hook(StageHookPoint::CloneCopy)
-            .and_then(|()| copy_file_at(src_fd.as_raw_fd(), staged.fd(), 0, st.st_size as u64))
+        copy_file_at(src_fd.as_raw_fd(), staged.fd(), 0, st.st_size as u64)
             .map_err(|e| Error::from_io(&format!("copy {src} to {dst}"), e))?;
     }
 
@@ -601,18 +592,16 @@ pub fn clone_with_cache(
         .map_err(|e| Error::from_io(&format!("read {dst}"), e))?;
     patch_u32(&mut global, CUBESTOR_OFF_PRIORITY, priority);
     template.patch_global(&mut global);
-    run_stage_hook(StageHookPoint::CloneHeaderWrite)
-        .and_then(|()| pwrite_full(staged.fd(), &global, 0))
-        .map_err(|e| Error::from_io(&format!("write {dst}"), e))?;
+    pwrite_full(staged.fd(), &global, 0).map_err(|e| Error::from_io(&format!("write {dst}"), e))?;
     let mut local = [0u8; CUBESTOR_HEADER_SIZE];
     pread_full(staged.fd(), &mut local, info.local_header_begin)
         .map_err(|e| Error::from_io(&format!("read {dst}"), e))?;
     local_header_update(&mut local, &info);
     pwrite_full(staged.fd(), &local, info.local_header_begin)
         .map_err(|e| Error::from_io(&format!("write {dst}"), e))?;
-    run_stage_hook(StageHookPoint::CloneFdatasync)
-        .and_then(|()| fdatasync_fd(staged.fd()))
-        .map_err(|e| Error::from_io(&format!("fdatasync {dst}"), e))?;
+    run_stage_hook(StageHookPoint::MidStage)
+        .map_err(|e| Error::from_io(&format!("stage {dst}"), e))?;
+    fdatasync_fd(staged.fd()).map_err(|e| Error::from_io(&format!("fdatasync {dst}"), e))?;
     staged.publish(dst)?;
     drop(src_fd);
     Ok(())
@@ -742,16 +731,9 @@ mod tests {
     #[test]
     fn create_fault_injection_cleans_up_temp_files_and_allows_retry() {
         let dir = TempDir::new("create-faults");
-        let fault_points = [
-            StageHookPoint::CreateFtruncate,
-            StageHookPoint::CreateCrcWrite,
-            StageHookPoint::CreateGlobalHeaderWrite,
-            StageHookPoint::CreateLocalHeaderWrite,
-            StageHookPoint::CreateFdatasync,
-        ];
-        for point in fault_points {
-            let _guard = HookGuard::install(move |p| {
-                if p == point {
+        {
+            let _guard = HookGuard::install(|p| {
+                if p == StageHookPoint::MidStage {
                     Err(io::Error::from_raw_os_error(libc::ENOSPC))
                 } else {
                     Ok(())
@@ -759,10 +741,10 @@ mod tests {
             });
             let err =
                 create_with_verify(dir.path(), "vol", 1024 * 1024, 0, 4096, true).unwrap_err();
-            assert_eq!(err.errno, libc::ENOSPC, "fault point {point:?}");
+            assert_eq!(err.errno, libc::ENOSPC);
             assert!(
                 dir_entries(dir.path()).is_empty(),
-                "orphan files left after {point:?}: {:?}",
+                "orphan files left after MidStage fault: {:?}",
                 dir_entries(dir.path())
             );
         }
@@ -792,26 +774,20 @@ mod tests {
             session.flush().unwrap();
         }
 
-        let fault_points = [
-            StageHookPoint::CloneFtruncate,
-            StageHookPoint::CloneCopy,
-            StageHookPoint::CloneHeaderWrite,
-            StageHookPoint::CloneFdatasync,
-        ];
-        for point in fault_points {
-            let _guard = HookGuard::install(move |p| {
-                if p == point {
+        {
+            let _guard = HookGuard::install(|p| {
+                if p == StageHookPoint::MidStage {
                     Err(io::Error::from_raw_os_error(libc::EIO))
                 } else {
                     Ok(())
                 }
             });
             let err = clone(dir.path(), "src", "dst", 0, false).unwrap_err();
-            assert_eq!(err.errno, libc::EIO, "fault point {point:?}");
+            assert_eq!(err.errno, libc::EIO);
             assert_eq!(
                 dir_entries(dir.path()),
                 vec!["src".to_string()],
-                "orphan files left after {point:?}"
+                "orphan files left after MidStage fault"
             );
         }
 
