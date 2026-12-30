@@ -148,7 +148,7 @@ mod tests {
         assert!(epfd >= 0);
 
         let mut ev = libc::epoll_event {
-            events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
+            events: libc::EPOLLIN as u32,
             u64: 1,
         };
         // SAFETY: `epfd` and `wheel.fd()` are valid open fds.
@@ -157,61 +157,55 @@ mod tests {
             0
         );
 
-        let producers = 4usize;
-        let per_producer = 250usize;
+        let (producers, per_producer) = (4usize, 250usize);
         let total = producers * per_producer;
         let received = Arc::new(Mutex::new(HashSet::with_capacity(total)));
         let received_count = Arc::new(AtomicUsize::new(0));
         let done = Arc::new(AtomicBool::new(false));
 
-        let mut consumers = Vec::new();
-        for _ in 0..4 {
-            let wheel = Arc::clone(&wheel);
-            let received = Arc::clone(&received);
-            let received_count = Arc::clone(&received_count);
-            let done = Arc::clone(&done);
-            consumers.push(thread::spawn(move || {
-                let mut event = libc::epoll_event { events: 0, u64: 0 };
-                while !done.load(Ordering::Acquire) {
-                    // SAFETY: `epfd` is open and `&mut event` is valid for 1 event.
-                    let n = unsafe { libc::epoll_wait(epfd, &mut event, 1, 20) };
-                    if n <= 0 {
-                        continue;
-                    }
-                    let due = wheel.expire();
-                    let mut rearm = libc::epoll_event {
-                        events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
-                        u64: 1,
-                    };
-                    // SAFETY: `epfd` and `wheel.fd()` are valid open fds.
-                    unsafe {
-                        libc::epoll_ctl(epfd, libc::EPOLL_CTL_MOD, wheel.fd(), &mut rearm);
-                    }
-                    if !due.is_empty() {
-                        let mut guard = lock_unpoison(&received);
-                        for token in due {
-                            assert!(guard.insert(token), "duplicate token {token}");
-                            received_count.fetch_add(1, Ordering::Release);
+        let consumers: Vec<_> = (0..4)
+            .map(|_| {
+                let (wheel, received, received_count, done) = (
+                    Arc::clone(&wheel),
+                    Arc::clone(&received),
+                    Arc::clone(&received_count),
+                    Arc::clone(&done),
+                );
+                thread::spawn(move || {
+                    let mut event = libc::epoll_event { events: 0, u64: 0 };
+                    while !done.load(Ordering::Acquire) {
+                        // SAFETY: `epfd` is open and `&mut event` holds 1 event.
+                        if unsafe { libc::epoll_wait(epfd, &mut event, 1, 20) } <= 0 {
+                            continue;
+                        }
+                        let due = wheel.expire();
+                        if !due.is_empty() {
+                            let mut guard = lock_unpoison(&received);
+                            for token in due {
+                                assert!(guard.insert(token), "duplicate token {token}");
+                            }
+                            received_count.store(guard.len(), Ordering::Release);
                         }
                     }
-                }
-            }));
-        }
+                })
+            })
+            .collect();
 
-        let mut producer_handles = Vec::new();
-        for p in 0..producers {
-            let wheel = Arc::clone(&wheel);
-            producer_handles.push(thread::spawn(move || {
-                for i in 0..per_producer {
-                    let token = (p * per_producer + i) as u64;
-                    let delay_us = ((i * 37 + p * 13) % 5_000) as u64 + 100;
-                    wheel.schedule(token, Duration::from_micros(delay_us));
-                    if i % 16 == 0 {
-                        thread::yield_now();
+        let producer_handles: Vec<_> = (0..producers)
+            .map(|p| {
+                let wheel = Arc::clone(&wheel);
+                thread::spawn(move || {
+                    for i in 0..per_producer {
+                        let token = (p * per_producer + i) as u64;
+                        let delay_us = ((i * 37 + p * 13) % 5_000) as u64 + 100;
+                        wheel.schedule(token, Duration::from_micros(delay_us));
+                        if i % 16 == 0 {
+                            thread::yield_now();
+                        }
                     }
-                }
-            }));
-        }
+                })
+            })
+            .collect();
 
         for h in producer_handles {
             h.join().unwrap();
