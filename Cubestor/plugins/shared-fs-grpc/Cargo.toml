@@ -29,3 +29,8 @@ cubestor-fd-reopen = { path = "../../crates/fd-reopen", features = ["test-suppor
 protoc-bin-vendored = "3"
 prost-build = "0.13"
 tonic-build = "0.12"
+
+[lints.clippy]
+# `tonic::Status` is 176 bytes and appears in every generated tonic service method
+# and server handler return type.
+result_large_err = "allow"

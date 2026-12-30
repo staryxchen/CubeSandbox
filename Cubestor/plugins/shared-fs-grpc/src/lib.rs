@@ -24,5 +24,5 @@ pub mod proto {
 }
 mod service;
 
-pub use client::{spawn, BlockingClient};
+pub use client::{spawn, BlockingClient, DEFAULT_RPC_TIMEOUT};
 pub use service::{CAP_FALLBACK, CAP_RENAME_NOREPLACE};

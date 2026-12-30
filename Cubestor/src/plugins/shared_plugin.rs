@@ -708,128 +708,67 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static TEST_LOCK: TestMutex<()> = TestMutex::new(());
+    static PLUGIN_SO: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    static LEGACY_PLUGIN_SO: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
     fn plugin_library() -> std::path::PathBuf {
         build_plugin_library(false)
     }
 
-    fn find_rlibs(profile_dir: &Path, pkg_dir: &str, lib_prefix: &str) -> Vec<std::path::PathBuf> {
-        let collect_matches = |dir: &Path, out: &mut Vec<std::path::PathBuf>| {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let name = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("");
-                    if name.starts_with(lib_prefix) && name.ends_with(".rlib") {
-                        out.push(path);
-                    }
-                }
-            }
-        };
-
-        let mut matches = Vec::new();
-        collect_matches(&profile_dir.join("deps"), &mut matches);
-        // Cargo >= 1.100's new build-dir layout places compiled `.rlib`s under
-        // `build/<pkg>/<hash>/out/` instead of `deps/`.
-        if matches.is_empty() {
-            let build_pkg = profile_dir.join("build").join(pkg_dir);
-            if let Ok(hashes) = fs::read_dir(&build_pkg) {
-                for hash_dir in hashes.flatten() {
-                    collect_matches(&hash_dir.path().join("out"), &mut matches);
-                }
-            }
-        }
-        matches.sort_by_key(|path| {
-            fs::metadata(path)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH)
-        });
-        assert!(
-            !matches.is_empty(),
-            "{lib_prefix}*.rlib not found under {}",
-            profile_dir.display()
-        );
-        matches
-    }
-
     fn build_plugin_library(legacy: bool) -> std::path::PathBuf {
-        use std::collections::BTreeSet;
-        use std::io::Write;
-
-        let target = std::env::var_os("CARGO_TARGET_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
-        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
-        let profile_dir = target.join(profile).canonicalize().unwrap();
-        let libc_rlibs = find_rlibs(&profile_dir, "libc", "liblibc-");
-        let libc_rlib = libc_rlibs.last().unwrap();
-        let fd_reopen_rlibs =
-            find_rlibs(&profile_dir, "cubestor-fd-reopen", "libcubestor_fd_reopen-");
-        let fd_reopen_rlib = fd_reopen_rlibs.last().unwrap();
-        let out_dir = if profile_dir.join("deps").is_dir() {
-            profile_dir.join("deps")
+        let slot = if legacy {
+            &LEGACY_PLUGIN_SO
         } else {
-            profile_dir.clone()
+            &PLUGIN_SO
         };
-        let output = out_dir.join(if legacy {
-            "libcubestor_shared_fs_so_legacy.so"
-        } else {
-            "libcubestor_shared_fs_so.so"
-        });
-        let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("plugins/shared-fs-so/src/lib.rs");
-        let mut rustc = std::process::Command::new("rustc");
-        rustc
-            .arg("--edition=2021")
-            .arg("--crate-name=cubestor_shared_fs_so")
-            .arg("--crate-type=cdylib")
-            .arg("-C")
-            .arg("opt-level=0");
-        let dep_dirs: BTreeSet<&Path> = libc_rlibs
-            .iter()
-            .chain(fd_reopen_rlibs.iter())
-            .filter_map(|rlib| rlib.parent())
-            .collect();
-        for dir in dep_dirs {
-            rustc.arg("-L").arg(format!("dependency={}", dir.display()));
-        }
-        rustc
-            .arg("--extern")
-            .arg(format!("libc={}", libc_rlib.display()))
-            .arg("--extern")
-            .arg(format!("cubestor_fd_reopen={}", fd_reopen_rlib.display()))
-            .arg("-o")
-            .arg(&output);
-        let status = if legacy {
-            // Build a real SO without the optional symbol or stage filtering,
-            // leaving the reference plugin's production build unchanged.
-            let code = fs::read_to_string(&source)
-                .unwrap()
-                .replace("cubestor_shared_plugin_rename_v1", "unused_rename_v1")
-                .replace(".import.", ".unused.");
-            let mut child = rustc
-                .current_dir(source.parent().unwrap())
-                .arg("-")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(code.as_bytes())
-                .unwrap();
-            child.wait().unwrap()
-        } else {
-            rustc
-                .arg(&source)
-                .status()
-                .expect("run rustc for the shared storage plugin")
-        };
-        assert!(status.success(), "shared storage plugin failed to build");
-        output
+        slot.get_or_init(|| {
+            let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let base_target = std::env::var_os("CARGO_TARGET_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| manifest_dir.join("target"));
+            // Isolate each variant in its own target directory so parallel
+            // `cargo test` runs never contend on Cargo's outer target lock or
+            // clobber the other variant's `.so`.
+            let variant_target = base_target.join(if legacy {
+                "test-shared-fs-so-legacy"
+            } else {
+                "test-shared-fs-so-default"
+            });
+            let mut cmd = std::process::Command::new(env!("CARGO"));
+            cmd.arg("build")
+                .arg("--manifest-path")
+                .arg(manifest_dir.join("Cargo.toml"))
+                .arg("--locked")
+                .arg("--offline")
+                .arg("-p")
+                .arg("cubestor-shared-fs-so")
+                .arg("--target-dir")
+                .arg(&variant_target);
+            if legacy {
+                cmd.arg("--no-default-features");
+            }
+            let output = cmd
+                .output()
+                .expect("run cargo build for the shared storage plugin");
+            assert!(
+                output.status.success(),
+                "shared storage plugin failed to build:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            let profile_dir = match std::env::var_os("CARGO_BUILD_TARGET") {
+                Some(triple) if !triple.is_empty() => variant_target.join(triple).join("debug"),
+                _ => variant_target.join("debug"),
+            };
+            let artifact = profile_dir.join("libcubestor_shared_fs_so.so");
+            assert!(
+                artifact.is_file(),
+                "shared storage plugin artifact not found at {}",
+                artifact.display()
+            );
+            artifact
+        })
+        .clone()
     }
 
     #[test]
