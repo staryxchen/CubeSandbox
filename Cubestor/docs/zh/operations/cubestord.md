@@ -100,7 +100,7 @@ cubestord --listen 127.0.0.1:0 --backend local --dir /tmp/volumes \
   --run 'cubestorcli local export --dir /tmp/volumes vol ./vol.raw'
 ```
 
-NVMe 的变量是 `CUBESTOR_FRONTEND=nvme`、`nvme_addr`、`nvme_port`、`uri=nvme://ADDR:PORT`。ublk 的变量是 `CUBESTOR_FRONTEND=ublk`、`ublk_addr`、`ublk_port`。挂载更常见的做法是另起 `cubestorcli --config ... attach`。
+NVMe 的变量是 `CUBESTOR_FRONTEND=nvme`、`nvme_addr`、`nvme_port`、`uri=nvme://ADDR:PORT`。ublk 的变量是 `CUBESTOR_FRONTEND=ublk`、`ublk_addr`、`ublk_port`、`ublk_unix_socket`。挂载更常见的做法是另起 `cubestorcli --config ... attach`。
 
 ## 目录权限
 

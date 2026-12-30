@@ -102,7 +102,7 @@ cubestord --listen 127.0.0.1:0 --backend local --dir /tmp/volumes \
   --run 'cubestorcli local export --dir /tmp/volumes vol ./vol.raw'
 ```
 
-For NVMe, exported variables are `CUBESTOR_FRONTEND=nvme`, `nvme_addr`, `nvme_port`, and `uri=nvme://ADDR:PORT`. For ublk, exported variables are `CUBESTOR_FRONTEND=ublk`, `ublk_addr`, and `ublk_port`. Attaching is typically done separately with `cubestorcli --config ... attach`.
+For NVMe, exported variables are `CUBESTOR_FRONTEND=nvme`, `nvme_addr`, `nvme_port`, and `uri=nvme://ADDR:PORT`. For ublk, exported variables are `CUBESTOR_FRONTEND=ublk`, `ublk_addr`, `ublk_port`, and `ublk_unix_socket`. Attaching is typically done separately with `cubestorcli --config ... attach`.
 
 ## Directory permissions
 

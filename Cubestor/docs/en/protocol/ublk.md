@@ -2,7 +2,7 @@
 
 The ublk frontend exposes volumes as Linux `/dev/ublkbN` block devices backed by kernel `ublk_drv` and `io_uring`.
 
-One `cubestord` hosts all attached ublk devices on a sharded inline `io_uring` worker pool and listens on a loopback TCP control endpoint (default `127.0.0.1:10810`) for `cubestorcli attach`, `detach`, `devices`, and mapping checks. Non-loopback listen addresses are rejected.
+One `cubestord` hosts all attached ublk devices on a sharded inline `io_uring` worker pool and exposes two control endpoints: a loopback TCP endpoint (default `127.0.0.1:10810`, non-loopback addresses are rejected) for read-only queries (`LIST`, `LOOKUP`, `LOOKUP_DEV`), and a default-enabled mode `0600` Unix domain control socket (`<control-dir>/ublk-<ip>-<port>.sock`, where `<control-dir>` is `/run/cubestor/control` for root or `$XDG_RUNTIME_DIR/cubestor/control` / `$TMPDIR/cubestor-control-<uid>` for non-root) authenticated with `SO_PEERCRED` (`peer_uid == daemon_euid || peer_uid == 0`) for mutating `cubestorcli attach` and `detach` operations.
 
 ## Kernel requirements
 
@@ -51,17 +51,20 @@ Unsupported operations and constraints:
 - Export names containing whitespace or NUL bytes are rejected.
 - Writes and write-zeroes on read-only exports fail with `-EROFS` / read-only error.
 
-## Loopback control protocol
+## Control protocol and authentication
 
-The TCP loopback listener accepts line-oriented commands (max 4096 bytes per line, served by a fixed pool of 8–32 control workers backed by a bounded pending queue defaulting to 512 via `[common] accept-queue`, which also sizes the TCP `listen` backlog; queue overflow returns explicit `error busy` counted in `cubestor_ublk_control_rejected_total`, 5 s command read/reply timeout, 60 s client RPC timeout):
+The ublk control plane serves line-oriented commands (max 4096 bytes per line, served by a fixed pool of 8–32 control workers backed by a bounded pending queue defaulting to 512 via `[common] accept-queue`, which also sizes the `listen` backlog; queue overflow returns explicit `error busy` counted in `cubestor_ublk_control_rejected_total`, 5 s command read/reply timeout, 60 s client RPC timeout) over two endpoints with distinct permission boundaries:
 
-| Command | Arguments | Purpose |
-| --- | --- | --- |
-| `ATTACH` | `<export> [dev_id=N] [readonly=0\|1] [io_queues=N] [queue_depth=N]` | Open volume, create/start `/dev/ublkbN`, record bindings |
-| `DETACH` | `dev_id=N \| name=<export> \| all` | Remove bindings, stop/drain queues, delete `/dev/ublkbN`, close session |
-| `LIST` | — | Return all attached devices (`dev_id`, size, block size, readonly, queues, depth, export) |
-| `LOOKUP` | `<export>` | Check whether `<export>` is attached and return its `dev_id` |
-| `LOOKUP_DEV` | `<dev_id>` | Check whether `<dev_id>` is managed by this daemon in O(1) and return its export name |
+- **Loopback TCP (`--listen`, default `127.0.0.1:10810`)**: unauthenticated read-only query endpoint. Accepts `LIST`, `LOOKUP`, and `LOOKUP_DEV`; rejects mutating commands (`ATTACH`, `DETACH`) with `error errno=13 ...` (`EACCES`).
+- **Unix domain control socket (`<control-dir>/ublk-<ip>-<port>.sock`, mode `0600`)**: enabled by default alongside the loopback TCP listener. Verifies `SO_PEERCRED` on every connection and only admits peers whose effective UID matches the daemon's EUID or `0` (root), rejecting unauthorized peers with `error errno=13 ...` (`EACCES`). Authorized connections may execute both read-only queries and mutating commands (`ATTACH`, `DETACH`). `cubestorcli attach` and `detach` route mutating RPCs to this Unix socket automatically.
+
+| Command | Arguments | Transport | Purpose |
+| --- | --- | --- | --- |
+| `ATTACH` | `<export> [dev_id=N] [readonly=0\|1] [io_queues=N] [queue_depth=N]` | Unix (`SO_PEERCRED`) only | Open volume, create/start `/dev/ublkbN`, record bindings |
+| `DETACH` | `dev_id=N \| name=<export> \| all` | Unix (`SO_PEERCRED`) only | Remove bindings, stop/drain queues, delete `/dev/ublkbN`, close session |
+| `LIST` | — | Loopback TCP or Unix | Return all attached devices (`dev_id`, size, block size, readonly, queues, depth, export) |
+| `LOOKUP` | `<export>` | Loopback TCP or Unix | Check whether `<export>` is attached and return its `dev_id` |
+| `LOOKUP_DEV` | `<dev_id>` | Loopback TCP or Unix | Check whether `<dev_id>` is managed by this daemon in O(1) and return its export name |
 
 ## Device bindings and `USER_RECOVERY`
 
@@ -89,3 +92,4 @@ Available to the child command:
 | `CUBESTOR_FRONTEND` | `ublk` |
 | `ublk_addr` | Bound loopback IP |
 | `ublk_port` | Actual bound port (kernel-assigned when `--listen 127.0.0.1:0`) |
+| `ublk_unix_socket` | Path to the `SO_PEERCRED`-authenticated ublk Unix control socket |

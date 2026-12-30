@@ -9685,6 +9685,57 @@ fn ublk_listen_addr(given: Option<&str>) -> String {
     }
 }
 
+fn ublk_mutate_endpoint_for(
+    listen: &str,
+    explicit_listen: bool,
+    env_unix_socket: Option<&str>,
+    env_listen: Option<&str>,
+) -> String {
+    if !explicit_listen {
+        if let Some(sock) = env_unix_socket.filter(|s| !s.is_empty()) {
+            let matches_env = env_listen
+                .map(|ep| endpoints_match(ep, listen))
+                .unwrap_or(true);
+            if matches_env {
+                return sock.to_string();
+            }
+        }
+    }
+    cubestor::frontend::ublk::default_unix_socket_for_listen(listen)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| listen.to_string())
+}
+
+fn ublk_mutate_endpoint(listen: &str, explicit_listen: bool) -> String {
+    let env_unix = env::var("ublk_unix_socket").ok();
+    let env_listen = match (env::var("ublk_addr"), env::var("ublk_port")) {
+        (Ok(addr), Ok(port)) if !addr.is_empty() && !port.is_empty() => {
+            Some(format!("{addr}:{port}"))
+        }
+        _ => None,
+    };
+    ublk_mutate_endpoint_for(
+        listen,
+        explicit_listen,
+        env_unix.as_deref(),
+        env_listen.as_deref(),
+    )
+}
+
+fn parse_ublk_rpc_error(err: &str) -> (i32, &str) {
+    let trimmed = err.trim();
+    if let Some(after) = trimmed.strip_prefix("errno=") {
+        if let Some((code_str, msg)) = after.split_once(' ') {
+            if let Ok(errno) = code_str.parse::<i32>() {
+                if errno > 0 {
+                    return (errno, msg.trim());
+                }
+            }
+        }
+    }
+    (libc::EIO, trimmed)
+}
+
 fn parse_ublk_u16_opt(flag: &str, raw: &str, min: u16, max: u16) -> u16 {
     let value: u16 = raw
         .parse()
@@ -9728,7 +9779,9 @@ fn cmd_ublk_attach(args: &[String]) {
     let Some(name) = name.filter(|value| !value.is_empty()) else {
         die("attach needs --name");
     };
+    let explicit_listen = listen.is_some();
     let listen = ublk_listen_addr(listen);
+    let mutate_endpoint = ublk_mutate_endpoint(&listen, explicit_listen);
     let reclaim_control = validate_attach_reclaimable(readonly, reclaimable, control_arg, &listen);
     let dev_id = device.map(|dev| {
         cubestor::frontend::ublk::parse_ublk_dev_id(dev)
@@ -9744,7 +9797,7 @@ fn cmd_ublk_attach(args: &[String]) {
     let mut attempt = 0u8;
     let reply = loop {
         let local_path = prepare_attach_for_listen(&listen, name);
-        match cubestor::frontend::ublk::rpc_attach(&listen, &req) {
+        match cubestor::frontend::ublk::rpc_attach(&mutate_endpoint, &req) {
             Ok(reply) => break reply,
             Err(err)
                 if local_path.is_some()
@@ -9754,12 +9807,15 @@ fn cmd_ublk_attach(args: &[String]) {
                 attempt += 1;
                 continue;
             }
-            Err(err) => die_errno(libc::EIO, format!("ublk attach {name}: {err}")),
+            Err(err) => {
+                let (errno, msg) = parse_ublk_rpc_error(&err);
+                die_errno(errno, format!("ublk attach {name}: {msg}"));
+            }
         }
     };
     if let Some(ref ctl) = reclaim_control {
         if let Err((code, errno, msg)) = try_set_attached_reclaimable(ctl, name) {
-            let _ = cubestor::frontend::ublk::rpc_detach_dev(&listen, reply.dev_id);
+            let _ = cubestor::frontend::ublk::rpc_detach_dev(&mutate_endpoint, reply.dev_id);
             match code {
                 Some(code) => die_coded(code, errno, msg),
                 None => die_errno(errno, msg),
@@ -9925,11 +9981,13 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
         .unwrap_or_else(|| die(format!("device must be /dev/ublkbN, not '{dev}'")));
     let bind_dir = Path::new(cubestor::frontend::ublk::BIND_DIR);
     let binding = cubestor::frontend::ublk::read_binding(bind_dir, dev_id);
+    let explicit_listen = listen.is_some();
     let endpoint = listen
         .map(str::to_string)
         .or_else(|| binding.as_ref().map(|b| b.listen.clone()))
         .or_else(default_ublk_listen)
         .unwrap_or_else(|| cubestor::frontend::ublk::DEFAULT_UBLK_LISTEN.to_string());
+    let mutate_endpoint = ublk_mutate_endpoint(&endpoint, explicit_listen);
     let path = format!("/dev/ublkb{dev_id}");
 
     // Only flush and send RPC detach if the live daemon actually owns `dev_id`.
@@ -9955,7 +10013,7 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
                 flush_err = Some(err);
             }
         }
-        match cubestor::frontend::ublk::rpc_detach_dev(&endpoint, dev_id) {
+        match cubestor::frontend::ublk::rpc_detach_dev(&mutate_endpoint, dev_id) {
             Ok(items) => {
                 for item in items {
                     fence_volume(local_dir, &item.name);
@@ -9966,7 +10024,10 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
                 }
                 return;
             }
-            Err(err) => die_errno(libc::EIO, format!("detach {path}: {err}")),
+            Err(err) => {
+                let (errno, msg) = parse_ublk_rpc_error(&err);
+                die_errno(errno, format!("detach {path}: {msg}"));
+            }
         }
     }
 
@@ -10072,6 +10133,7 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
 }
 
 fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
+    let explicit_listen = listen.is_some();
     let target = listen.map(str::to_string).or_else(default_ublk_listen);
     let mut flush_err: Option<(String, io::Error)> = None;
     let mut detached_ids = std::collections::HashSet::new();
@@ -10088,7 +10150,8 @@ fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
                         }
                     }
                 }
-                match cubestor::frontend::ublk::rpc_detach_all(endpoint) {
+                let mutate_endpoint = ublk_mutate_endpoint(endpoint, explicit_listen);
+                match cubestor::frontend::ublk::rpc_detach_all(&mutate_endpoint) {
                     Ok(detached) => {
                         for item in detached {
                             detached_ids.insert(item.dev_id);
@@ -10096,7 +10159,10 @@ fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
                             say!("detached {}", item.device);
                         }
                     }
-                    Err(err) => die_errno(libc::EIO, format!("detach ublk all: {err}")),
+                    Err(err) => {
+                        let (errno, msg) = parse_ublk_rpc_error(&err);
+                        die_errno(errno, format!("detach ublk all: {msg}"));
+                    }
                 }
             }
         }
@@ -10137,6 +10203,7 @@ fn detach_ublk_by_name(
     local_dir: Option<&str>,
     light: bool,
 ) -> bool {
+    let explicit_listen = listen.is_some();
     let target = listen.map(str::to_string).or_else(default_ublk_listen);
     if let Some(ref endpoint) = target {
         if let Ok(Some(dev_id)) = cubestor::frontend::ublk::rpc_lookup(endpoint, want) {
@@ -10147,7 +10214,8 @@ fn detach_ublk_by_name(
                     flush_err = Some(err);
                 }
             }
-            match cubestor::frontend::ublk::rpc_detach_name(endpoint, want) {
+            let mutate_endpoint = ublk_mutate_endpoint(endpoint, explicit_listen);
+            match cubestor::frontend::ublk::rpc_detach_name(&mutate_endpoint, want) {
                 Ok(items) => {
                     for item in items {
                         fence_volume(local_dir, &item.name);
@@ -10158,7 +10226,10 @@ fn detach_ublk_by_name(
                     }
                     return true;
                 }
-                Err(err) => die_errno(libc::EIO, format!("detach {want}: {err}")),
+                Err(err) => {
+                    let (errno, msg) = parse_ublk_rpc_error(&err);
+                    die_errno(errno, format!("detach {want}: {msg}"));
+                }
             }
         }
     }
@@ -16215,5 +16286,61 @@ end
             }
             _ => panic!("malformed header must be Header error"),
         }
+    }
+
+    #[test]
+    fn ublk_mutate_endpoint_routing_and_errno_parsing() {
+        let derived = cubestor::frontend::ublk::default_unix_socket_for_listen("127.0.0.1:10810")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        // Without env var, derives default Unix socket from TCP listen.
+        assert_eq!(
+            ublk_mutate_endpoint_for("127.0.0.1:10810", false, None, None),
+            derived
+        );
+        // With matching env var and implicit listen, uses ublk_unix_socket.
+        assert_eq!(
+            ublk_mutate_endpoint_for(
+                "127.0.0.1:10810",
+                false,
+                Some("/tmp/run-ublk.sock"),
+                Some("127.0.0.1:10810"),
+            ),
+            "/tmp/run-ublk.sock"
+        );
+        // Explicit --listen overrides ublk_unix_socket from env.
+        assert_eq!(
+            ublk_mutate_endpoint_for(
+                "127.0.0.1:10810",
+                true,
+                Some("/tmp/run-ublk.sock"),
+                Some("127.0.0.1:10810"),
+            ),
+            derived
+        );
+        // Mismatched binding listen does not reuse another daemon's ublk_unix_socket.
+        let other = cubestor::frontend::ublk::default_unix_socket_for_listen("127.0.0.1:10820")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            ublk_mutate_endpoint_for(
+                "127.0.0.1:10820",
+                false,
+                Some("/tmp/run-ublk.sock"),
+                Some("127.0.0.1:10810"),
+            ),
+            other
+        );
+
+        assert_eq!(
+            parse_ublk_rpc_error("errno=13 ATTACH requires a Unix control socket"),
+            (libc::EACCES, "ATTACH requires a Unix control socket")
+        );
+        assert_eq!(
+            parse_ublk_rpc_error("export 'vol' is not attached"),
+            (libc::EIO, "export 'vol' is not attached")
+        );
     }
 }

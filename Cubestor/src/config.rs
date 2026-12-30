@@ -1379,6 +1379,7 @@ pub fn start_frontend(
             let server = UblkServer::start_with_accept_queue(
                 UblkListenConfig {
                     listen: ublk.listen,
+                    unix_socket: None,
                     threads: common.threads,
                     readonly: common.readonly,
                     io_queues: ublk.io_queues,
