@@ -139,7 +139,11 @@ struct StartupSignalGuard {
 }
 
 impl StartupSignalGuard {
-    fn start(sig_read: &OwnedFd, backend: std::sync::Arc<dyn cubestor::core::Backend>) -> Self {
+    fn start(
+        sig_read: &OwnedFd,
+        backend: std::sync::Arc<dyn cubestor::core::Backend>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         let mut fds = [-1 as RawFd; 2];
         // SAFETY: `fds` is a valid 2-element array for `pipe2`.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
@@ -182,6 +186,7 @@ impl StartupSignalGuard {
                         break;
                     }
                     if (pfds[0].revents & libc::POLLIN) != 0 && drain_signals_raw(sig_fd) {
+                        stop.store(true, Ordering::Release);
                         backend.begin_shutdown();
                         // Re-queue a stop byte so the main signal loop exits
                         // immediately if startup happens to finish concurrently.
@@ -603,8 +608,18 @@ fn run() -> Result<i32, String> {
         Err(err) => return fail_startup(&mut notify, err),
     };
     let server = {
-        let _startup_sig = StartupSignalGuard::start(&sig_read, std::sync::Arc::clone(&backend));
-        match config::start_frontend(&frontend, &common, std::sync::Arc::clone(&backend)) {
+        let startup_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _startup_sig = StartupSignalGuard::start(
+            &sig_read,
+            std::sync::Arc::clone(&backend),
+            std::sync::Arc::clone(&startup_stop),
+        );
+        match config::start_frontend_with_stop(
+            &frontend,
+            &common,
+            std::sync::Arc::clone(&backend),
+            Some(startup_stop),
+        ) {
             Ok(server) => server,
             Err(err) => return fail_startup(&mut notify, err.message),
         }
@@ -871,5 +886,71 @@ fn main() {
             eprintln!("cubestord: {msg}");
             process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, Arc};
+
+    struct SignalBackend {
+        begin_tx: mpsc::SyncSender<()>,
+    }
+
+    impl cubestor::core::Backend for SignalBackend {
+        fn name(&self) -> &'static str {
+            "signal-test"
+        }
+        fn list_exports(&self) -> cubestor::core::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn open(
+            &self,
+            _export_name: &str,
+            _force_readonly: bool,
+        ) -> cubestor::core::Result<Arc<dyn cubestor::core::Session>> {
+            Err(cubestor::core::Error::new(libc::ENOENT, "unused"))
+        }
+        fn begin_shutdown(&self) {
+            let _ = self.begin_tx.try_send(());
+        }
+        fn shutdown(&self) {}
+    }
+
+    #[test]
+    fn startup_signal_guard_sets_stop_flag_and_triggers_backend_shutdown() {
+        let mut fds = [-1 as RawFd; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        // SAFETY: `pipe2` returned two newly opened fds owned exclusively here.
+        let sig_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let sig_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let (begin_tx, begin_rx) = mpsc::sync_channel(1);
+        let backend: Arc<dyn cubestor::core::Backend> = Arc::new(SignalBackend { begin_tx });
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let guard = StartupSignalGuard::start(&sig_read, backend, Arc::clone(&stop));
+
+        let sig = libc::SIGTERM as u8;
+        // SAFETY: `sig_write` is a valid open pipe fd and `&sig` points to 1 byte.
+        assert_eq!(
+            unsafe { libc::write(sig_write.as_raw_fd(), (&sig as *const u8).cast(), 1) },
+            1
+        );
+
+        begin_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("StartupSignalGuard must invoke backend.begin_shutdown on SIGTERM");
+        assert!(
+            stop.load(Ordering::Acquire),
+            "StartupSignalGuard must set startup stop flag before backend.begin_shutdown"
+        );
+        drop(guard);
     }
 }
