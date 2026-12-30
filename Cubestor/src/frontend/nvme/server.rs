@@ -72,6 +72,38 @@ impl NvmeServer {
         backend: Arc<dyn Backend>,
         accept_queue: usize,
     ) -> Result<Self> {
+        Self::start_inner(
+            cfg,
+            backend,
+            accept_queue,
+            super::pool::DEFAULT_STALL_TIMEOUT,
+            super::pool::DEFAULT_MAX_SEND_QUEUE_BYTES,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_with_limits(
+        cfg: NvmeConfig,
+        backend: Arc<dyn Backend>,
+        stall_timeout: Duration,
+        max_send_queue_bytes: usize,
+    ) -> Result<Self> {
+        Self::start_inner(
+            cfg,
+            backend,
+            ACCEPT_QUEUE_CAPACITY,
+            stall_timeout,
+            max_send_queue_bytes,
+        )
+    }
+
+    fn start_inner(
+        cfg: NvmeConfig,
+        backend: Arc<dyn Backend>,
+        accept_queue: usize,
+        stall_timeout: Duration,
+        max_send_queue_bytes: usize,
+    ) -> Result<Self> {
         if !cfg.listen.ip().is_loopback() {
             return Err(Error::einval(format!(
                 "nvme listen {} must be loopback",
@@ -105,8 +137,13 @@ impl NvmeServer {
             }
             None => wire::MAX_TRANSFER,
         };
-        let pool = WorkerPool::start(threads, cfg.conn_batch)
-            .map_err(|e| Error::from_io("start nvme workers", e))?;
+        let pool = WorkerPool::start_with_limits(
+            threads,
+            cfg.conn_batch,
+            stall_timeout,
+            max_send_queue_bytes,
+        )
+        .map_err(|e| Error::from_io("start nvme workers", e))?;
         let target = Target::new(
             Arc::clone(&backend),
             cfg.readonly,
@@ -181,6 +218,11 @@ impl NvmeServer {
 
     pub fn bound_addr(&self) -> SocketAddr {
         self.bound
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_slots(&self) -> usize {
+        self.pool.as_ref().map_or(0, WorkerPool::live_slots)
     }
 
     pub fn shutdown(mut self) {
@@ -382,6 +424,10 @@ fn handshake(
     }
     queue.sqhd = sqhd;
     set_timeout(fd, 0);
+    if let Err(err) = stream.set_nonblocking(true) {
+        pool.release_unregistered(target, queue);
+        return Err(err);
+    }
     // SAFETY: `stream.into_raw_fd()` transfers unique ownership of the open socket fd.
     let owned = unsafe { OwnedFd::from_raw_fd(stream.into_raw_fd()) };
     pool.register(owned, Arc::clone(target), queue)

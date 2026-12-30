@@ -120,20 +120,6 @@ pub fn read_pdu_with_max_until(
     })
 }
 
-/// Hot-path internal reader that parses the PDU header on the stack and reads
-/// any non-empty payload directly into a caller-supplied reusable `AlignedBuf`.
-///
-/// Note: `PooledPdu::Term` and `PooledPdu::Other` return without draining any
-/// remaining payload bytes (`plen - hlen`) from `fd`, so callers must close the
-/// stream immediately on either variant to avoid desyncing the connection.
-pub(super) fn read_pdu_into_with_max(
-    fd: RawFd,
-    max_transfer: usize,
-    buf: &mut AlignedBuf,
-) -> io::Result<PooledPdu> {
-    read_pdu_into_with(max_transfer, buf, |dst| recv_exact(fd, dst))
-}
-
 fn read_pdu_header<F>(
     max_transfer: usize,
     read_exact: &mut F,
@@ -178,6 +164,7 @@ where
     parse_pdu(pdu_type, flags, &header[..hlen], data)
 }
 
+#[cfg(test)]
 fn read_payload_into<F>(
     data_len: usize,
     buf: &mut AlignedBuf,
@@ -209,6 +196,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn read_pdu_into_with<F>(
     max_transfer: usize,
     buf: &mut AlignedBuf,
@@ -403,7 +391,7 @@ pub fn send_icresp(fd: RawFd, maxdata: u32) -> io::Result<()> {
     send_all(fd, &buf)
 }
 
-fn build_capsule_resp(cqe: &[u8; 16]) -> [u8; 24] {
+pub(super) fn build_capsule_resp(cqe: &[u8; 16]) -> [u8; 24] {
     let mut buf = [0u8; 24];
     buf[0] = CAPSULE_RESP;
     buf[2] = 24;
@@ -412,7 +400,7 @@ fn build_capsule_resp(cqe: &[u8; 16]) -> [u8; 24] {
     buf
 }
 
-fn build_c2h_hdr(cid: u16, offset: u32, data_len: usize, last: bool) -> [u8; 24] {
+pub(super) fn build_c2h_hdr(cid: u16, offset: u32, data_len: usize, last: bool) -> [u8; 24] {
     let mut hdr = [0u8; 24];
     hdr[0] = C2H_DATA;
     hdr[1] = if last { DATA_LAST } else { 0 };
@@ -424,6 +412,18 @@ fn build_c2h_hdr(cid: u16, offset: u32, data_len: usize, last: bool) -> [u8; 24]
     hdr[12..16].copy_from_slice(&offset.to_le_bytes());
     hdr[16..20].copy_from_slice(&(data_len as u32).to_le_bytes());
     hdr
+}
+
+pub(super) fn build_r2t_pdu(cid: u16, ttag: u16, offset: u32, length: u32) -> [u8; 24] {
+    let mut buf = [0u8; 24];
+    buf[0] = R2T;
+    buf[2] = 24;
+    buf[4..8].copy_from_slice(&24u32.to_le_bytes());
+    buf[8..10].copy_from_slice(&cid.to_le_bytes());
+    buf[10..12].copy_from_slice(&ttag.to_le_bytes());
+    buf[12..16].copy_from_slice(&offset.to_le_bytes());
+    buf[16..20].copy_from_slice(&length.to_le_bytes());
+    buf
 }
 
 pub fn send_capsule(fd: RawFd, cqe: &[u8; 16]) -> io::Result<()> {
@@ -438,14 +438,7 @@ pub fn send_c2h(fd: RawFd, cid: u16, offset: u32, data: &[u8], last: bool) -> io
 }
 
 pub fn send_r2t(fd: RawFd, cid: u16, ttag: u16, offset: u32, length: u32) -> io::Result<()> {
-    let mut buf = [0u8; 24];
-    buf[0] = R2T;
-    buf[2] = 24;
-    buf[4..8].copy_from_slice(&24u32.to_le_bytes());
-    buf[8..10].copy_from_slice(&cid.to_le_bytes());
-    buf[10..12].copy_from_slice(&ttag.to_le_bytes());
-    buf[12..16].copy_from_slice(&offset.to_le_bytes());
-    buf[16..20].copy_from_slice(&length.to_le_bytes());
+    let buf = build_r2t_pdu(cid, ttag, offset, length);
     send_all(fd, &buf)
 }
 
@@ -682,6 +675,334 @@ where
         }
     }
     Ok(())
+}
+
+pub(super) enum PduReadStatus {
+    Ready(PooledPdu),
+    WouldBlock,
+}
+
+enum PayloadKind {
+    Capsule { sqe: [u8; 64] },
+    H2c { ttag: u16, offset: u32, last: bool },
+}
+
+enum ReadPhase {
+    CommonHeader {
+        filled: usize,
+    },
+    RestHeader {
+        pdu_type: u8,
+        flags: u8,
+        hlen: usize,
+        data_len: usize,
+        filled: usize,
+    },
+    Payload {
+        kind: PayloadKind,
+        buf: AlignedBuf,
+        filled: usize,
+        total: usize,
+    },
+}
+
+/// Per-connection incremental non-blocking NVMe/TCP PDU reader.
+pub(super) struct PduReader {
+    header: [u8; 128],
+    phase: ReadPhase,
+}
+
+impl PduReader {
+    pub(super) fn new() -> Self {
+        Self {
+            header: [0u8; 128],
+            phase: ReadPhase::CommonHeader { filled: 0 },
+        }
+    }
+
+    /// True if at least 1 byte of the current PDU has been read but the PDU is
+    /// not yet complete.
+    #[inline]
+    pub(super) fn in_progress(&self) -> bool {
+        !matches!(self.phase, ReadPhase::CommonHeader { filled: 0 })
+    }
+
+    /// Drive the incremental PDU reader on a non-blocking socket until a
+    /// complete PDU is assembled, `WouldBlock` is reached, or an error occurs.
+    pub(super) fn poll_read<T, R>(
+        &mut self,
+        fd: RawFd,
+        max_transfer: usize,
+        take_buf: T,
+        recycle_buf: R,
+    ) -> io::Result<PduReadStatus>
+    where
+        T: FnOnce() -> AlignedBuf,
+        R: FnOnce(AlignedBuf),
+    {
+        self.poll_read_with(max_transfer, take_buf, recycle_buf, |dst| {
+            recv_nonblocking(fd, dst)
+        })
+    }
+
+    fn poll_read_with<T, R, F>(
+        &mut self,
+        max_transfer: usize,
+        take_buf: T,
+        recycle_buf: R,
+        mut recv_some: F,
+    ) -> io::Result<PduReadStatus>
+    where
+        T: FnOnce() -> AlignedBuf,
+        R: FnOnce(AlignedBuf),
+        F: FnMut(&mut [u8]) -> io::Result<Option<usize>>,
+    {
+        let mut take_buf = Some(take_buf);
+        let mut recycle_buf = Some(recycle_buf);
+        loop {
+            match &mut self.phase {
+                ReadPhase::CommonHeader { filled } => {
+                    while *filled < 8 {
+                        match recv_some(&mut self.header[*filled..8])? {
+                            Some(n) => *filled += n,
+                            None => return Ok(PduReadStatus::WouldBlock),
+                        }
+                    }
+                    let pdu_type = self.header[0];
+                    let flags = self.header[1];
+                    let hlen = self.header[2] as usize;
+                    let plen = u32::from_le_bytes([
+                        self.header[4],
+                        self.header[5],
+                        self.header[6],
+                        self.header[7],
+                    ]) as usize;
+                    if flags & 0x3 != 0 {
+                        return Err(proto("digest flag set"));
+                    }
+                    let max_plen = max_transfer.max(MAX_TRANSFER).saturating_add(128);
+                    if !(8..=128).contains(&hlen) || plen < hlen || plen > max_plen {
+                        return Err(proto("bad PDU lengths"));
+                    }
+                    self.phase = ReadPhase::RestHeader {
+                        pdu_type,
+                        flags,
+                        hlen,
+                        data_len: plen - hlen,
+                        filled: 8,
+                    };
+                }
+                ReadPhase::RestHeader {
+                    pdu_type,
+                    flags,
+                    hlen,
+                    data_len,
+                    filled,
+                } => {
+                    while *filled < *hlen {
+                        match recv_some(&mut self.header[*filled..*hlen])? {
+                            Some(n) => *filled += n,
+                            None => return Ok(PduReadStatus::WouldBlock),
+                        }
+                    }
+                    let pdu_type = *pdu_type;
+                    let flags = *flags;
+                    let hlen = *hlen;
+                    let data_len = *data_len;
+                    let header = &self.header[..hlen];
+                    let kind = match pdu_type {
+                        CAPSULE_CMD => {
+                            let sqe = parse_capsule_sqe(header)?;
+                            if data_len == 0 {
+                                self.phase = ReadPhase::CommonHeader { filled: 0 };
+                                return Ok(PduReadStatus::Ready(PooledPdu::Capsule {
+                                    sqe,
+                                    data: AlignedBuf::empty(),
+                                }));
+                            }
+                            PayloadKind::Capsule { sqe }
+                        }
+                        H2C_DATA => {
+                            let (_, ttag, offset, _, last) =
+                                parse_h2c_header(header, flags, data_len)?;
+                            if data_len == 0 {
+                                self.phase = ReadPhase::CommonHeader { filled: 0 };
+                                return Ok(PduReadStatus::Ready(PooledPdu::H2c {
+                                    ttag,
+                                    offset,
+                                    last,
+                                    data: AlignedBuf::empty(),
+                                }));
+                            }
+                            PayloadKind::H2c { ttag, offset, last }
+                        }
+                        H2C_TERM | C2H_TERM => {
+                            self.phase = ReadPhase::CommonHeader { filled: 0 };
+                            return Ok(PduReadStatus::Ready(PooledPdu::Term));
+                        }
+                        ICREQ | ICRESP | CAPSULE_RESP | C2H_DATA | R2T => {
+                            self.phase = ReadPhase::CommonHeader { filled: 0 };
+                            return Ok(PduReadStatus::Ready(PooledPdu::Other));
+                        }
+                        _ => return Err(proto("unsupported PDU")),
+                    };
+                    let buf = alloc_payload_buf(
+                        data_len,
+                        take_buf.take().expect("take_buf used once"),
+                        recycle_buf.take().expect("recycle_buf used once"),
+                    )?;
+                    self.phase = ReadPhase::Payload {
+                        kind,
+                        buf,
+                        filled: 0,
+                        total: data_len,
+                    };
+                }
+                ReadPhase::Payload {
+                    buf, filled, total, ..
+                } => {
+                    while *filled < *total {
+                        match recv_some(&mut buf[*filled..*total])? {
+                            Some(n) => *filled += n,
+                            None => return Ok(PduReadStatus::WouldBlock),
+                        }
+                    }
+                    let ReadPhase::Payload { kind, buf, .. } =
+                        std::mem::replace(&mut self.phase, ReadPhase::CommonHeader { filled: 0 })
+                    else {
+                        unreachable!();
+                    };
+                    let pdu = match kind {
+                        PayloadKind::Capsule { sqe } => PooledPdu::Capsule { sqe, data: buf },
+                        PayloadKind::H2c { ttag, offset, last } => PooledPdu::H2c {
+                            ttag,
+                            offset,
+                            last,
+                            data: buf,
+                        },
+                    };
+                    return Ok(PduReadStatus::Ready(pdu));
+                }
+            }
+        }
+    }
+}
+
+fn alloc_payload_buf<T, R>(data_len: usize, take_buf: T, recycle_buf: R) -> io::Result<AlignedBuf>
+where
+    T: FnOnce() -> AlignedBuf,
+    R: FnOnce(AlignedBuf),
+{
+    let mut cached = take_buf();
+    if data_len <= cached.capacity() {
+        cached.resize(data_len, 0);
+        return Ok(cached);
+    }
+    recycle_buf(cached);
+    AlignedBuf::try_new(data_len).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "cannot allocate PDU payload buffer",
+        )
+    })
+}
+
+fn recv_nonblocking(fd: RawFd, dst: &mut [u8]) -> io::Result<Option<usize>> {
+    loop {
+        // SAFETY: `dst` is a valid mutable byte slice; kernel validates `fd`.
+        let n = unsafe {
+            libc::recv(
+                fd,
+                dst.as_mut_ptr().cast(),
+                dst.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if n > 0 {
+            return Ok(Some(n as usize));
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed",
+            ));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+}
+
+/// Non-blocking vectored write loop. Writes as many bytes as possible without
+/// blocking and returns the total number of bytes written (`0` if the first
+/// attempt returns `WouldBlock`).
+pub(super) fn try_send_vectored(fd: RawFd, slices: &mut [IoSlice<'_>]) -> io::Result<usize> {
+    try_send_vectored_with(slices, |iovs| {
+        // SAFETY: `msghdr` is a plain C struct; zero-initialization leaves
+        // unused name/control fields null/zero.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = iovs.as_ptr() as *mut libc::iovec;
+        msg.msg_iovlen = iovs.len() as _;
+        // SAFETY: `IoSlice` is guaranteed ABI-compatible with `libc::iovec` on
+        // Unix and remains valid for the duration of `sendmsg`; kernel validates `fd`.
+        let n = unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    })
+}
+
+fn try_send_vectored_with<F>(slices: &mut [IoSlice<'_>], mut send_once: F) -> io::Result<usize>
+where
+    F: FnMut(&[IoSlice<'_>]) -> io::Result<usize>,
+{
+    let mut rem = slices;
+    let mut total = 0usize;
+    while let Some(first) = rem.first() {
+        if first.is_empty() {
+            rem = &mut rem[1..];
+            continue;
+        }
+        let n = match send_once(rem) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "sendmsg returned 0",
+                ));
+            }
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(total),
+            Err(err) => return Err(err),
+        };
+        total += n;
+        let mut left = n;
+        while left > 0 {
+            let Some(head) = rem.first_mut() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "sendmsg returned more bytes than queued",
+                ));
+            };
+            let len = head.len();
+            if left >= len {
+                left -= len;
+                *head = IoSlice::new(&[]);
+                rem = &mut rem[1..];
+            } else {
+                head.advance(left);
+                left = 0;
+            }
+        }
+    }
+    Ok(total)
 }
 
 pub fn socket_has_bytes(fd: RawFd) -> io::Result<bool> {
@@ -1095,5 +1416,92 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(cached.as_ptr(), cached_ptr);
         assert_eq!(cached.capacity(), 4096);
+    }
+
+    #[test]
+    fn pdu_reader_handles_fragmented_reads_and_would_block() {
+        let payload: Vec<u8> = (0..4096).map(|i| ((i * 13) & 0xff) as u8).collect();
+        let mut wire_bytes = vec![0u8; 72 + payload.len()];
+        wire_bytes[0] = CAPSULE_CMD;
+        wire_bytes[2] = 72;
+        wire_bytes[3] = 72;
+        wire_bytes[4..8].copy_from_slice(&((72 + payload.len()) as u32).to_le_bytes());
+        wire_bytes[8] = 0x01; // Write opcode
+        wire_bytes[72..].copy_from_slice(&payload);
+
+        let mut reader = PduReader::new();
+        assert!(!reader.in_progress());
+
+        // Feed in tiny odd-sized fragments separated by WouldBlock pauses.
+        let mut pos = 0usize;
+        let step_sizes = [3usize, 5, 11, 29, 24, 17, 1000, 2000, 4096];
+        let mut step_idx = 0usize;
+        let cached = std::cell::RefCell::new(AlignedBuf::new(4096));
+        let cached_ptr = cached.borrow().as_ptr();
+        let mut got = None;
+        while got.is_none() {
+            let chunk = step_sizes[step_idx.min(step_sizes.len() - 1)];
+            step_idx += 1;
+            let mut budget = chunk;
+            let status = reader
+                .poll_read_with(
+                    MAX_TRANSFER,
+                    || cached.replace(AlignedBuf::empty()),
+                    |b| *cached.borrow_mut() = b,
+                    |dst| {
+                        if budget == 0 {
+                            return Ok(None);
+                        }
+                        let take = dst.len().min(budget).min(wire_bytes.len() - pos);
+                        if take == 0 {
+                            return Ok(None);
+                        }
+                        dst[..take].copy_from_slice(&wire_bytes[pos..pos + take]);
+                        pos += take;
+                        budget -= take;
+                        Ok(Some(take))
+                    },
+                )
+                .unwrap();
+            match status {
+                PduReadStatus::WouldBlock => {
+                    assert!(reader.in_progress());
+                }
+                PduReadStatus::Ready(pdu) => {
+                    assert!(!reader.in_progress());
+                    got = Some(pdu);
+                }
+            }
+        }
+        assert_eq!(pos, wire_bytes.len());
+        match got.unwrap() {
+            PooledPdu::Capsule { sqe, data } => {
+                assert_eq!(sqe[0], 0x01);
+                assert_eq!(data.as_ptr(), cached_ptr);
+                assert_eq!(data.as_slice(), payload.as_slice());
+            }
+            _ => panic!("expected Capsule"),
+        }
+    }
+
+    #[test]
+    fn try_send_vectored_stops_on_would_block_with_partial_progress() {
+        let a = [1u8; 16];
+        let b = [2u8; 24];
+        let mut slices = [IoSlice::new(&a), IoSlice::new(&b)];
+        let mut calls = 0usize;
+        let written = try_send_vectored_with(&mut slices, |_| {
+            calls += 1;
+            match calls {
+                1 => Ok(20),
+                2 => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                _ => unreachable!(),
+            }
+        })
+        .unwrap();
+        assert_eq!(written, 20);
+        assert_eq!(calls, 2);
+        let rem: Vec<u8> = slices.iter().flat_map(|s| s.iter().copied()).collect();
+        assert_eq!(rem, vec![2u8; 20]);
     }
 }

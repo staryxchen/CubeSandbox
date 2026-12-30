@@ -16,19 +16,24 @@
 //! Shared epoll worker pool. One worker owns a connection until it has
 //! handled a batch of PDUs, then arms `EPOLLONESHOT` again.
 
-use std::io;
+use std::collections::VecDeque;
+use std::io::{self, IoSlice};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use super::controller::{AttachedQueue, Target};
 use super::exec::{self, IoJob, Pending, Step};
-use super::wire::{self, PooledPdu};
+use super::wire::{self, PduReadStatus, PduReader, PooledPdu};
 use crate::frontend::defer::TimerWheel;
 use crate::observe;
 use crate::ratelimit::DeferGuard;
+
+pub(super) const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const DEFAULT_MAX_SEND_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+const FLUSH_MAX_IOVS: usize = 32;
 
 const WAKE_ID: u64 = u64::MAX;
 const TIMER_ID: u64 = u64::MAX - 1;
@@ -78,7 +83,126 @@ pub(super) struct PoolShared {
     stop: AtomicBool,
     table: RwLock<SlotTable>,
     conn_batch: usize,
+    stall_timeout: Duration,
+    max_send_queue_bytes: usize,
     wheel: TimerWheel,
+}
+
+struct DeferredJob {
+    job: IoJob,
+    perf: Option<crate::perf::DeferredPerf>,
+    resume_at_ns: u64,
+}
+
+struct SendChunk {
+    buf: Vec<u8>,
+    off: usize,
+}
+
+enum SendError {
+    Overflow,
+    Io,
+}
+
+struct SendQueue {
+    chunks: VecDeque<SendChunk>,
+    queued_bytes: usize,
+    max_bytes: usize,
+}
+
+impl SendQueue {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            queued_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// Zero-allocation direct-write fast path when the queue is empty; buffers
+    /// only the unwritten remainder on `WouldBlock` and enforces `max_bytes`.
+    fn send_slices(&mut self, fd: RawFd, slices: &mut [IoSlice<'_>]) -> Result<(), SendError> {
+        let total_len: usize = slices.iter().map(|s| s.len()).sum();
+        if total_len == 0 {
+            return Ok(());
+        }
+        if self.chunks.is_empty() {
+            let written = wire::try_send_vectored(fd, slices).map_err(|_| SendError::Io)?;
+            if written == total_len {
+                return Ok(());
+            }
+            let rem_len = total_len - written;
+            if rem_len > self.max_bytes {
+                return Err(SendError::Overflow);
+            }
+            let mut rem = Vec::with_capacity(rem_len);
+            for slice in slices.iter() {
+                if !slice.is_empty() {
+                    rem.extend_from_slice(slice);
+                }
+            }
+            debug_assert_eq!(rem.len(), rem_len);
+            self.queued_bytes = rem_len;
+            self.chunks.push_back(SendChunk { buf: rem, off: 0 });
+            return Ok(());
+        }
+        if self.queued_bytes.saturating_add(total_len) > self.max_bytes {
+            return Err(SendError::Overflow);
+        }
+        let mut buf = Vec::with_capacity(total_len);
+        for slice in slices.iter() {
+            if !slice.is_empty() {
+                buf.extend_from_slice(slice);
+            }
+        }
+        self.queued_bytes += total_len;
+        self.chunks.push_back(SendChunk { buf, off: 0 });
+        Ok(())
+    }
+
+    /// Flush queued bytes to `fd` without blocking. Returns `Ok(true)` if at
+    /// least one byte was written.
+    fn flush(&mut self, fd: RawFd) -> io::Result<bool> {
+        let mut wrote_any = false;
+        while !self.chunks.is_empty() {
+            let mut iovs = [IoSlice::new(&[]); FLUSH_MAX_IOVS];
+            let mut count = 0usize;
+            for chunk in self.chunks.iter().take(FLUSH_MAX_IOVS) {
+                iovs[count] = IoSlice::new(&chunk.buf[chunk.off..]);
+                count += 1;
+            }
+            let mut n = wire::try_send_vectored(fd, &mut iovs[..count])?;
+            if n == 0 {
+                break;
+            }
+            wrote_any = true;
+            self.queued_bytes -= n;
+            while n > 0 {
+                let front = self.chunks.front_mut().expect("non-empty send queue");
+                let rem = front.buf.len() - front.off;
+                if n >= rem {
+                    n -= rem;
+                    self.chunks.pop_front();
+                } else {
+                    front.off += n;
+                    n = 0;
+                }
+            }
+        }
+        Ok(wrote_any)
+    }
+}
+
+struct ConnIo {
+    reader: PduReader,
+    send_queue: SendQueue,
+    read_stall_deadline_ns: u64,
+    write_stall_deadline_ns: u64,
 }
 
 struct Conn {
@@ -89,10 +213,13 @@ struct Conn {
     pool: Weak<PoolShared>,
     target: Arc<Target>,
     queue: AttachedQueue,
+    io: Mutex<ConnIo>,
     runtime: Mutex<Runtime>,
+    stall_deadline_ns: AtomicU64,
+    stall_timer_armed: AtomicBool,
     closing: AtomicBool,
     refs: AtomicUsize,
-    deferred: Mutex<Option<(IoJob, Option<crate::perf::DeferredPerf>)>>,
+    deferred: Mutex<Option<DeferredJob>>,
 }
 
 struct Runtime {
@@ -102,7 +229,22 @@ struct Runtime {
 }
 
 impl WorkerPool {
+    #[cfg(test)]
     pub fn start(threads: usize, conn_batch: usize) -> io::Result<Self> {
+        Self::start_with_limits(
+            threads,
+            conn_batch,
+            DEFAULT_STALL_TIMEOUT,
+            DEFAULT_MAX_SEND_QUEUE_BYTES,
+        )
+    }
+
+    pub(super) fn start_with_limits(
+        threads: usize,
+        conn_batch: usize,
+        stall_timeout: Duration,
+        max_send_queue_bytes: usize,
+    ) -> io::Result<Self> {
         // SAFETY: `epoll_create1` takes only integer flags.
         let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if epfd < 0 {
@@ -200,6 +342,8 @@ impl WorkerPool {
                 free_ids: Vec::new(),
             }),
             conn_batch: conn_batch.max(1),
+            stall_timeout: stall_timeout.max(Duration::from_millis(1)),
+            max_send_queue_bytes: max_send_queue_bytes.max(4096),
             wheel,
         });
         let n = threads.max(1);
@@ -220,6 +364,15 @@ impl WorkerPool {
 
     pub fn hub(&self) -> Arc<PoolShared> {
         Arc::clone(&self.shared)
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_slots(&self) -> usize {
+        read_table(&self.shared.table)
+            .slots
+            .iter()
+            .filter(|s| s.entry.is_some())
+            .count()
     }
 
     pub fn shutdown(&mut self) {
@@ -289,6 +442,14 @@ impl PoolShared {
         } else {
             (tbl.slots.len(), 1, false)
         };
+        if let Err(err) = set_nonblocking(raw) {
+            if from_free {
+                tbl.free_ids.push(slot_id);
+            }
+            drop(tbl);
+            self.release_unregistered(&target, queue);
+            return Err(err);
+        }
         let token = event_token(slot_id, generation);
         let mut ev = libc::epoll_event {
             events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
@@ -319,12 +480,20 @@ impl PoolShared {
             fd,
             pool: Arc::downgrade(self),
             target,
+            io: Mutex::new(ConnIo {
+                reader: PduReader::new(),
+                send_queue: SendQueue::new(self.max_send_queue_bytes),
+                read_stall_deadline_ns: 0,
+                write_stall_deadline_ns: 0,
+            }),
             runtime: Mutex::new(Runtime {
                 sqhd: queue.sqhd,
                 pendings: (0..queue.depth as usize).map(|_| None).collect(),
                 pending_perf: (0..queue.depth as usize).map(|_| None).collect(),
             }),
             queue,
+            stall_deadline_ns: AtomicU64::new(0),
+            stall_timer_armed: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             refs: AtomicUsize::new(1),
             deferred: Mutex::new(None),
@@ -416,7 +585,7 @@ fn worker(worker_id: usize, shared: Arc<PoolShared>) {
                 if !conn.try_acquire() {
                     continue;
                 }
-                dispatch(&shared, &conn, true);
+                handle_timer(&shared, &conn);
                 conn.release();
             }
             continue;
@@ -428,7 +597,7 @@ fn worker(worker_id: usize, shared: Arc<PoolShared>) {
         if !conn.try_acquire() {
             continue;
         }
-        dispatch(&shared, &conn, false);
+        dispatch(&shared, &conn, false, event.events);
         conn.release();
     }
 }
@@ -444,12 +613,57 @@ fn lookup_conn(table: &RwLock<SlotTable>, token: u64) -> Option<Arc<Conn>> {
     slot.entry.as_ref().cloned()
 }
 
-fn dispatch(shared: &PoolShared, conn: &Arc<Conn>, from_timer: bool) {
+fn handle_timer(shared: &PoolShared, conn: &Arc<Conn>) {
+    let deadline = conn.stall_deadline_ns.load(Ordering::SeqCst);
+    let now = mono_ns();
+    if deadline != 0 {
+        if now >= deadline {
+            observe::warn(format_args!(
+                "nvme queue {} stalled, closing connection",
+                conn.queue.qid
+            ));
+            conn.initiate_close();
+            return;
+        }
+        let wait = Duration::from_nanos(deadline.saturating_sub(now).max(1_000_000));
+        shared.wheel.schedule(conn.token, wait);
+    } else {
+        conn.stall_timer_armed.store(false, Ordering::SeqCst);
+        let recheck = conn.stall_deadline_ns.load(Ordering::SeqCst);
+        if recheck != 0
+            && conn
+                .stall_timer_armed
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            let wait = Duration::from_nanos(recheck.saturating_sub(mono_ns()).max(1_000_000));
+            shared.wheel.schedule(conn.token, wait);
+        }
+    }
+    let due_deferred = {
+        let guard = lock(&conn.deferred);
+        guard.as_ref().is_some_and(|job| now >= job.resume_at_ns)
+    };
+    if due_deferred {
+        dispatch(shared, conn, true, 0);
+    }
+}
+
+fn dispatch(shared: &PoolShared, conn: &Arc<Conn>, from_timer: bool, events: u32) {
     let _defer = DeferGuard::enter();
+    if shared.stop.load(Ordering::Acquire) || conn.closing.load(Ordering::Acquire) {
+        conn.initiate_close();
+        return;
+    }
+    if flush_pending_writes(shared, conn).is_err() {
+        conn.initiate_close();
+        return;
+    }
     if from_timer {
         match resume(conn) {
             IoFlow::Stale => return,
             IoFlow::Parked(wait) => {
+                sync_stall_timer(shared, conn);
                 shared.wheel.schedule(conn.token, wait);
                 return;
             }
@@ -457,49 +671,117 @@ fn dispatch(shared: &PoolShared, conn: &Arc<Conn>, from_timer: bool) {
                 conn.initiate_close();
                 return;
             }
-            IoFlow::Continue => {}
+            IoFlow::Continue | IoFlow::WouldBlock => {}
         }
     }
+    let read_ready =
+        from_timer || (events & (libc::EPOLLIN | libc::EPOLLERR | libc::EPOLLHUP) as u32) != 0;
     let batch = shared.conn_batch.max(1);
     let mut dead = false;
     let mut parked = false;
-    for index in 0..batch {
-        if index > 0 || from_timer {
-            match wire::socket_has_bytes(conn.fd.as_raw_fd()) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(_) => {
+    if read_ready {
+        for _ in 0..batch {
+            match process_one(shared, conn) {
+                IoFlow::Dead => {
                     dead = true;
                     break;
                 }
+                IoFlow::WouldBlock => {
+                    break;
+                }
+                IoFlow::Parked(wait) => {
+                    sync_stall_timer(shared, conn);
+                    shared.wheel.schedule(conn.token, wait);
+                    parked = true;
+                    break;
+                }
+                IoFlow::Continue | IoFlow::Stale => {}
             }
-        }
-        match process_one(shared, conn) {
-            IoFlow::Dead => {
-                dead = true;
-                break;
-            }
-            IoFlow::Parked(wait) => {
-                shared.wheel.schedule(conn.token, wait);
-                parked = true;
-                break;
-            }
-            IoFlow::Continue | IoFlow::Stale => {}
         }
     }
     if parked {
         return;
     }
+    let want_out = sync_stall_timer(shared, conn);
     if dead
         || shared.stop.load(Ordering::Acquire)
-        || (!conn.closing.load(Ordering::Acquire) && !rearm(shared.epfd, conn))
+        || (!conn.closing.load(Ordering::Acquire) && !rearm(shared.epfd, conn, want_out))
     {
         conn.initiate_close();
     }
 }
 
+fn flush_pending_writes(shared: &PoolShared, conn: &Conn) -> io::Result<()> {
+    let mut io = lock(&conn.io);
+    if io.send_queue.is_empty() {
+        return Ok(());
+    }
+    let wrote_any = {
+        let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+        io.send_queue.flush(conn.fd.as_raw_fd())?
+    };
+    if io.send_queue.is_empty() {
+        io.write_stall_deadline_ns = 0;
+    } else if wrote_any {
+        let timeout_ns = shared.stall_timeout.as_nanos().min(u64::MAX as u128) as u64;
+        io.write_stall_deadline_ns = mono_ns().saturating_add(timeout_ns).max(1);
+    }
+    Ok(())
+}
+
+/// Synchronize the connection's stall deadline with `TimerWheel` and return
+/// whether `EPOLLOUT` should be armed.
+fn sync_stall_timer(shared: &PoolShared, conn: &Conn) -> bool {
+    let mut io = lock(&conn.io);
+    let reading = io.reader.in_progress();
+    let writing = !io.send_queue.is_empty();
+    if !reading && !writing {
+        io.read_stall_deadline_ns = 0;
+        io.write_stall_deadline_ns = 0;
+        if conn.stall_deadline_ns.load(Ordering::Relaxed) != 0 {
+            conn.stall_deadline_ns.store(0, Ordering::SeqCst);
+        }
+        return false;
+    }
+    let now = mono_ns();
+    let timeout_ns = shared.stall_timeout.as_nanos().min(u64::MAX as u128) as u64;
+    if reading {
+        if io.read_stall_deadline_ns == 0 {
+            io.read_stall_deadline_ns = now.saturating_add(timeout_ns).max(1);
+        }
+    } else {
+        io.read_stall_deadline_ns = 0;
+    }
+    if writing {
+        if io.write_stall_deadline_ns == 0 {
+            io.write_stall_deadline_ns = now.saturating_add(timeout_ns).max(1);
+        }
+    } else {
+        io.write_stall_deadline_ns = 0;
+    }
+    let effective = match (io.read_stall_deadline_ns, io.write_stall_deadline_ns) {
+        (0, 0) => 0,
+        (a, 0) => a,
+        (0, b) => b,
+        (a, b) => a.min(b),
+    };
+    drop(io);
+    conn.stall_deadline_ns.store(effective, Ordering::SeqCst);
+    if effective != 0
+        && conn
+            .stall_timer_armed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    {
+        let wait = Duration::from_nanos(effective.saturating_sub(now).max(1_000_000));
+        shared.wheel.schedule(conn.token, wait);
+    }
+    writing
+}
+
 enum IoFlow {
     Continue,
+    WouldBlock,
     Parked(Duration),
     Dead,
     Stale,
@@ -515,11 +797,11 @@ fn job_op_kind(job: &IoJob) -> crate::perf::OpKind {
 }
 
 fn resume(conn: &Conn) -> IoFlow {
-    let Some((job, deferred_perf)) = lock(&conn.deferred).take() else {
+    let Some(deferred) = lock(&conn.deferred).take() else {
         return IoFlow::Stale;
     };
-    let mut perf_req = crate::perf::resume_request(job_op_kind(&job), deferred_perf);
-    let step = exec::run_job(&conn.queue.controller, job);
+    let mut perf_req = crate::perf::resume_request(job_op_kind(&deferred.job), deferred.perf);
+    let step = exec::run_job(&conn.queue.controller, deferred.job);
     deliver(conn, step, &mut perf_req, None)
 }
 
@@ -537,11 +819,22 @@ fn process_one(shared: &PoolShared, conn: &Conn) -> IoFlow {
     };
     let pdu = {
         let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
-        let mut recv_buf = exec::take_cached_write_buf();
-        let res = wire::read_pdu_into_with_max(fd, conn.target.max_transfer(), &mut recv_buf);
-        exec::recycle_write_buf(recv_buf);
+        let mut io = lock(&conn.io);
+        let res = io.reader.poll_read(
+            fd,
+            conn.target.max_transfer(),
+            exec::take_cached_write_buf,
+            exec::recycle_write_buf,
+        );
         match res {
-            Ok(pdu) => pdu,
+            Ok(PduReadStatus::Ready(pdu)) => {
+                io.read_stall_deadline_ns = 0;
+                pdu
+            }
+            Ok(PduReadStatus::WouldBlock) => {
+                perf_req.cancel();
+                return IoFlow::WouldBlock;
+            }
             Err(_) => {
                 perf_req.cancel();
                 return IoFlow::Dead;
@@ -641,7 +934,13 @@ fn deliver(
         }
         Step::Wait { wait, job } => {
             let saved = perf_req.suspend_for_throttle();
-            *lock(&conn.deferred) = Some((job, saved));
+            let resume_at_ns =
+                mono_ns().saturating_add(wait.as_nanos().min(u64::MAX as u128) as u64);
+            *lock(&conn.deferred) = Some(DeferredJob {
+                job,
+                perf: saved,
+                resume_at_ns,
+            });
             IoFlow::Parked(wait)
         }
         Step::R2t {
@@ -652,7 +951,11 @@ fn deliver(
         } => {
             let res = {
                 let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
-                wire::send_r2t(conn.fd.as_raw_fd(), cid, ttag, offset, length)
+                let pdu = wire::build_r2t_pdu(cid, ttag, offset, length);
+                let mut slices = [IoSlice::new(&pdu)];
+                lock(&conn.io)
+                    .send_queue
+                    .send_slices(conn.fd.as_raw_fd(), &mut slices)
             };
             match res {
                 Ok(()) => {
@@ -663,7 +966,15 @@ fn deliver(
                     }
                     IoFlow::Continue
                 }
-                Err(_) => {
+                Err(SendError::Overflow) => {
+                    observe::warn(format_args!(
+                        "nvme queue {} send queue overflow, closing connection",
+                        conn.queue.qid
+                    ));
+                    perf_req.cancel();
+                    IoFlow::Dead
+                }
+                Err(SendError::Io) => {
                     perf_req.cancel();
                     IoFlow::Dead
                 }
@@ -677,22 +988,24 @@ fn deliver(
             data,
             cache,
         } => {
-            let sent = {
+            // Narrow `conn.runtime` lock scope: advance `sqhd` and encode the
+            // 24-byte CQE capsule PDU under lock, then release before non-blocking
+            // socket write / send-queue enqueue.
+            let resp = {
                 let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
                 let mut runtime = lock(&conn.runtime);
-                wire::send_completion_with_max(
-                    conn.fd.as_raw_fd(),
-                    conn.queue.qid,
-                    &mut runtime.sqhd,
-                    conn.queue.depth,
-                    conn.queue.sqhd_disabled,
-                    cid,
-                    dw0,
-                    dw1,
-                    status,
-                    &data,
-                    conn.target.max_transfer(),
-                )
+                let head = if conn.queue.sqhd_disabled {
+                    0
+                } else {
+                    let next = runtime.sqhd.wrapping_add(1) % conn.queue.depth;
+                    runtime.sqhd = next;
+                    next
+                };
+                wire::build_capsule_resp(&wire::cqe(dw0, dw1, head, conn.queue.qid, cid, status))
+            };
+            let sent = {
+                let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+                send_completion_nonblocking(conn, cid, &data, &resp, conn.target.max_transfer())
             };
             if sent.is_ok() {
                 if let Some(fill) = cache {
@@ -704,7 +1017,15 @@ fn deliver(
             exec::recycle_response_buf(data);
             match sent {
                 Ok(()) => IoFlow::Continue,
-                Err(_) => {
+                Err(SendError::Overflow) => {
+                    observe::warn(format_args!(
+                        "nvme queue {} send queue overflow, closing connection",
+                        conn.queue.qid
+                    ));
+                    perf_req.cancel();
+                    IoFlow::Dead
+                }
+                Err(SendError::Io) => {
                     perf_req.cancel();
                     IoFlow::Dead
                 }
@@ -713,13 +1034,74 @@ fn deliver(
     }
 }
 
-fn rearm(epfd: RawFd, conn: &Conn) -> bool {
+fn send_completion_nonblocking(
+    conn: &Conn,
+    cid: u16,
+    data: &[u8],
+    resp: &[u8; 24],
+    max_transfer: usize,
+) -> Result<(), SendError> {
+    let fd = conn.fd.as_raw_fd();
+    let mut io = lock(&conn.io);
+    if data.is_empty() {
+        let mut slices = [IoSlice::new(resp)];
+        return io.send_queue.send_slices(fd, &mut slices);
+    }
+    let chunk = max_transfer.max(4096);
+    let mut offset = 0usize;
+    while data.len().saturating_sub(offset) > chunk {
+        let hdr = wire::build_c2h_hdr(cid, offset as u32, chunk, false);
+        let mut slices = [
+            IoSlice::new(&hdr),
+            IoSlice::new(&data[offset..offset + chunk]),
+        ];
+        io.send_queue.send_slices(fd, &mut slices)?;
+        offset += chunk;
+    }
+    let tail = &data[offset..];
+    let hdr = wire::build_c2h_hdr(cid, offset as u32, tail.len(), true);
+    let mut slices = [IoSlice::new(&hdr), IoSlice::new(tail), IoSlice::new(resp)];
+    io.send_queue.send_slices(fd, &mut slices)
+}
+
+fn rearm(epfd: RawFd, conn: &Conn, want_out: bool) -> bool {
+    let mut events = libc::EPOLLIN | libc::EPOLLONESHOT;
+    if want_out {
+        events |= libc::EPOLLOUT;
+    }
     let mut ev = libc::epoll_event {
-        events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
+        events: events as u32,
         u64: conn.token,
     };
     // SAFETY: `epfd` and `conn.fd` are valid open descriptors and `&mut ev` is valid.
     unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_MOD, conn.fd.as_raw_fd(), &mut ev) == 0 }
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fcntl(F_GETFL)` queries status flags for a valid descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::O_NONBLOCK == 0 {
+        // SAFETY: `fcntl(F_SETFL)` updates status flags for a valid descriptor.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn mono_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `&mut ts` is a valid `libc::timespec` pointer.
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    }
+    (ts.tv_sec as u64).saturating_mul(1_000_000_000) + ts.tv_nsec as u64
 }
 
 impl Conn {
