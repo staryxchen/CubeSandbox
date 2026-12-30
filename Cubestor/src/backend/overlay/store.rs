@@ -79,6 +79,15 @@ thread_local! {
     // Fail one `try_punch_hole` starting at `offset`, after punching `prefix_len` bytes.
     static FAIL_PUNCH_HOLE: std::cell::Cell<Option<(u64, u64)>> =
         const { std::cell::Cell::new(None) };
+    // Pause one unlocked local allocation bitmap `pread_full` at `offset`:
+    // notifies `ready` and waits on `resume` before executing the read.
+    static PAUSE_LOCAL_ALLOC_READ: std::cell::RefCell<
+        Option<(
+            u64,
+            std::sync::mpsc::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    > = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1795,6 +1804,7 @@ impl Image {
         Ok(())
     }
 
+    #[cfg(test)]
     fn read_alloc_pages(
         &mut self,
         fd: RawFd,
@@ -1821,6 +1831,7 @@ impl Image {
             .map_err(|e| Error::from_io(&format!("read allocation bitmap {}", self.name), e))
     }
 
+    #[cfg(test)]
     fn merge_shared_alloc_pages(&mut self, chunk: usize, start: usize, end: usize) -> Result<()> {
         if self.shared.is_none() {
             return Ok(());
@@ -1870,36 +1881,44 @@ impl Image {
         Ok(())
     }
 
-    /// Returns the first `(chunk, local_page)` allocation bitmap page that must
-    /// be loaded from shared storage (non-remap mode) before `blk` in `chunk`
-    /// can be ensured without holding `ImageEntry::inner` across shared I/O.
-    fn next_unloaded_shared_alloc_page(&self, chunk: usize, blk: u32) -> Option<(usize, usize)> {
-        if blk == 0 || self.block_remap || !self.has_shared() {
-            return None;
+    /// Ensures the allocation bitmap page for `(chunk, blk)` is resident
+    /// without performing blocking bitmap reads under `ImageEntry::inner`.
+    /// Returns `Ok(Some((chunk, local_page)))` if the page is not yet resident
+    /// and must be preloaded outside `ImageEntry::inner`; otherwise advances
+    /// `alloc_loaded` if needed and returns `Ok(None)`.
+    #[inline]
+    fn ensure_alloc_blk_resident(
+        &mut self,
+        chunk: usize,
+        blk: u32,
+    ) -> Result<Option<(usize, usize)>> {
+        if blk == 0 {
+            return Ok(None);
         }
         let local_page = alloc_page_for_block(blk, self.block_size);
+        if local_page >= self.alloc_pages {
+            return Ok(None);
+        }
         let page = chunk * self.alloc_pages + local_page;
-        if local_page >= self.alloc_pages || page_bit_test(&self.alloc_resident, page) {
-            return None;
-        }
-        if (page as u32) < self.alloc_loaded {
-            return Some((chunk, local_page));
-        }
-        for earlier in (self.alloc_loaded as usize)..=page {
-            if !page_bit_test(&self.alloc_resident, earlier) {
-                return Some((earlier / self.alloc_pages, earlier % self.alloc_pages));
+        if page_bit_test(&self.alloc_resident, page) {
+            if (page as u32) >= self.alloc_loaded {
+                self.advance_alloc_loaded()?;
             }
+            return Ok(None);
         }
-        None
+        Ok(Some((chunk, local_page)))
     }
 
-    /// Merge one shared allocation bitmap page that was already fetched outside
-    /// `ImageEntry::inner`, read its local counterpart, and mark it resident.
-    fn apply_loaded_shared_alloc_page(
+    /// Merge one allocation bitmap page whose local (and optional non-remap
+    /// shared) bytes were already read outside `ImageEntry::inner` and mark it
+    /// resident. Caller must invoke `advance_alloc_loaded()` after applying
+    /// a batch.
+    fn apply_loaded_alloc_page_no_advance(
         &mut self,
         chunk: usize,
         local_page: usize,
-        shared_bytes: &[u8],
+        local_bytes: &[u8],
+        shared_bytes: Option<&[u8]>,
     ) -> Result<()> {
         if local_page >= self.alloc_pages {
             return Ok(());
@@ -1908,39 +1927,49 @@ impl Image {
         if page_bit_test(&self.alloc_resident, page) {
             return Ok(());
         }
-        let fd = self.local_fd.as_raw_fd();
-        self.read_alloc_pages(fd, chunk, local_page, local_page + 1)?;
         let base = self.chunk_alloc_offset(chunk);
         let byte_start = base + local_page * (self.block_size as usize);
         let byte_end = (base + (local_page + 1) * (self.block_size as usize))
             .min(base + bitmap_bytes(self.nentries) as usize);
         if byte_start < byte_end {
-            let mut changed = false;
-            for (dst, &src) in self.alloc[byte_start..byte_end]
-                .iter_mut()
-                .zip(shared_bytes.iter())
-            {
-                let merged = *dst | src;
-                changed |= merged != *dst;
-                *dst = merged;
-            }
-            if changed {
-                self.alloc_dirty[page / 8] |= 1u8 << (page % 8);
-                self.any_alloc_dirty = true;
-                let off = chunk_alloc_bitmap_begin(
-                    self.chunk_meta_at(chunk),
-                    self.chunk_blocks,
-                    self.block_size,
-                ) + (byte_start - base) as u64;
-                let bytes = self.alloc[byte_start..byte_end].to_vec();
-                self.mirror_bytes(off, &bytes)?;
+            if !self.block_remap && self.has_shared() {
+                if let Some(sb) = shared_bytes {
+                    let len = byte_end - byte_start;
+                    let mut merged_buf = vec![0u8; len];
+                    let mut changed = false;
+                    for (i, dst) in merged_buf.iter_mut().enumerate() {
+                        let base_val =
+                            self.alloc[byte_start + i] | local_bytes.get(i).copied().unwrap_or(0);
+                        let merged = base_val | sb.get(i).copied().unwrap_or(0);
+                        changed |= merged != base_val;
+                        *dst = merged;
+                    }
+                    if changed {
+                        let off = chunk_alloc_bitmap_begin(
+                            self.chunk_meta_at(chunk),
+                            self.chunk_blocks,
+                            self.block_size,
+                        ) + (byte_start - base) as u64;
+                        self.mirror_bytes(off, &merged_buf)?;
+                        self.alloc_dirty[page / 8] |= 1u8 << (page % 8);
+                        self.any_alloc_dirty = true;
+                    }
+                    self.alloc[byte_start..byte_end].copy_from_slice(&merged_buf);
+                }
+            } else {
+                for (dst, &src) in self.alloc[byte_start..byte_end]
+                    .iter_mut()
+                    .zip(local_bytes.iter())
+                {
+                    *dst |= src;
+                }
             }
         }
         page_bit_set(&mut self.alloc_resident, page);
-        self.advance_alloc_loaded()?;
         Ok(())
     }
 
+    #[cfg(test)]
     fn ensure_alloc_blk(&mut self, chunk: usize, blk: u32) -> Result<()> {
         if blk == 0 {
             return Ok(());
@@ -2664,8 +2693,8 @@ impl Image {
         page_bit_clear(&mut self.alloc_page_full, page);
     }
 
-    /// Like `find_free`, but returns `NeedSharedAlloc` instead of performing
-    /// shared I/O while `ImageEntry::inner` is write-locked.
+    /// Like `find_free`, but returns `NeedAlloc` instead of performing local
+    /// or shared allocation-bitmap I/O while `ImageEntry::inner` is write-locked.
     fn try_find_free_loaded(&mut self, chunk: usize) -> Result<AllocClaim> {
         let n = self.block_count;
         if n == 0 {
@@ -2692,10 +2721,9 @@ impl Image {
                 at_page_start = true;
                 continue;
             }
-            if let Some((need_c, need_lp)) = self.next_unloaded_shared_alloc_page(chunk, bit + 1) {
-                return Ok(AllocClaim::NeedSharedAlloc(need_c, need_lp));
+            if let Some((need_c, need_lp)) = self.ensure_alloc_blk_resident(chunk, bit + 1)? {
+                return Ok(AllocClaim::NeedAlloc(need_c, need_lp));
             }
-            self.ensure_alloc_blk(chunk, bit + 1)?;
             let start = if at_page_start { page_first } else { bit };
             let base = self.chunk_alloc_offset(chunk);
             let bitmap_len = bitmap_bytes(self.nentries) as usize;
@@ -2717,7 +2745,8 @@ impl Image {
     }
 
     /// Like `try_block_for_unmapped`, using a shared map entry pre-fetched
-    /// outside `ImageEntry::inner` and never calling `volume_read` under lock.
+    /// outside `ImageEntry::inner` and never performing local or shared
+    /// allocation-bitmap disk reads under lock.
     fn try_block_for_unmapped_loaded(
         &mut self,
         page: u64,
@@ -2737,11 +2766,10 @@ impl Image {
                     }
                     if ent == CUBESTOR_ABSENT {
                         if let Some((need_c, need_lp)) =
-                            self.next_unloaded_shared_alloc_page(chunk, blk)
+                            self.ensure_alloc_blk_resident(chunk, blk)?
                         {
-                            return Ok(AllocClaim::NeedSharedAlloc(need_c, need_lp));
+                            return Ok(AllocClaim::NeedAlloc(need_c, need_lp));
                         }
-                        self.ensure_alloc_blk(chunk, blk)?;
                         self.mark_allocated(chunk, blk)?;
                         return Ok(AllocClaim::Claimed(blk, false));
                     }
@@ -3011,7 +3039,7 @@ impl Image {
 enum AllocClaim {
     Claimed(u32, bool),
     Exhausted,
-    NeedSharedAlloc(usize, usize),
+    NeedAlloc(usize, usize),
 }
 
 /// Shared head/tail boundary computation and unlocked shared-baseline prefetch
@@ -3469,36 +3497,137 @@ impl ExportSession {
         Ok(img)
     }
 
-    fn preload_shared_alloc_page(&self, chunk: usize, local_page: usize) -> Result<()> {
-        let sr = {
-            let img = read_unpoison(&self.img.inner);
-            img.shared_reader()
-        };
-        let Some(sr) = sr else {
-            return Ok(());
-        };
-        let shared_bytes = sr.read_alloc_page(chunk, local_page)?;
-        let mut img = write_unpoison(&self.img.inner);
-        if !img.block_remap && img.has_shared() {
-            img.apply_loaded_shared_alloc_page(chunk, local_page, &shared_bytes)?;
+    /// Preload `(target_chunk, target_local_page)` — and any preceding unloaded
+    /// pages in `[alloc_loaded, target_page]` needed to keep `alloc_loaded` a
+    /// contiguous prefix — outside `ImageEntry::inner`. Pages are read in
+    /// bounded unlocked batches and merged under a short `inner.write()` so
+    /// multi-chunk cold jumps neither hold `inner.write()` across disk I/O nor
+    /// mirror `alloc_loaded` once per page.
+    fn preload_alloc_page(&self, target_chunk: usize, target_local_page: usize) -> Result<()> {
+        const MAX_ALLOC_PRELOAD_BATCH: usize = 32;
+        loop {
+            let (local_fd, sr, batch) = {
+                let img = read_unpoison(&self.img.inner);
+                if target_local_page >= img.alloc_pages {
+                    return Ok(());
+                }
+                let target_page = target_chunk * img.alloc_pages + target_local_page;
+                if page_bit_test(&img.alloc_resident, target_page) {
+                    return Ok(());
+                }
+                let bitmap_len = bitmap_bytes(img.nentries) as usize;
+                let bs = img.block_size as usize;
+                let mut batch: Vec<(usize, usize, u64, usize)> = Vec::new();
+                if (target_page as u32) < img.alloc_loaded {
+                    let byte_start = target_local_page * bs;
+                    let byte_end = ((target_local_page + 1) * bs).min(bitmap_len);
+                    let local_off = chunk_alloc_bitmap_begin(
+                        img.chunk_meta_at(target_chunk),
+                        img.chunk_blocks,
+                        img.block_size,
+                    ) + (target_local_page as u64) * (img.block_size as u64);
+                    batch.push((
+                        target_chunk,
+                        target_local_page,
+                        local_off,
+                        byte_end.saturating_sub(byte_start),
+                    ));
+                } else {
+                    for p in (img.alloc_loaded as usize)..=target_page {
+                        if page_bit_test(&img.alloc_resident, p) {
+                            continue;
+                        }
+                        let c = p / img.alloc_pages;
+                        let lp = p % img.alloc_pages;
+                        let byte_start = lp * bs;
+                        let byte_end = ((lp + 1) * bs).min(bitmap_len);
+                        let local_off = chunk_alloc_bitmap_begin(
+                            img.chunk_meta_at(c),
+                            img.chunk_blocks,
+                            img.block_size,
+                        ) + (lp as u64) * (img.block_size as u64);
+                        batch.push((c, lp, local_off, byte_end.saturating_sub(byte_start)));
+                        if batch.len() >= MAX_ALLOC_PRELOAD_BATCH {
+                            break;
+                        }
+                    }
+                }
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                let sr = if !img.block_remap && img.has_shared() {
+                    img.shared_reader()
+                } else {
+                    None
+                };
+                (Arc::clone(&img.local_fd), sr, batch)
+            };
+
+            let mut loaded: Vec<(usize, usize, Vec<u8>, Option<Vec<u8>>)> =
+                Vec::with_capacity(batch.len());
+            for (c, lp, local_off, byte_len) in batch {
+                let mut local_bytes = vec![0u8; byte_len];
+                if byte_len > 0 {
+                    #[cfg(test)]
+                    {
+                        let hook = PAUSE_LOCAL_ALLOC_READ.with(|cell| {
+                            let mut guard = cell.borrow_mut();
+                            if guard.as_ref().is_some_and(|(at, _, _)| *at == local_off) {
+                                guard.take()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((_, ready, resume)) = hook {
+                            let _ = ready.send(());
+                            let _ = resume.recv();
+                        }
+                    }
+                    pread_full(local_fd.as_raw_fd(), &mut local_bytes, local_off).map_err(|e| {
+                        Error::from_io(&format!("read allocation bitmap {}", self.img.name), e)
+                    })?;
+                }
+                let shared_bytes = match sr.as_ref() {
+                    Some(sr) => Some(sr.read_alloc_page(c, lp)?),
+                    None => None,
+                };
+                loaded.push((c, lp, local_bytes, shared_bytes));
+            }
+
+            {
+                let mut img = write_unpoison(&self.img.inner);
+                for (c, lp, local_bytes, shared_bytes) in &loaded {
+                    img.apply_loaded_alloc_page_no_advance(
+                        *c,
+                        *lp,
+                        local_bytes,
+                        shared_bytes.as_deref(),
+                    )?;
+                }
+                img.advance_alloc_loaded()?;
+            }
         }
-        Ok(())
     }
 
-    fn preload_shared_alloc_up_to(&self, chunk: usize, blk: u32) -> Result<()> {
+    fn preload_alloc_up_to(&self, chunk: usize, blk: u32) -> Result<()> {
         if blk == 0 {
             return Ok(());
         }
-        loop {
-            let next = {
-                let img = read_unpoison(&self.img.inner);
-                img.next_unloaded_shared_alloc_page(chunk, blk)
-            };
-            let Some((c, lp)) = next else {
-                return Ok(());
-            };
-            self.preload_shared_alloc_page(c, lp)?;
+        let target = {
+            let img = read_unpoison(&self.img.inner);
+            let local_page = alloc_page_for_block(blk, img.block_size);
+            if local_page >= img.alloc_pages
+                || page_bit_test(&img.alloc_resident, chunk * img.alloc_pages + local_page)
+            {
+                None
+            } else {
+                Some((chunk, local_page))
+            }
+        };
+        if let Some((c, lp)) = target {
+            self.preload_alloc_page(c, lp)?;
         }
+        Ok(())
     }
 
     /// Pre-fetch shared map words (and corresponding shared allocation bitmap
@@ -3561,7 +3690,7 @@ impl ExportSession {
         }
         for (chunk, blk) in reuse_blks {
             if blk > 0 && blk <= shared_block_count {
-                self.preload_shared_alloc_up_to(chunk, blk)?;
+                self.preload_alloc_up_to(chunk, blk)?;
             }
         }
         Ok(maps)
@@ -5349,7 +5478,7 @@ impl ExportSession {
                             claimed_upto = i + 1;
                         }
                         Ok(AllocClaim::Exhausted) => break,
-                        Ok(AllocClaim::NeedSharedAlloc(c, lp)) => {
+                        Ok(AllocClaim::NeedAlloc(c, lp)) => {
                             need_alloc = Some((c, lp));
                             break;
                         }
@@ -5407,7 +5536,7 @@ impl ExportSession {
                 break done;
             }
             if let Some((c, lp)) = need_alloc {
-                if let Err(err) = self.preload_shared_alloc_page(c, lp) {
+                if let Err(err) = self.preload_alloc_page(c, lp) {
                     return self.cache_fill_aborted(err);
                 }
             }
@@ -5822,7 +5951,7 @@ impl ExportSession {
                                 ));
                                 break;
                             }
-                            Ok(AllocClaim::NeedSharedAlloc(c, lp)) => {
+                            Ok(AllocClaim::NeedAlloc(c, lp)) => {
                                 need_alloc = Some((c, lp));
                                 break;
                             }
@@ -5895,7 +6024,7 @@ impl ExportSession {
                 break done;
             }
             if let Some((c, lp)) = need_alloc {
-                self.preload_shared_alloc_page(c, lp)?;
+                self.preload_alloc_page(c, lp)?;
             }
         };
         self.finish_prealloc_ranges(meta_fd, &prealloc_ranges, prealloc_epoch);
@@ -6241,40 +6370,59 @@ impl ExportSession {
         }
         // Local data blocks were already zeroed/punched; never defer this
         // commit phase back to the frontend. `fetch_shared_maps_for_batch`
-        // already preloaded shared alloc pages for every `from_absent_shared`
-        // block before the batch began.
+        // normally preloads alloc pages for every `from_absent_shared` block
+        // before the batch began; if any page is still cold, release the write
+        // lock to preload it before mutating metadata.
         let _no_defer = NoDeferGuard::enter();
-        let mut img = write_unpoison(&self.img.inner);
-        let mut stamped = owned
-            .iter()
-            .any(|&(_, _, from_absent_shared)| !from_absent_shared);
-        if stamped {
-            img.data_dirty = true;
-            img.stamp_device_write();
-        }
-        if img.data_verify && stamped {
-            let mut result = Ok(());
-            for &(page, _, from_absent_shared) in owned {
-                if !from_absent_shared {
-                    result = result.and(img.finish_overwrite_crc(page, None));
+        loop {
+            let mut need_alloc: Option<(usize, usize)> = None;
+            {
+                let mut img = write_unpoison(&self.img.inner);
+                for &(page, blk_no, from_absent_shared) in owned {
+                    if from_absent_shared {
+                        let (chunk, _) = img.split_page(page)?;
+                        if let Some((c, lp)) = img.ensure_alloc_blk_resident(chunk, blk_no)? {
+                            need_alloc = Some((c, lp));
+                            break;
+                        }
+                    }
+                }
+                if need_alloc.is_none() {
+                    let mut stamped = owned
+                        .iter()
+                        .any(|&(_, _, from_absent_shared)| !from_absent_shared);
+                    if stamped {
+                        img.data_dirty = true;
+                        img.stamp_device_write();
+                    }
+                    if img.data_verify && stamped {
+                        let mut result = Ok(());
+                        for &(page, _, from_absent_shared) in owned {
+                            if !from_absent_shared {
+                                result = result.and(img.finish_overwrite_crc(page, None));
+                            }
+                        }
+                        result?;
+                    }
+                    for &(page, blk_no, from_absent_shared) in owned {
+                        if from_absent_shared {
+                            let (chunk, _) = img.split_page(page)?;
+                            img.mark_allocated(chunk, blk_no)?;
+                            img.publish_new_run(page, &[blk_no], None)?;
+                            if !stamped {
+                                img.data_dirty = true;
+                                img.stamp_device_write();
+                                stamped = true;
+                            }
+                        }
+                    }
+                    return Ok(());
                 }
             }
-            result?;
-        }
-        for &(page, blk_no, from_absent_shared) in owned {
-            if from_absent_shared {
-                let (chunk, _) = img.split_page(page)?;
-                img.ensure_alloc_blk(chunk, blk_no)?;
-                img.mark_allocated(chunk, blk_no)?;
-                img.publish_new_run(page, &[blk_no], None)?;
-                if !stamped {
-                    img.data_dirty = true;
-                    img.stamp_device_write();
-                    stamped = true;
-                }
+            if let Some((c, lp)) = need_alloc {
+                self.preload_alloc_page(c, lp)?;
             }
         }
-        Ok(())
     }
 
     fn finish_failed_zero_overwrites(
@@ -10412,6 +10560,268 @@ mod tests {
                 let ranges = ext.join().unwrap();
                 assert!(!ranges.is_empty());
             });
+        }
+
+        #[test]
+        fn stalled_local_alloc_bitmap_preload_leaves_image_unlocked() {
+            let tmp = TempDir::new("cold-local-alloc-unlocked");
+            let chunk_size = 1024 * 1024u64;
+            crate::backend::local::create(tmp.path(), "vol", chunk_size, 0, BS as u32).unwrap();
+            crate::backend::local::resize(tmp.path(), "vol", 2 * chunk_size).unwrap();
+
+            let open_state = || {
+                let fd = crate::io_util::open_path(
+                    tmp.path(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    0,
+                )
+                .unwrap();
+                Arc::new(
+                    CubestorState::open_local(tmp.path().to_string_lossy().into_owned(), fd, false)
+                        .unwrap(),
+                )
+            };
+
+            // Seed chunk 0 page 0 and flush, then reopen so chunk 1 alloc bitmap is cold.
+            {
+                let st = open_state();
+                let s = st.open_session("vol", false).unwrap();
+                s.pwrite(&[0xAA; BS], 0).unwrap();
+                s.flush().unwrap();
+            }
+
+            let st = open_state();
+            let s = st.open_session("vol", false).unwrap();
+            let (chunk1_alloc_off, pages_per_chunk) = {
+                let img = read_unpoison(&s.img.inner);
+                assert_eq!(img.chunk_count, 2);
+                assert!(!page_bit_test(&img.alloc_resident, img.alloc_pages));
+                (
+                    chunk_alloc_bitmap_begin(
+                        img.chunk_meta_at(1),
+                        img.chunk_blocks,
+                        img.block_size,
+                    ),
+                    img.alloc_pages as u32,
+                )
+            };
+
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    PAUSE_LOCAL_ALLOC_READ.with(|cell| {
+                        *cell.borrow_mut() = Some((chunk1_alloc_off, ready_tx, resume_rx));
+                    });
+                    s.pwrite(&[0xBB; BS], chunk_size).unwrap();
+                });
+                ready_rx
+                    .recv_timeout(TIMEOUT)
+                    .expect("local alloc bitmap read started");
+                assert!(
+                    s.img.inner.try_write().is_ok(),
+                    "local alloc bitmap preload held img.inner lock across pread_full"
+                );
+                let mut reader_buf = [0u8; BS];
+                s.pread(&mut reader_buf, 0).unwrap();
+                assert_eq!(reader_buf, [0xAA; BS]);
+                resume_tx.send(()).unwrap();
+                writer.join().unwrap();
+            });
+
+            let mut verify_buf = [0u8; BS];
+            s.pread(&mut verify_buf, chunk_size).unwrap();
+            assert_eq!(verify_buf, [0xBB; BS]);
+            let img = read_unpoison(&s.img.inner);
+            assert_eq!(img.alloc_loaded, pages_per_chunk + 1);
+            assert!(page_bit_test(&img.alloc_resident, pages_per_chunk as usize));
+        }
+
+        #[test]
+        fn stalled_commit_zeroed_owned_blocks_local_alloc_preload_leaves_image_unlocked() {
+            let tmp = TempDir::new("cold-commit-zeroed-local-alloc");
+            let s = session(&tmp, false);
+            let (alloc_off, blk0) = {
+                let img = read_unpoison(&s.img.inner);
+                assert!(!img.block_remap);
+                assert!(!page_bit_test(&img.alloc_resident, 0));
+                let sr = img.shared_reader().unwrap();
+                let sent = sr.map_get(0u64).unwrap();
+                assert!(cubestor_is_block(sent));
+                (
+                    chunk_alloc_bitmap_begin(
+                        img.chunk_meta_at(0),
+                        img.chunk_blocks,
+                        img.block_size,
+                    ),
+                    cubestor_block(sent),
+                )
+            };
+
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let committer = scope.spawn(|| {
+                    PAUSE_LOCAL_ALLOC_READ.with(|cell| {
+                        *cell.borrow_mut() = Some((alloc_off, ready_tx, resume_rx));
+                    });
+                    s.commit_zeroed_owned_blocks(&[(0, blk0, true)]).unwrap();
+                });
+                ready_rx
+                    .recv_timeout(TIMEOUT)
+                    .expect("commit_zeroed_owned_blocks local alloc read started");
+                assert!(
+                    s.img.inner.try_write().is_ok(),
+                    "commit_zeroed_owned_blocks held img.inner lock across local alloc pread_full"
+                );
+                let mut other = [0u8; BS];
+                s.pread(&mut other, 3 * BS as u64).unwrap();
+                assert_eq!(other, [0x33; BS]);
+                resume_tx.send(()).unwrap();
+                committer.join().unwrap();
+            });
+
+            let img = read_unpoison(&s.img.inner);
+            assert!(page_bit_test(&img.alloc_resident, 0));
+            assert!(img.alloc_loaded >= 1);
+            let bit = (blk0 - 1) as usize;
+            assert_ne!(img.alloc[bit / 8] & (1u8 << (bit % 8)), 0);
+        }
+
+        #[test]
+        fn concurrent_cold_local_alloc_bitmap_loads_preserve_bitmap_integrity() {
+            let tmp = TempDir::new("concurrent-cold-local-alloc");
+            let chunk_size = 1024 * 1024u64;
+            let num_chunks = 4usize;
+            let pages_per_writer = 8usize;
+            crate::backend::local::create(tmp.path(), "vol", chunk_size, 0, BS as u32).unwrap();
+            crate::backend::local::resize(tmp.path(), "vol", num_chunks as u64 * chunk_size)
+                .unwrap();
+
+            let open_state = || {
+                let fd = crate::io_util::open_path(
+                    tmp.path(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    0,
+                )
+                .unwrap();
+                Arc::new(
+                    CubestorState::open_local(tmp.path().to_string_lossy().into_owned(), fd, false)
+                        .unwrap(),
+                )
+            };
+
+            // Seed page 0 in chunk 0 for concurrent readers, then reopen so all
+            // chunks' alloc_resident bits start cold.
+            {
+                let st = open_state();
+                let s = st.open_session("vol", false).unwrap();
+                s.pwrite(&[0x5A; BS], 0).unwrap();
+                s.flush().unwrap();
+            }
+
+            let st = open_state();
+            let s = st.open_session("vol", false).unwrap();
+            let pages_per_chunk = {
+                let img = read_unpoison(&s.img.inner);
+                assert_eq!(img.chunk_count as usize, num_chunks);
+                for p in 0..(num_chunks * img.alloc_pages) {
+                    assert!(!page_bit_test(&img.alloc_resident, p));
+                }
+                img.alloc_pages
+            };
+
+            let barrier = std::sync::Barrier::new(num_chunks + 2);
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let deadline = std::time::Instant::now() + TIMEOUT;
+            std::thread::scope(|scope| {
+                let mut writers = Vec::new();
+                for c in 0..num_chunks {
+                    let s_ref = &s;
+                    let bar_ref = &barrier;
+                    writers.push(scope.spawn(move || {
+                        bar_ref.wait();
+                        for i in 0..pages_per_writer {
+                            // Leave page 0 of chunk 0 for readers.
+                            let local_page = if c == 0 { i + 1 } else { i };
+                            let off = c as u64 * chunk_size + local_page as u64 * BS as u64;
+                            let byte = ((c * 31 + i * 7 + 1) & 0xff) as u8;
+                            s_ref.pwrite(&[byte; BS], off).unwrap();
+                        }
+                    }));
+                }
+                let mut readers = Vec::new();
+                for _ in 0..2 {
+                    let s_ref = &s;
+                    let bar_ref = &barrier;
+                    let done_ref = &done;
+                    readers.push(scope.spawn(move || {
+                        bar_ref.wait();
+                        let mut buf = [0u8; BS];
+                        while !done_ref.load(std::sync::atomic::Ordering::Acquire) {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "reader timed out during concurrent cold alloc bitmap loads"
+                            );
+                            s_ref.pread(&mut buf, 0).unwrap();
+                            assert_eq!(buf, [0x5A; BS]);
+                        }
+                    }));
+                }
+                for w in writers {
+                    w.join().unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::Release);
+                for r in readers {
+                    r.join().unwrap();
+                }
+            });
+
+            {
+                let img = read_unpoison(&s.img.inner);
+                assert_eq!(
+                    img.alloc_loaded,
+                    ((num_chunks - 1) * pages_per_chunk + 1) as u32
+                );
+                // Verify all written pages in each chunk have unique physical blocks
+                // and corresponding bits set in `img.alloc`.
+                for c in 0..num_chunks {
+                    let mut seen = std::collections::HashSet::new();
+                    let alloc_base = img.chunk_alloc_offset(c);
+                    for i in 0..pages_per_writer {
+                        let local_page = if c == 0 { i + 1 } else { i };
+                        let page = c as u64 * u64::from(img.chunk_blocks) + local_page as u64;
+                        let ent = img.local_map_get(page).unwrap();
+                        assert!(cubestor_is_block(ent));
+                        let blk = cubestor_block(ent);
+                        assert!(
+                            seen.insert(blk),
+                            "duplicate block {blk} allocated in chunk {c}"
+                        );
+                        let bit = alloc_base * 8 + (blk - 1) as usize;
+                        assert_ne!(img.alloc[bit / 8] & (1u8 << (bit % 8)), 0);
+                    }
+                }
+            }
+            s.flush().unwrap();
+            drop(s);
+            drop(st);
+
+            // Reopen and verify all written data persisted intact.
+            let st2 = open_state();
+            let s2 = st2.open_session("vol", true).unwrap();
+            let mut buf = [0u8; BS];
+            s2.pread(&mut buf, 0).unwrap();
+            assert_eq!(buf, [0x5A; BS]);
+            for c in 0..num_chunks {
+                for i in 0..pages_per_writer {
+                    let local_page = if c == 0 { i + 1 } else { i };
+                    let off = c as u64 * chunk_size + local_page as u64 * BS as u64;
+                    let expected = ((c * 31 + i * 7 + 1) & 0xff) as u8;
+                    s2.pread(&mut buf, off).unwrap();
+                    assert_eq!(buf, [expected; BS]);
+                }
+            }
         }
     }
 
