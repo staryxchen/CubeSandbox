@@ -202,7 +202,7 @@ Source and destination names must differ. Existing targets fail. Local and share
 
 Grows a volume only. The new size must be a multiple of the block size. Shrinking, keeping the same size, misaligned sizes, and open volumes are rejected.
 
-`overlay` grows both local and shared and requires matching block size, chunk layout, and current virtual size on both sides. `local` uses `cubestorcli local resize --dir DIR --name NAME --size SIZE` to grow the single file.
+`overlay` grows both local and shared in a two-phase prepare-then-commit flow and normally requires matching block size, chunk layout, and current virtual size on both sides. If a previous overlay resize was interrupted after committing the shared header (`shared > local`), re-running `resize` with `--size` greater than or equal to the committed shared size resumes and completes the resize (shrinking below the committed size or a `local > shared` mismatch is still rejected). `local` uses `cubestorcli local resize --dir DIR --name NAME --size SIZE` to grow the single file.
 
 Existing chunk capacities and data offsets stay unchanged. When the new virtual size exceeds current capacity, sparse chunks are appended and only `virtual_size` and `chunk_count` are updated in the header. See [volume-format.md](../design/volume-format.md).
 
@@ -223,6 +223,10 @@ On `overlay`, publishes local modifications to the shared baseline. `sync` never
 
 A local layer that is already `SYNCED` cannot be synced again; clone a new layer first.
 
+**Consistency requirements**:
+- **No active writers**: Callers must ensure all writes to the volume have stopped and been flushed before running `sync` (for example, publish from a frozen/read-only snapshot clone). Live `sync` alongside active read-only sessions is supported—once `sync` writes `SYNCED` to the local header, `cubestord` immediately observes it through the shared mapping and rejects subsequent device writes with `EROFS`—but concurrent writing during `sync` is not supported.
+- **Immutable baselines and unique volume names**: Once published (`FULL`), a shared baseline is immutable across all nodes. Do not overwrite or reuse a published volume name via delete-and-recreate; remote nodes hold open descriptors and cached shared metadata bound to the original volume identity (UUID and layout) and reject replaced files.
+
 ### delete
 
 `cubestorcli delete --name NAME`
@@ -233,9 +237,13 @@ On `overlay`, deletes both local and shared files. `--name` may be repeated. Det
 
 `cubestorcli reclaim [--level 0|1|2]`
 
-Overlay only. Default level is 2. Level 0 lists candidates without deleting. Level 2 also uses `--reclaim-low` / `--reclaim-high`, computed automatically from filesystem size when omitted; see [reclaim-and-fallback.md](../design/reclaim-and-fallback.md).
+> **Warning: omitting `--level` runs level 2, which can delete files.** Both levels 1 and 2 can immediately delete a local volume as an orphan if its matching shared baseline is missing. This includes `UNSYNCED` volumes and can permanently destroy unpublished writes. The CLI uses neither the daemon's startup mount fingerprint nor its default 600-second grace period.
 
-Reclaim removes local overrides but leaves the shared template intact. The next `prepare` or automatic `attach` uses that template by default. To restore host-specific overrides, pass them to `prepare` before `attach`.
+Use the daemon for routine reclamation. Before running reclaim manually, verify that `shared-dir` points to the intended storage and is accessible. Checking that the directory exists is insufficient: unmounting JuiceFS can expose an empty underlying directory. Then run `cubestorcli reclaim --level 0` with the same configuration to list candidates without deleting files. Stop if you cannot verify the mount or if a volume you expect to find on shared storage appears as an `orphan`.
+
+Overlay only. Level 2 uses `--reclaim-low` / `--reclaim-high`, computed from filesystem size when not configured. Reclaim skips volumes carrying the legacy `FALLBACK` flag. See [local space reclamation](../design/reclaim.md).
+
+Reclaim removes local overrides. If the shared baseline still exists, the next `prepare` or automatic `attach` uses its original template by default. To restore host-specific overrides, pass them to `prepare` before `attach`.
 
 ### mark-shared
 
@@ -330,6 +338,7 @@ NBD options:
 | `--blocksize` | volume block size | Kernel logical block size |
 | `--readonly` | writable | Attach read-only |
 | `--reclaimable` | false | Mark the attached overlay volume `READONLY \| RECLAIMABLE` via the daemon control socket while the daemon holds the file lock (requires `--readonly`) |
+| `--io-queues` | configured `io-queues` (default 4) | Number of NBD connections per device (`1..=128`, capped at runtime to `min(online CPUs, threads)`); `--nr-io-queues` is an alias |
 
 NVMe options:
 
@@ -342,7 +351,7 @@ NVMe options:
 | `--reconnect-delay` | kernel default | `reconnect_delay` (seconds) |
 | `--ctrl-loss-tmo` | kernel default | `ctrl_loss_tmo` (seconds, `-1` = unlimited) |
 | `--keep-alive-tmo` | kernel default | `keep_alive_tmo` (seconds) |
-| `--io-queues` | kernel default | `nr_io_queues` (`--nr-io-queues` is an alias) |
+| `--io-queues` | configured `io-queues` (default 4) | `nr_io_queues` (`1..=128`, capped at runtime to `min(online CPUs, threads)`); `--nr-io-queues` is an alias |
 
 NVMe connects and disconnects directly via `/dev/nvme-fabrics` and `/sys/class/nvme` (requires `nvme_tcp` / `nvme_fabrics` kernel modules; does not depend on external `nvme-cli`). NBD's `--device` is rejected for NVMe.
 
@@ -355,7 +364,7 @@ ublk options:
 | `--device` | kernel-chosen free `/dev/ublkbN` | Explicit `/dev/ublkbN` device |
 | `--readonly` | writable | Attach read-only |
 | `--reclaimable` | false | Mark the attached overlay volume `READONLY \| RECLAIMABLE` via the daemon control socket while the daemon holds the file lock (requires `--readonly`) |
-| `--io-queues` | configured `io-queues` (default 8) | Number of hardware queues |
+| `--io-queues` | configured `io-queues` (default 4) | Number of hardware queues (`1..=128`, capped at runtime to `min(online CPUs, threads)`); `--nr-io-queues` is an alias |
 | `--queue-depth` | configured `queue-depth` (default 16) | Queue depth per hardware queue (`1..=1024`) |
 
 `attach` takes no cache options. On `overlay`, if both directories are configured, it runs `prepare` first (without setting `RECLAIMABLE` ahead of time). An existing layer keeps its stored settings; a new layer copies both fields from the shared template. Passing `--readonly --reclaimable` to `attach` defers marking `READONLY | RECLAIMABLE` until the daemon holds the volume's exclusive file lock, avoiding any race with the background reclaim thread between `prepare` and `attach`.
