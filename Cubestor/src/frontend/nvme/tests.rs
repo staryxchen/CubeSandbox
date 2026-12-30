@@ -18,17 +18,42 @@ use std::io::Read;
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::controller::{export_from_nqn, nqn_for_export, DISCOVERY_NQN};
+use super::controller::{
+    export_from_nqn, nqn_for_export, DEFAULT_KATO_MS, DEFAULT_MAX_CONTROLLERS, DEFAULT_MAX_KATO_MS,
+    DISCOVERY_NQN,
+};
+use super::pool::DEFAULT_H2C_TIMEOUT;
 use super::server::{NvmeConfig, NvmeServer};
 use super::wire::{self, Pdu};
 use crate::backend::local::{self, LocalBackend};
-use crate::core::{Backend, IoFlags};
+use crate::core::{Backend, IoFlags, Result as CoreResult, Session};
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
+
+fn test_config(
+    threads: usize,
+    conn_batch: usize,
+    io_queues: u16,
+    max_io_size: Option<u32>,
+) -> NvmeConfig {
+    NvmeConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        threads: Some(threads),
+        conn_batch,
+        readonly: false,
+        io_queues,
+        max_io_size,
+        max_controllers: DEFAULT_MAX_CONTROLLERS,
+        default_kato_ms: DEFAULT_KATO_MS,
+        max_kato_ms: DEFAULT_MAX_KATO_MS,
+        h2c_timeout: DEFAULT_H2C_TIMEOUT,
+    }
+}
 
 struct Reply {
     status: u16,
@@ -45,18 +70,7 @@ fn tcp_discovery_and_read_write() {
     let size = 8 * 1024 * 1024;
     local::create(&root, "disk", size, 0, 4096).unwrap();
     let backend = LocalBackend::open(&root, false).unwrap();
-    let server = NvmeServer::start(
-        NvmeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            threads: Some(2),
-            conn_batch: 4,
-            readonly: false,
-            io_queues: 2,
-            max_io_size: None,
-        },
-        std::sync::Arc::new(backend),
-    )
-    .unwrap();
+    let server = NvmeServer::start(test_config(2, 4, 2, None), Arc::new(backend)).unwrap();
     let addr = server.bound_addr();
     let nqn = nqn_for_export("disk").unwrap();
 
@@ -137,18 +151,7 @@ fn unknown_subsystem_is_rejected() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let backend = LocalBackend::open(&root, false).unwrap();
-    let server = NvmeServer::start(
-        NvmeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            threads: Some(1),
-            conn_batch: 1,
-            readonly: false,
-            io_queues: 1,
-            max_io_size: None,
-        },
-        std::sync::Arc::new(backend),
-    )
-    .unwrap();
+    let server = NvmeServer::start(test_config(1, 1, 1, None), Arc::new(backend)).unwrap();
     let sock = TcpStream::connect(server.bound_addr()).unwrap();
     arm(&sock);
     wire::send_icreq(sock.as_raw_fd(), 0).unwrap();
@@ -173,18 +176,7 @@ fn icreq_digest_is_rejected() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let backend = LocalBackend::open(&root, false).unwrap();
-    let server = NvmeServer::start(
-        NvmeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            threads: Some(1),
-            conn_batch: 1,
-            readonly: false,
-            io_queues: 1,
-            max_io_size: None,
-        },
-        std::sync::Arc::new(backend),
-    )
-    .unwrap();
+    let server = NvmeServer::start(test_config(1, 1, 1, None), Arc::new(backend)).unwrap();
     let sock = TcpStream::connect(server.bound_addr()).unwrap();
     arm(&sock);
     wire::send_icreq(sock.as_raw_fd(), 0x3).unwrap();
@@ -208,18 +200,7 @@ fn keep_alive_timeout_releases_the_volume() {
     fs::create_dir_all(&root).unwrap();
     local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
     let backend = LocalBackend::open(&root, false).unwrap();
-    let server = NvmeServer::start(
-        NvmeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            threads: Some(1),
-            conn_batch: 1,
-            readonly: false,
-            io_queues: 1,
-            max_io_size: None,
-        },
-        std::sync::Arc::new(backend),
-    )
-    .unwrap();
+    let server = NvmeServer::start(test_config(1, 1, 1, None), Arc::new(backend)).unwrap();
     let addr = server.bound_addr();
     let nqn = nqn_for_export("disk").unwrap();
     let mut admin = TcpStream::connect(addr).unwrap();
@@ -272,15 +253,8 @@ fn max_io_size_updates_mdts_icresp_and_allows_large_transfers() {
     local::create(&bad_root, "disk", 64 * 1024, 0, 4096).unwrap();
     let bad_backend = LocalBackend::open(&bad_root, false).unwrap();
     assert!(NvmeServer::start(
-        NvmeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            threads: Some(1),
-            conn_batch: 1,
-            readonly: false,
-            io_queues: 1,
-            max_io_size: Some(192 * 1024),
-        },
-        std::sync::Arc::new(bad_backend),
+        test_config(1, 1, 1, Some(192 * 1024)),
+        Arc::new(bad_backend),
     )
     .is_err());
     let _ = fs::remove_dir_all(&bad_root);
@@ -289,18 +263,8 @@ fn max_io_size_updates_mdts_icresp_and_allows_large_transfers() {
         let root = make_dir(&format!("nvme-max-io-{max_io}"));
         local::create(&root, "disk", 4 * 1024 * 1024, 0, 4096).unwrap();
         let backend = LocalBackend::open(&root, false).unwrap();
-        let server = NvmeServer::start(
-            NvmeConfig {
-                listen: "127.0.0.1:0".parse().unwrap(),
-                threads: Some(2),
-                conn_batch: 2,
-                readonly: false,
-                io_queues: 2,
-                max_io_size: Some(max_io),
-            },
-            std::sync::Arc::new(backend),
-        )
-        .unwrap();
+        let server =
+            NvmeServer::start(test_config(2, 2, 2, Some(max_io)), Arc::new(backend)).unwrap();
         let addr = server.bound_addr();
         let nqn = nqn_for_export("disk").unwrap();
 
@@ -380,15 +344,8 @@ fn max_io_size_updates_mdts_icresp_and_allows_large_transfers() {
     local::create(&small_root, "disk", 512 * 1024, 0, 4096).unwrap();
     let small_backend = LocalBackend::open(&small_root, false).unwrap();
     let server = NvmeServer::start(
-        NvmeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            threads: Some(1),
-            conn_batch: 1,
-            readonly: false,
-            io_queues: 1,
-            max_io_size: Some(64 * 1024),
-        },
-        std::sync::Arc::new(small_backend),
+        test_config(1, 1, 1, Some(64 * 1024)),
+        Arc::new(small_backend),
     )
     .unwrap();
     let addr = server.bound_addr();
@@ -447,18 +404,7 @@ fn admin_disconnect_during_concurrent_io_connects_releases_volume_lock() {
     fs::create_dir_all(&root).unwrap();
     local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
     let backend = LocalBackend::open(&root, false).unwrap();
-    let server = NvmeServer::start(
-        NvmeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            threads: Some(2),
-            conn_batch: 4,
-            readonly: false,
-            io_queues: 4,
-            max_io_size: None,
-        },
-        std::sync::Arc::new(backend),
-    )
-    .unwrap();
+    let server = NvmeServer::start(test_config(2, 4, 4, None), Arc::new(backend)).unwrap();
     let addr = server.bound_addr();
     let nqn = nqn_for_export("disk").unwrap();
 
@@ -549,18 +495,7 @@ fn server_shutdown_releases_active_volume_lock() {
     fs::create_dir_all(&root).unwrap();
     local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
     let backend = LocalBackend::open(&root, false).unwrap();
-    let server = NvmeServer::start(
-        NvmeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            threads: Some(2),
-            conn_batch: 4,
-            readonly: false,
-            io_queues: 2,
-            max_io_size: None,
-        },
-        std::sync::Arc::new(backend),
-    )
-    .unwrap();
+    let server = NvmeServer::start(test_config(2, 4, 2, None), Arc::new(backend)).unwrap();
     let addr = server.bound_addr();
     let nqn = nqn_for_export("disk").unwrap();
 
@@ -592,18 +527,8 @@ fn multi_chunk_h2c_write_and_c2h_read_roundtrip() {
     fs::create_dir_all(&root).unwrap();
     local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
     let backend = LocalBackend::open(&root, false).unwrap();
-    let server = NvmeServer::start(
-        NvmeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            threads: Some(2),
-            conn_batch: 4,
-            readonly: false,
-            io_queues: 2,
-            max_io_size: Some(64 * 1024),
-        },
-        std::sync::Arc::new(backend),
-    )
-    .unwrap();
+    let server =
+        NvmeServer::start(test_config(2, 4, 2, Some(64 * 1024)), Arc::new(backend)).unwrap();
     let addr = server.bound_addr();
     let nqn = nqn_for_export("disk").unwrap();
 
@@ -840,6 +765,35 @@ fn set_feature(stream: &TcpStream, cid: u16, fid: u8, value: u32) -> u32 {
     reply.dw0
 }
 
+fn get_feature(stream: &TcpStream, cid: u16, fid: u8) -> u32 {
+    let reply = command(stream, cid, 0x0a, 0, &[], u32::from(fid), 0);
+    reply.dw0
+}
+
+fn wait_connection_closed(stream: &mut TcpStream, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut buf = [0u8; 8];
+    while Instant::now() < deadline {
+        match stream.read(&mut buf) {
+            Ok(0) => return true,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return true,
+            Ok(_) => return false,
+        }
+    }
+    false
+}
+
 fn write_inline(stream: &TcpStream, cid: u16, slba: u64, data: &[u8]) {
     let reply = rw(stream, cid, 0x01, slba, data, true);
     assert_eq!(reply.status, 0, "inline write {:#x}", reply.status);
@@ -979,19 +933,7 @@ fn nvme_set_queues_caps_to_min_online_cpus_and_worker_threads() {
     local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
     let backend = LocalBackend::open(&root, false).unwrap();
     let threads = 2usize;
-    let server = NvmeServer::start(
-        NvmeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            threads: Some(threads),
-            conn_batch: 4,
-            readonly: false,
-            // Configured default is 1, while runtime cap is min(online_cpus, threads).
-            io_queues: 1,
-            max_io_size: None,
-        },
-        std::sync::Arc::new(backend),
-    )
-    .unwrap();
+    let server = NvmeServer::start(test_config(threads, 4, 1, None), Arc::new(backend)).unwrap();
     let addr = server.bound_addr();
     let nqn = nqn_for_export("disk").unwrap();
 
@@ -1034,5 +976,296 @@ fn nvme_set_queues_caps_to_min_online_cpus_and_worker_threads() {
     drop(io_conns);
     drop(admin);
     drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn max_controllers_rejects_excess_without_opening_backend() {
+    struct CountingBackend {
+        inner: LocalBackend,
+        opens: Arc<AtomicUsize>,
+    }
+
+    impl Backend for CountingBackend {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn list_exports(&self) -> CoreResult<Vec<String>> {
+            self.inner.list_exports()
+        }
+        fn open(&self, export_name: &str, force_readonly: bool) -> CoreResult<Arc<dyn Session>> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            self.inner.open(export_name, force_readonly)
+        }
+        fn shutdown(&self) {
+            self.inner.shutdown();
+        }
+    }
+
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-maxctrl-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    for i in 0..5 {
+        local::create(&root, &format!("disk{i}"), 1024 * 1024, 0, 4096).unwrap();
+    }
+    let opens = Arc::new(AtomicUsize::new(0));
+    let backend = Arc::new(CountingBackend {
+        inner: LocalBackend::open(&root, false).unwrap(),
+        opens: Arc::clone(&opens),
+    });
+    let mut cfg = test_config(2, 4, 1, None);
+    cfg.max_controllers = 4;
+    let server = NvmeServer::start(cfg, backend).unwrap();
+    let addr = server.bound_addr();
+
+    let mut admins = Vec::new();
+    for i in 0..4 {
+        let nqn = nqn_for_export(&format!("disk{i}")).unwrap();
+        let sock = TcpStream::connect(addr).unwrap();
+        arm(&sock);
+        let _ = connect_queue(&sock, &nqn, 0, 0xffff, 1);
+        admins.push(sock);
+    }
+    assert_eq!(opens.load(Ordering::SeqCst), 4);
+
+    // 5th controller must receive CTRL_BUSY (0x181 | 0x4000) without calling backend.open.
+    let nqn4 = nqn_for_export("disk4").unwrap();
+    let extra = TcpStream::connect(addr).unwrap();
+    arm(&extra);
+    wire::send_icreq(extra.as_raw_fd(), 0).unwrap();
+    assert!(matches!(
+        wire::read_pdu(extra.as_raw_fd()).unwrap(),
+        Pdu::IcResp { .. }
+    ));
+    let reply = connect_raw(&extra, &nqn4, 0, 0xffff, 1, 0);
+    assert_eq!(reply.status, 0x181 | 0x4000, "expected CTRL_BUSY");
+    assert_eq!(
+        opens.load(Ordering::SeqCst),
+        4,
+        "backend.open must not be invoked when controller limit is reached"
+    );
+    drop(extra);
+
+    // Closing one active controller frees a slot so disk4 can connect.
+    drop(admins.pop());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut connected = None;
+    while Instant::now() < deadline {
+        let sock = TcpStream::connect(addr).unwrap();
+        arm(&sock);
+        wire::send_icreq(sock.as_raw_fd(), 0).unwrap();
+        if matches!(wire::read_pdu(sock.as_raw_fd()), Ok(Pdu::IcResp { .. })) {
+            let reply = connect_raw(&sock, &nqn4, 0, 0xffff, 1, 0);
+            if reply.status == 0 {
+                connected = Some(sock);
+                break;
+            }
+        }
+        drop(sock);
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        connected.is_some(),
+        "new controller must succeed after an existing controller disconnects"
+    );
+    assert_eq!(opens.load(Ordering::SeqCst), 5);
+
+    drop(connected);
+    drop(admins);
+    server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn kato_zero_connect_and_set_features_use_fallback_and_expire() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-kato-fallback-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let mut cfg = test_config(1, 2, 1, None);
+    cfg.default_kato_ms = 1_000;
+    cfg.max_kato_ms = 5_000;
+    let server = NvmeServer::start(cfg, Arc::new(backend)).unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    // Connect with kato = 0 -> server applies default_kato_ms (1000 ms).
+    let mut admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 2);
+    assert_eq!(get_feature(&admin, 4, 0x0f), 1_000);
+
+    // Oversized kato via Set Features is clamped to max_kato_ms (5000 ms).
+    set_feature(&admin, 5, 0x0f, 999_999);
+    assert_eq!(get_feature(&admin, 6, 0x0f), 5_000);
+
+    // Attempting to disable kato via Set Features (0x0f) = 0 applies fallback (1000 ms).
+    set_feature(&admin, 7, 0x0f, 0);
+    assert_eq!(get_feature(&admin, 8, 0x0f), 1_000);
+
+    let mut io = TcpStream::connect(addr).unwrap();
+    arm(&io);
+    connect_queue(&io, &nqn, 1, cntlid, 9);
+
+    // Idle past the 1s fallback KATO: both admin and I/O connections must close and unlock volume.
+    assert!(
+        wait_connection_closed(&mut admin, Duration::from_secs(4)),
+        "admin connection must close after fallback KATO expires"
+    );
+    assert!(
+        wait_connection_closed(&mut io, Duration::from_secs(4)),
+        "io connection must close after fallback KATO expires"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut released = false;
+    while Instant::now() < deadline {
+        if local::delete(&root, "disk").is_ok() {
+            released = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        released,
+        "volume lock must be released after fallback KATO expiry"
+    );
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stalled_h2c_transfer_times_out_and_closes_io_connection() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-h2c-stall-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let mut cfg = test_config(1, 2, 1, None);
+    cfg.default_kato_ms = 60_000;
+    cfg.h2c_timeout = Duration::from_secs(1);
+    let server = NvmeServer::start(cfg, Arc::new(backend)).unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    let admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 2);
+
+    let mut io = TcpStream::connect(addr).unwrap();
+    arm(&io);
+    connect_queue(&io, &nqn, 1, cntlid, 5);
+
+    // Initiate a 16 KiB SGL_TRANSPORT write, send only 4 KiB with last = false, then stall.
+    let total_len = 16 * 1024u32;
+    let nlb = (total_len / 512) - 1;
+    let mut sqe = [0u8; 64];
+    sqe[0] = 0x01;
+    sqe[1] = 0x40;
+    sqe[2..4].copy_from_slice(&10u16.to_le_bytes());
+    sqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+    sqe[32..36].copy_from_slice(&total_len.to_le_bytes());
+    sqe[39] = wire::SGL_TRANSPORT;
+    sqe[48..52].copy_from_slice(&nlb.to_le_bytes());
+    wire::send_capsule_cmd(io.as_raw_fd(), &sqe, &[]).unwrap();
+    match wire::read_pdu(io.as_raw_fd()).unwrap() {
+        Pdu::R2t {
+            cid: 10,
+            ttag,
+            offset: 0,
+            length,
+        } => {
+            assert_eq!(length, total_len);
+            wire::send_h2c(io.as_raw_fd(), 10, ttag, 0, &vec![0xAAu8; 4096], false).unwrap();
+        }
+        other => panic!("expected R2T, got {other:?}"),
+    }
+
+    assert!(
+        wait_connection_closed(&mut io, Duration::from_secs(4)),
+        "stalled H2C I/O connection must be closed after H2C timeout"
+    );
+
+    // Admin connection remains healthy and can still service Identify.
+    let _ = identify(&admin, 20, 1, 0);
+
+    drop(io);
+    drop(admin);
+    server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn out_of_order_h2c_chunk_is_rejected_immediately() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-h2c-ooo-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let server = NvmeServer::start(test_config(1, 2, 1, None), Arc::new(backend)).unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    let admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 2);
+
+    let mut io = TcpStream::connect(addr).unwrap();
+    arm(&io);
+    connect_queue(&io, &nqn, 1, cntlid, 5);
+
+    let total_len = 8192u32;
+    let nlb = (total_len / 512) - 1;
+    let mut sqe = [0u8; 64];
+    sqe[0] = 0x01;
+    sqe[1] = 0x40;
+    sqe[2..4].copy_from_slice(&11u16.to_le_bytes());
+    sqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+    sqe[32..36].copy_from_slice(&total_len.to_le_bytes());
+    sqe[39] = wire::SGL_TRANSPORT;
+    sqe[48..52].copy_from_slice(&nlb.to_le_bytes());
+    wire::send_capsule_cmd(io.as_raw_fd(), &sqe, &[]).unwrap();
+    match wire::read_pdu(io.as_raw_fd()).unwrap() {
+        Pdu::R2t {
+            cid: 11,
+            ttag,
+            offset: 0,
+            length,
+        } => {
+            assert_eq!(length, total_len);
+            // Send out-of-order chunk (offset 4096 instead of 0) with last = false.
+            wire::send_h2c(io.as_raw_fd(), 11, ttag, 4096, &vec![0xBBu8; 4096], false).unwrap();
+        }
+        other => panic!("expected R2T, got {other:?}"),
+    }
+
+    assert!(
+        wait_connection_closed(&mut io, Duration::from_secs(2)),
+        "out-of-order H2C chunk must immediately close the connection"
+    );
+
+    drop(io);
+    drop(admin);
+    server.shutdown();
     let _ = fs::remove_dir_all(&root);
 }

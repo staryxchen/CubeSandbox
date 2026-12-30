@@ -58,6 +58,7 @@ pub struct Pending {
     pub len: u32,
     pub fua: bool,
     pub filled: u32,
+    pub updated_at: Instant,
     pub buf: AlignedBuf,
 }
 
@@ -174,8 +175,20 @@ pub(super) fn on_h2c(
     let Some(pending) = pendings.get_mut(slot).and_then(|slot| slot.as_mut()) else {
         return Err(ExecError::Fatal("H2C for unknown tag"));
     };
-    let end = offset as usize + data.len();
+    if offset != pending.filled {
+        clear_pending(pendings, slot);
+        return Err(ExecError::Fatal("H2C out-of-order offset"));
+    }
+    if !last && data.is_empty() {
+        clear_pending(pendings, slot);
+        return Err(ExecError::Fatal("empty non-final H2C chunk"));
+    }
+    let Some(end) = (offset as usize).checked_add(data.len()) else {
+        clear_pending(pendings, slot);
+        return Err(ExecError::Fatal("H2C out of range"));
+    };
     if end > pending.len as usize {
+        clear_pending(pendings, slot);
         return Err(ExecError::Fatal("H2C out of range"));
     }
     // Single-chunk complete H2C transfer: take ownership of the already
@@ -196,6 +209,7 @@ pub(super) fn on_h2c(
     if pending.buf.is_empty() {
         let Some(buf) = take_write_buf(pending.len as usize) else {
             if !last {
+                clear_pending(pendings, slot);
                 return Err(ExecError::Fatal("cannot buffer H2C data"));
             }
             let cid = pending.cid;
@@ -205,23 +219,25 @@ pub(super) fn on_h2c(
         pending.buf = buf;
     }
     pending.buf[offset as usize..end].copy_from_slice(&data);
-    let data_len = data.len() as u32;
     drop(data);
-    if offset == pending.filled {
-        pending.filled = pending.filled.saturating_add(data_len);
-    }
+    pending.filled = end as u32;
+    pending.updated_at = Instant::now();
     if !last {
         return Ok(Step::Idle);
     }
     if pending.filled != pending.len {
         let cid = pending.cid;
-        if let Some(done) = pendings[slot].take() {
-            recycle_write_buf(done.buf);
-        }
+        clear_pending(pendings, slot);
         return Ok(status(cid, DATA_XFER));
     }
     let done = pendings[slot].take().expect("pending still present");
     Ok(finish_write(controller, done))
+}
+
+fn clear_pending(pendings: &mut [Option<Pending>], slot: usize) {
+    if let Some(done) = pendings[slot].take() {
+        recycle_write_buf(done.buf);
+    }
 }
 
 fn fabrics(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
@@ -549,6 +565,7 @@ fn write_cmd(
                     len,
                     fua,
                     filled: len,
+                    updated_at: Instant::now(),
                     buf: data.take(),
                 },
             ))
@@ -566,6 +583,7 @@ fn write_cmd(
                 len,
                 fua,
                 filled: 0,
+                updated_at: Instant::now(),
                 buf: AlignedBuf::empty(),
             });
             Ok(Step::R2t {
@@ -1202,5 +1220,140 @@ mod tests {
         recycle_write_buf(spike_write);
         assert_eq!(WRITE_BUF.with(|s| s.borrow().capacity()), max_io);
         assert_eq!(WRITE_BUF.with(|s| s.borrow().as_ptr()), write_ptr);
+    }
+
+    #[test]
+    fn on_h2c_rejects_out_of_order_overlapping_and_empty_chunks_immediately() {
+        let dir =
+            std::env::temp_dir().join(format!("cubestor-nvme-h2c-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        local::create(&dir, "vol", 65536, 0, 4096).unwrap();
+        let backend = Arc::new(LocalBackend::open(&dir, false).unwrap());
+        let target = Target::new(
+            backend,
+            false,
+            1,
+            super::super::wire::MAX_TRANSFER,
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let mut connect = [0; 64];
+        connect[0] = 0x7f;
+        connect[4] = 1;
+        connect[44] = 7;
+        let mut data = [0; 1024];
+        data[16..18].copy_from_slice(&u16::MAX.to_le_bytes());
+        nul(&mut data[256..512], &nqn_for_export("vol").unwrap());
+        let ctrl = target.connect(&connect, &data).queue.unwrap().controller;
+
+        let mut sqe = [0; 64];
+        sqe[32..36].copy_from_slice(&4096u32.to_le_bytes());
+        sqe[48] = 7; // 8 LBAs = 4096 bytes
+        sqe[39] = SGL_TRANSPORT;
+
+        // 1) Out-of-order first chunk (offset != 0) rejected immediately without waiting for last.
+        let mut slots = [None];
+        assert!(matches!(
+            write_cmd(&ctrl, 1, &sqe, AlignedBuf::empty(), &mut slots),
+            Ok(Step::R2t { ttag: 0, .. })
+        ));
+        assert!(matches!(
+            on_h2c(
+                &ctrl,
+                0,
+                1024,
+                false,
+                aligned_from_slice(&[0x11; 1024]),
+                &mut slots
+            ),
+            Err(ExecError::Fatal("H2C out-of-order offset"))
+        ));
+        assert!(
+            slots[0].is_none(),
+            "pending slot must be cleared on out-of-order chunk"
+        );
+
+        // 2) Overlapping second chunk (offset < pending.filled) rejected immediately and buffer freed.
+        assert!(matches!(
+            write_cmd(&ctrl, 2, &sqe, AlignedBuf::empty(), &mut slots),
+            Ok(Step::R2t { ttag: 0, .. })
+        ));
+        assert!(matches!(
+            on_h2c(
+                &ctrl,
+                0,
+                0,
+                false,
+                aligned_from_slice(&[0x22; 2048]),
+                &mut slots
+            ),
+            Ok(Step::Idle)
+        ));
+        assert!(!slots[0].as_ref().unwrap().buf.is_empty());
+        assert!(matches!(
+            on_h2c(
+                &ctrl,
+                0,
+                1024,
+                false,
+                aligned_from_slice(&[0x33; 1024]),
+                &mut slots
+            ),
+            Err(ExecError::Fatal("H2C out-of-order offset"))
+        ));
+        assert!(
+            slots[0].is_none(),
+            "pending slot must be cleared on overlapping chunk"
+        );
+
+        // 3) Empty non-final chunk rejected immediately.
+        assert!(matches!(
+            write_cmd(&ctrl, 3, &sqe, AlignedBuf::empty(), &mut slots),
+            Ok(Step::R2t { ttag: 0, .. })
+        ));
+        assert!(matches!(
+            on_h2c(&ctrl, 0, 0, false, AlignedBuf::empty(), &mut slots),
+            Err(ExecError::Fatal("empty non-final H2C chunk"))
+        ));
+        assert!(
+            slots[0].is_none(),
+            "pending slot must be cleared on empty non-final chunk"
+        );
+
+        // 4) Out-of-range chunk (offset + len > pending.len) rejected and slot cleared.
+        assert!(matches!(
+            write_cmd(&ctrl, 4, &sqe, AlignedBuf::empty(), &mut slots),
+            Ok(Step::R2t { ttag: 0, .. })
+        ));
+        assert!(matches!(
+            on_h2c(
+                &ctrl,
+                0,
+                0,
+                false,
+                aligned_from_slice(&[0x44; 2048]),
+                &mut slots
+            ),
+            Ok(Step::Idle)
+        ));
+        assert!(matches!(
+            on_h2c(
+                &ctrl,
+                0,
+                2048,
+                true,
+                aligned_from_slice(&[0x55; 4096]),
+                &mut slots
+            ),
+            Err(ExecError::Fatal("H2C out of range"))
+        ));
+        assert!(
+            slots[0].is_none(),
+            "pending slot must be cleared on out-of-range chunk"
+        );
+
+        target.detach_admin(&ctrl);
+        drop(ctrl);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

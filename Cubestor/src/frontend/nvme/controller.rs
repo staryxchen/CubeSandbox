@@ -22,10 +22,16 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::core::{Backend, Session};
+use crate::io_util::should_log_rate_limited;
 use crate::observe;
 
 pub const DISCOVERY_NQN: &str = "nqn.2014-08.org.nvmexpress.discovery";
 pub const NQN_PREFIX: &str = "nqn.2026-11.io.cubestor:";
+pub const DEFAULT_MAX_CONTROLLERS: usize = 256;
+/// Controller IDs exclude `0` and `0xffff`, bounding the 16-bit ID space.
+pub const MAX_CONTROLLERS: usize = u16::MAX as usize - 1;
+pub const DEFAULT_KATO_MS: u32 = 60_000;
+pub const DEFAULT_MAX_KATO_MS: u32 = 600_000;
 const NQN_MAX: usize = 223;
 const SUCCESS: u16 = 0;
 const INVALID_PARAM: u16 = 0x182 | 0x4000;
@@ -34,11 +40,32 @@ const CTRL_BUSY: u16 = 0x181 | 0x4000;
 /// Linux NVMe-oF initiators treat outages as retryable rather than misconfigured.
 const CTRL_BUSY_TRANSIENT: u16 = 0x181;
 
+static CTRL_LIMIT_REJECTED: AtomicU64 = AtomicU64::new(0);
+static KATO_ADJUSTED: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KatoResolution {
+    Accepted(u32),
+    Fallback(u32),
+    Clamped(u32),
+}
+
+impl KatoResolution {
+    fn effective(self) -> u32 {
+        match self {
+            Self::Accepted(v) | Self::Fallback(v) | Self::Clamped(v) => v,
+        }
+    }
+}
+
 pub struct Target {
     backend: Arc<dyn Backend>,
     readonly: bool,
     max_io_queues: u16,
     max_transfer: usize,
+    max_controllers: usize,
+    default_kato_ms: u32,
+    max_kato_ms: u32,
     pub traddr: String,
     pub trsvcid: String,
     next_cntlid: AtomicU16,
@@ -60,6 +87,8 @@ pub struct Controller {
     allowed_io_queues: AtomicU16,
     max_io_queues: u16,
     io_qids: Mutex<HashSet<u16>>,
+    default_kato_ms: u32,
+    max_kato_ms: u32,
     kato_ms: AtomicU32,
     /// `CLOCK_MONOTONIC` milliseconds of the last received command.
     last_active_ms: AtomicU64,
@@ -87,6 +116,7 @@ pub struct ConnectResult {
 }
 
 impl Target {
+    #[cfg(test)]
     pub fn new(
         backend: Arc<dyn Backend>,
         readonly: bool,
@@ -94,11 +124,39 @@ impl Target {
         max_transfer: usize,
         bound: SocketAddr,
     ) -> Arc<Self> {
+        Self::new_with_limits(
+            backend,
+            readonly,
+            max_io_queues,
+            max_transfer,
+            bound,
+            DEFAULT_MAX_CONTROLLERS,
+            DEFAULT_KATO_MS,
+            DEFAULT_MAX_KATO_MS,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_limits(
+        backend: Arc<dyn Backend>,
+        readonly: bool,
+        max_io_queues: u16,
+        max_transfer: usize,
+        bound: SocketAddr,
+        max_controllers: usize,
+        default_kato_ms: u32,
+        max_kato_ms: u32,
+    ) -> Arc<Self> {
+        let default_kato_ms = default_kato_ms.max(1);
+        let max_kato_ms = max_kato_ms.max(default_kato_ms);
         Arc::new(Self {
             backend,
             readonly,
             max_io_queues: max_io_queues.max(1),
             max_transfer,
+            max_controllers: max_controllers.clamp(1, MAX_CONTROLLERS),
+            default_kato_ms,
+            max_kato_ms,
             traddr: bound.ip().to_string(),
             trsvcid: bound.port().to_string(),
             next_cntlid: AtomicU16::new(1),
@@ -166,6 +224,16 @@ impl Target {
                 queue: None,
             };
         }
+        let active = lock(&self.controllers).len();
+        if active >= self.max_controllers {
+            log_controller_limit_rejected(subsys, host, active, self.max_controllers);
+            return ConnectResult {
+                cid,
+                status: CTRL_BUSY,
+                dw0: 0,
+                queue: None,
+            };
+        }
         let discovery = subsys == DISCOVERY_NQN;
         let (export, session, blocks, writable) = if discovery {
             (String::new(), None, 0, false)
@@ -219,6 +287,17 @@ impl Target {
             }
         };
         let mut controllers = lock(&self.controllers);
+        if controllers.len() >= self.max_controllers {
+            let active = controllers.len();
+            drop(controllers);
+            log_controller_limit_rejected(subsys, host, active, self.max_controllers);
+            return ConnectResult {
+                cid,
+                status: CTRL_BUSY,
+                dw0: 0,
+                queue: None,
+            };
+        }
         let Some(cntlid) = alloc_cntlid(&self.next_cntlid, |id| controllers.contains_key(&id))
         else {
             return ConnectResult {
@@ -228,6 +307,9 @@ impl Target {
                 queue: None,
             };
         };
+        let kato_res = normalize_kato(kato, self.default_kato_ms, self.max_kato_ms);
+        let effective_kato = kato_res.effective();
+        log_kato_adjustment(cntlid, "connect", kato, kato_res);
         let controller = Arc::new(Controller {
             cntlid,
             discovery,
@@ -247,7 +329,9 @@ impl Target {
             allowed_io_queues: AtomicU16::new(self.max_io_queues),
             max_io_queues: self.max_io_queues,
             io_qids: Mutex::new(HashSet::new()),
-            kato_ms: AtomicU32::new(kato),
+            default_kato_ms: self.default_kato_ms,
+            max_kato_ms: self.max_kato_ms,
+            kato_ms: AtomicU32::new(effective_kato),
             last_active_ms: AtomicU64::new(mono_ms()),
         });
         controllers.insert(cntlid, Arc::clone(&controller));
@@ -381,9 +465,6 @@ impl Controller {
     }
 
     pub fn note_activity(&self) {
-        if self.kato_ms.load(Ordering::Relaxed) == 0 {
-            return;
-        }
         let now = mono_ms();
         let prev = self.last_active_ms.load(Ordering::Relaxed);
         if now.saturating_sub(prev) >= 100 {
@@ -391,9 +472,8 @@ impl Controller {
         }
     }
 
-    /// `kato == 0` disables the timer. A command received inside the window
-    /// keeps the controller. The scan runs once a second, so expiry can be
-    /// up to one second late.
+    /// A command received inside the window keeps the controller alive. The
+    /// scan runs once a second, so expiry can be up to one second late.
     pub fn kato_expired(&self) -> bool {
         keep_alive_expired(
             self.kato_ms.load(Ordering::Relaxed),
@@ -403,10 +483,11 @@ impl Controller {
     }
 
     pub fn set_kato(&self, kato: u32) {
-        if kato != 0 {
-            self.last_active_ms.store(mono_ms(), Ordering::Relaxed);
-        }
-        self.kato_ms.store(kato, Ordering::Relaxed);
+        let res = normalize_kato(kato, self.default_kato_ms, self.max_kato_ms);
+        let effective = res.effective();
+        log_kato_adjustment(self.cntlid, "set_features", kato, res);
+        self.last_active_ms.store(mono_ms(), Ordering::Relaxed);
+        self.kato_ms.store(effective, Ordering::Relaxed);
     }
 
     pub fn kato(&self) -> u32 {
@@ -430,8 +511,43 @@ fn alloc_cntlid(next: &AtomicU16, used: impl Fn(u16) -> bool) -> Option<u16> {
     None
 }
 
+fn normalize_kato(requested: u32, default_ms: u32, max_ms: u32) -> KatoResolution {
+    let default_ms = default_ms.max(1);
+    let max_ms = max_ms.max(default_ms);
+    if requested == 0 {
+        KatoResolution::Fallback(default_ms)
+    } else if requested > max_ms {
+        KatoResolution::Clamped(max_ms)
+    } else {
+        KatoResolution::Accepted(requested)
+    }
+}
+
+fn log_controller_limit_rejected(subsys: &str, host: &str, active: usize, limit: usize) {
+    let total = CTRL_LIMIT_REJECTED.fetch_add(1, Ordering::Relaxed) + 1;
+    if should_log_rate_limited(total) {
+        observe::warn(format_args!(
+            "nvme controller limit reached ({active}/{limit}), rejecting nqn {subsys} host {host} (rejected_total={total})"
+        ));
+    }
+}
+
+fn log_kato_adjustment(cntlid: u16, source: &str, requested: u32, res: KatoResolution) {
+    let (reason, effective) = match res {
+        KatoResolution::Accepted(_) => return,
+        KatoResolution::Fallback(v) => ("fallback", v),
+        KatoResolution::Clamped(v) => ("clamped", v),
+    };
+    let total = KATO_ADJUSTED.fetch_add(1, Ordering::Relaxed) + 1;
+    if should_log_rate_limited(total) {
+        observe::warn(format_args!(
+            "nvme controller {cntlid} {source} kato {requested}ms {reason} to {effective}ms (adjusted_total={total})"
+        ));
+    }
+}
+
 fn keep_alive_expired(kato_ms: u32, last_ms: u64, now_ms: u64) -> bool {
-    kato_ms != 0 && now_ms.saturating_sub(last_ms) > u64::from(kato_ms)
+    now_ms.saturating_sub(last_ms) > u64::from(kato_ms)
 }
 
 fn mono_ms() -> u64 {
@@ -481,7 +597,7 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::AtomicU16;
 
-    use super::{alloc_cntlid, keep_alive_expired};
+    use super::{alloc_cntlid, keep_alive_expired, normalize_kato, KatoResolution};
 
     #[test]
     fn controller_ids_skip_reserved_and_live_values() {
@@ -500,9 +616,20 @@ mod tests {
     }
 
     #[test]
-    fn keep_alive_zero_never_expires() {
-        assert!(!keep_alive_expired(0, 0, u64::MAX));
-        assert!(!keep_alive_expired(1_000, 500, 1_500));
-        assert!(keep_alive_expired(1_000, 500, 1_501));
+    fn keep_alive_zero_uses_fallback_and_expires() {
+        let fallback = normalize_kato(0, 60_000, 600_000);
+        assert_eq!(fallback, KatoResolution::Fallback(60_000));
+        assert!(!keep_alive_expired(fallback.effective(), 500, 60_500));
+        assert!(keep_alive_expired(fallback.effective(), 500, 60_501));
+
+        let clamped = normalize_kato(900_000, 60_000, 600_000);
+        assert_eq!(clamped, KatoResolution::Clamped(600_000));
+        assert!(!keep_alive_expired(clamped.effective(), 500, 600_500));
+        assert!(keep_alive_expired(clamped.effective(), 500, 600_501));
+
+        let accepted = normalize_kato(1_000, 60_000, 600_000);
+        assert_eq!(accepted, KatoResolution::Accepted(1_000));
+        assert!(!keep_alive_expired(accepted.effective(), 500, 1_500));
+        assert!(keep_alive_expired(accepted.effective(), 500, 1_501));
     }
 }

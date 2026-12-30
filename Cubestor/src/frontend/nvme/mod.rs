@@ -21,7 +21,11 @@ mod pool;
 mod server;
 pub mod wire;
 
-pub use controller::{export_from_nqn, nqn_for_export};
+pub use controller::{
+    export_from_nqn, nqn_for_export, DEFAULT_KATO_MS, DEFAULT_MAX_CONTROLLERS, DEFAULT_MAX_KATO_MS,
+    MAX_CONTROLLERS,
+};
+pub use pool::DEFAULT_H2C_TIMEOUT;
 pub use server::{NvmeConfig, NvmeServer};
 
 #[cfg(test)]

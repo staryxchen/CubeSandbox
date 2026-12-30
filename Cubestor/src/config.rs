@@ -32,7 +32,10 @@ use crate::backend::overlay::{
 use crate::control::{self, ListenAddr};
 use crate::core::{Backend, Error, Frontend, Result};
 use crate::frontend::nbd::{NbdConfig as NbdListenConfig, NbdServer, DEFAULT_CONN_BATCH};
-use crate::frontend::nvme::{NvmeConfig as NvmeListenConfig, NvmeServer};
+use crate::frontend::nvme::{
+    NvmeConfig as NvmeListenConfig, NvmeServer, DEFAULT_H2C_TIMEOUT, DEFAULT_KATO_MS,
+    DEFAULT_MAX_CONTROLLERS, DEFAULT_MAX_KATO_MS, MAX_CONTROLLERS,
+};
 use crate::frontend::ublk::{
     UblkConfig as UblkListenConfig, UblkServer, BIND_DIR as UBLK_BIND_DIR, DEFAULT_UBLK_LISTEN,
     DEFAULT_UBLK_QUEUE_DEPTH,
@@ -111,6 +114,8 @@ pub struct NvmeConfig {
     /// `min(online CPUs, threads)` rather than using this value as a ceiling.
     pub io_queues: u16,
     pub max_io_size: Option<u32>,
+    /// Maximum number of concurrent NVMe controllers accepted by the target.
+    pub max_controllers: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -227,6 +232,7 @@ const FRONTEND_KEYS: &[&str] = &[
     "io-queues",
     "queue-depth",
     "max-io-size",
+    "max-controllers",
     "vol-read-iops",
     "vol-read-bandwidth",
     "vol-write-iops",
@@ -635,6 +641,16 @@ fn apply_flag(
                 "command line",
             )?;
         }
+        "max-controllers" => {
+            let v = take_val(args, i, inline, "--max-controllers")?;
+            insert(
+                sections,
+                "frontend",
+                "max-controllers".into(),
+                v,
+                "command line",
+            )?;
+        }
         "frontend" => {
             let v = take_val(args, i, inline, "--frontend")?;
             insert(sections, "frontend", "type".into(), v, "command line")?;
@@ -871,7 +887,11 @@ fn assemble(
     };
     let frontend = match frontend_type {
         "nbd" => {
-            reject_frontend_keys(&sections.frontend, &["queue-depth", "socket"], "nbd")?;
+            reject_frontend_keys(
+                &sections.frontend,
+                &["queue-depth", "socket", "max-controllers"],
+                "nbd",
+            )?;
             let listen = match sections.frontend.get("listen") {
                 Some(v) => parse_tcp_loopback(v)?,
                 None => parse_tcp_loopback(DEFAULT_NBD_LISTEN)?,
@@ -897,14 +917,27 @@ fn assemble(
             }
             let listen = listen_addr.to_string();
             let io_queues = parse_io_queues(sections.frontend.get("io-queues"))?;
+            let max_controllers = match sections.frontend.get("max-controllers") {
+                Some(v) => {
+                    let n: usize = v
+                        .parse()
+                        .map_err(|_| format!("invalid max-controllers '{v}'"))?;
+                    if !(1..=MAX_CONTROLLERS).contains(&n) {
+                        return Err(format!("max-controllers must be in 1..={MAX_CONTROLLERS}"));
+                    }
+                    n
+                }
+                None => DEFAULT_MAX_CONTROLLERS,
+            };
             FrontendConfig::Nvme(NvmeConfig {
                 listen,
                 io_queues,
                 max_io_size,
+                max_controllers,
             })
         }
         "ublk" => {
-            reject_frontend_keys(&sections.frontend, &["socket"], "ublk")?;
+            reject_frontend_keys(&sections.frontend, &["socket", "max-controllers"], "ublk")?;
             let listen = match sections.frontend.get("listen") {
                 Some(v) => parse_tcp_loopback(v)?,
                 None => parse_tcp_loopback(DEFAULT_UBLK_LISTEN)?,
@@ -1364,6 +1397,10 @@ pub fn start_frontend(
                     readonly: common.readonly,
                     io_queues: nvme.io_queues,
                     max_io_size: nvme.max_io_size,
+                    max_controllers: nvme.max_controllers,
+                    default_kato_ms: DEFAULT_KATO_MS,
+                    max_kato_ms: DEFAULT_MAX_KATO_MS,
+                    h2c_timeout: DEFAULT_H2C_TIMEOUT,
                 },
                 backend,
                 common.accept_queue,
@@ -2521,6 +2558,86 @@ sync-bandwidth = 100M
         assert_eq!(super::load(&args).unwrap().0.common.accept_queue, 256);
         args.push("--accept-queue=2048".to_string());
         assert_eq!(super::load(&args).unwrap().0.common.accept_queue, 2048);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn nvme_max_controllers_defaults_overrides_and_validates() {
+        let base = vec![
+            "cubestord".to_string(),
+            "--frontend".to_string(),
+            "nvme".to_string(),
+            "--backend".to_string(),
+            "local".to_string(),
+            "--dir".to_string(),
+            "/tmp/cubestor".to_string(),
+        ];
+        let (cfg, _) = super::load(&base).unwrap();
+        let super::FrontendConfig::Nvme(nvme) = cfg.frontend else {
+            panic!("expected nvme frontend");
+        };
+        assert_eq!(nvme.max_controllers, super::DEFAULT_MAX_CONTROLLERS);
+
+        let mut custom = base.clone();
+        custom.extend(["--max-controllers".to_string(), "32".to_string()]);
+        let (cfg, _) = super::load(&custom).unwrap();
+        let super::FrontendConfig::Nvme(nvme) = cfg.frontend else {
+            panic!("expected nvme frontend");
+        };
+        assert_eq!(nvme.max_controllers, 32);
+
+        for bad in ["0", "65535", "-1", "abc"] {
+            let mut args = base.clone();
+            args.extend(["--max-controllers".to_string(), bad.to_string()]);
+            assert!(
+                super::load(&args).is_err(),
+                "expected --max-controllers {bad} to fail validation"
+            );
+        }
+
+        // Non-NVMe frontends reject max-controllers.
+        for frontend in ["nbd", "ublk"] {
+            let args = vec![
+                "cubestord".to_string(),
+                "--frontend".to_string(),
+                frontend.to_string(),
+                "--max-controllers".to_string(),
+                "16".to_string(),
+                "--backend".to_string(),
+                "local".to_string(),
+                "--dir".to_string(),
+                "/tmp/cubestor".to_string(),
+            ];
+            assert!(
+                super::load(&args).is_err(),
+                "expected {frontend} frontend to reject max-controllers"
+            );
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "cubestor-nvme-max-controllers-{}.conf",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "[frontend]\ntype = nvme\nmax-controllers = 64\n\n\
+             [backend]\ntype = local\ndir = /tmp/cubestor\n",
+        )
+        .unwrap();
+        let mut args = vec![
+            "cubestord".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ];
+        let super::FrontendConfig::Nvme(nvme) = super::load(&args).unwrap().0.frontend else {
+            panic!("expected nvme frontend");
+        };
+        assert_eq!(nvme.max_controllers, 64);
+        args.push("--max-controllers=128".to_string());
+        let super::FrontendConfig::Nvme(nvme) = super::load(&args).unwrap().0.frontend else {
+            panic!("expected nvme frontend");
+        };
+        assert_eq!(nvme.max_controllers, 128);
         let _ = std::fs::remove_file(path);
     }
 }

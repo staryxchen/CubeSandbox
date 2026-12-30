@@ -226,7 +226,7 @@ fn print_usage() {
          Common: --threads N --conn-batch N --accept-queue N --metrics --perf --metrics-listen ADDR:PORT|off --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
          \x20        --log-level error|warn|info|debug --log-file FILE --stats-file FILE\n\
          \x20        --control PATH|ADDR:PORT --verify-policy off|warn|error|abort|fence\n\
-         Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N] [--max-io-size SIZE]\n\
+         Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N] [--max-io-size SIZE] [--max-controllers N]\n\
          Frontend nbd: --listen ADDR:PORT (default 127.0.0.1:10809) [--io-queues N] [--max-io-size SIZE]\n\
          Frontend ublk: --listen ADDR:PORT (default 127.0.0.1:10810) [--io-queues N] [--queue-depth N] [--max-io-size SIZE]\n\
          \x20        (--io-queues: default 4, 1..=128; sets ublk default nr_hw_queues and cubestorcli attach default via shared config, capped at runtime to min(online CPUs, threads))\n\
