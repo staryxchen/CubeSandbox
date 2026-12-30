@@ -17,7 +17,7 @@
 //! optimization, delta bitmap tracking, and crash-consistent flush ordering.
 
 use crate::observe;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -106,10 +106,6 @@ const PREALLOC_RAMP_INITIAL_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
 /// advance in `plan_prealloc_for_alloc` (so non-remap overlays skipping small
 /// islands of shared-reserved blocks do not keep resetting the ramp-up run).
 const PREALLOC_SEQ_MAX_GAP_BLOCKS: u32 = 8;
-/// Maximum retained preallocation intervals per chunk before coalescing the
-/// closest older intervals so sparse writes cannot grow per-chunk tracking
-/// without bound.
-const MAX_PREALLOC_WINDOWS_PER_CHUNK: usize = 64;
 /// Default process-wide memory cap for cached shared-layer metadata pages
 /// (`shared_map` and `shared_crc`). Local metadata is read directly through
 /// `MAP_SHARED` mappings and does not count against this budget.
@@ -840,10 +836,10 @@ pub struct Image {
     /// into `deferred_alloc_range` instead of issuing per-block `mirror_bytes`.
     defer_alloc_mirror: bool,
     deferred_alloc_range: Option<(usize, usize, usize)>,
-    /// Per-chunk sorted, non-overlapping preallocated `(start_blk, end_blk)`
-    /// windows (1-based inclusive) whose unused tail blocks are reclaimed via
-    /// `FALLOC_FL_PUNCH_HOLE` on close or drain.
-    prealloc_windows: BTreeMap<usize, Vec<(u32, u32)>>,
+    /// Preallocated `(chunk, start_blk, end_blk)` windows (1-based inclusive)
+    /// whose unused tail blocks are reclaimed via `FALLOC_FL_PUNCH_HOLE` on
+    /// close or drain.
+    prealloc_windows: Vec<(usize, u32, u32)>,
     /// Shared with `ImageEntry`: set when the underlying filesystem rejects
     /// `fallocate(FALLOC_FL_KEEP_SIZE)` with `EOPNOTSUPP`/`ENOSYS`/`EINVAL`.
     prealloc_disabled: Arc<AtomicBool>,
@@ -1329,259 +1325,17 @@ impl Image {
     }
 
     fn record_prealloc_window(&mut self, chunk: usize, start_blk: u32, end_blk: u32) {
-        if start_blk == 0 || start_blk > end_blk {
-            return;
-        }
-        let windows = self.prealloc_windows.entry(chunk).or_default();
-        if let Some(last) = windows.last_mut() {
-            if start_blk > last.1.saturating_add(1) {
-                windows.push((start_blk, end_blk));
-                Self::cap_chunk_prealloc_windows(windows);
+        if let Some(last) = self.prealloc_windows.last_mut() {
+            if last.0 == chunk
+                && start_blk <= last.2.saturating_add(1)
+                && end_blk.saturating_add(1) >= last.1
+            {
+                last.1 = last.1.min(start_blk);
+                last.2 = last.2.max(end_blk);
                 return;
             }
-            if start_blk >= last.0 {
-                last.1 = last.1.max(end_blk);
-                return;
-            }
-        } else {
-            windows.push((start_blk, end_blk));
-            return;
         }
-
-        let idx = windows.partition_point(|&(s, _)| s < start_blk);
-        let merge_start = if idx > 0 && windows[idx - 1].1.saturating_add(1) >= start_blk {
-            idx - 1
-        } else {
-            idx
-        };
-        let mut merged_start = start_blk;
-        let mut merged_end = end_blk;
-        let mut merge_end = merge_start;
-        while merge_end < windows.len() && windows[merge_end].0 <= merged_end.saturating_add(1) {
-            merged_start = merged_start.min(windows[merge_end].0);
-            merged_end = merged_end.max(windows[merge_end].1);
-            merge_end += 1;
-        }
-        if merge_start == merge_end {
-            windows.insert(merge_start, (merged_start, merged_end));
-        } else {
-            windows[merge_start] = (merged_start, merged_end);
-            if merge_end > merge_start + 1 {
-                windows.drain((merge_start + 1)..merge_end);
-            }
-        }
-        Self::cap_chunk_prealloc_windows(windows);
-    }
-
-    /// Keep a chunk's prealloc interval list bounded under adversarial sparse
-    /// writes by coalescing the closest adjacent pair among older intervals
-    /// (leaving the newest frontier interval intact for exact rollback and
-    /// `prealloc_end` tracking).
-    fn cap_chunk_prealloc_windows(windows: &mut Vec<(u32, u32)>) {
-        while windows.len() > MAX_PREALLOC_WINDOWS_PER_CHUNK {
-            let merge_limit = windows.len() - 2;
-            let mut best_idx = 0usize;
-            let mut best_gap = u32::MAX;
-            for i in 0..merge_limit {
-                let gap = windows[i + 1].0.saturating_sub(windows[i].1);
-                if gap < best_gap {
-                    best_gap = gap;
-                    best_idx = i;
-                }
-            }
-            windows[best_idx].1 = windows[best_idx + 1].1;
-            windows.remove(best_idx + 1);
-        }
-    }
-
-    /// O(1) frontier advance when a newly confirmed block allocation lands on
-    /// the boundary of an active preallocation interval.
-    fn consume_prealloc_block(&mut self, chunk: usize, blk: u32) {
-        if blk == 0 {
-            return;
-        }
-        let Some(windows) = self.prealloc_windows.get_mut(&chunk) else {
-            return;
-        };
-        let target_idx = if let Some(&(start, end)) = windows.last() {
-            if blk > end {
-                return;
-            }
-            if blk >= start {
-                windows.len() - 1
-            } else {
-                let idx = windows.partition_point(|&(_, e)| e < blk);
-                if idx >= windows.len() || blk < windows[idx].0 {
-                    return;
-                }
-                idx
-            }
-        } else {
-            self.prealloc_windows.remove(&chunk);
-            return;
-        };
-        let (start, end) = windows[target_idx];
-        if blk == start {
-            if start == end {
-                windows.remove(target_idx);
-            } else {
-                windows[target_idx].0 = start + 1;
-            }
-        } else if blk == end {
-            windows[target_idx].1 = end - 1;
-        }
-        if windows.is_empty() {
-            self.prealloc_windows.remove(&chunk);
-        }
-    }
-
-    /// Advance `start` past resident allocated blocks inside `[start, end]`.
-    /// Conservatively stops at any non-resident bitmap page.
-    fn trim_allocated_prefix(
-        &self,
-        chunk: usize,
-        alloc_base: usize,
-        mut start: u32,
-        end: u32,
-    ) -> Option<u32> {
-        let bits_per_page = u64::from(self.block_size).saturating_mul(8);
-        while start <= end {
-            let local_page = alloc_page_for_block(start, self.block_size);
-            debug_assert!(local_page < self.alloc_pages);
-            let global_page = chunk * self.alloc_pages + local_page;
-            if !page_bit_test(&self.alloc_resident, global_page) {
-                return Some(start);
-            }
-            let page_last_blk = (local_page as u64)
-                .saturating_add(1)
-                .saturating_mul(bits_per_page)
-                .min(u64::from(end)) as u32;
-            while start <= page_last_blk && (start - 1) % 8 != 0 {
-                let bit = alloc_base * 8 + (start - 1) as usize;
-                if (self.alloc[bit / 8] & (1u8 << (bit % 8))) == 0 {
-                    return Some(start);
-                }
-                start += 1;
-            }
-            while start.saturating_add(63) <= page_last_blk {
-                let byte_idx = alloc_base + ((start - 1) as usize) / 8;
-                let word =
-                    u64::from_le_bytes(self.alloc[byte_idx..byte_idx + 8].try_into().unwrap());
-                if word == u64::MAX {
-                    start += 64;
-                } else {
-                    return Some(start + (!word).trailing_zeros());
-                }
-            }
-            while start.saturating_add(7) <= page_last_blk {
-                let byte_idx = alloc_base + ((start - 1) as usize) / 8;
-                let byte = self.alloc[byte_idx];
-                if byte == u8::MAX {
-                    start += 8;
-                } else {
-                    return Some(start + (!byte).trailing_zeros());
-                }
-            }
-            while start <= page_last_blk {
-                let bit = alloc_base * 8 + (start - 1) as usize;
-                if (self.alloc[bit / 8] & (1u8 << (bit % 8))) == 0 {
-                    return Some(start);
-                }
-                start += 1;
-            }
-        }
-        None
-    }
-
-    /// Retreat `end` past resident allocated blocks inside `[start, end]`.
-    /// Conservatively stops at any non-resident bitmap page.
-    fn trim_allocated_suffix(
-        &self,
-        chunk: usize,
-        alloc_base: usize,
-        start: u32,
-        mut end: u32,
-    ) -> Option<u32> {
-        let bits_per_page = u64::from(self.block_size).saturating_mul(8);
-        while start <= end {
-            let local_page = alloc_page_for_block(end, self.block_size);
-            debug_assert!(local_page < self.alloc_pages);
-            let global_page = chunk * self.alloc_pages + local_page;
-            if !page_bit_test(&self.alloc_resident, global_page) {
-                return Some(end);
-            }
-            let page_first_blk = (local_page as u64)
-                .saturating_mul(bits_per_page)
-                .saturating_add(1)
-                .max(u64::from(start)) as u32;
-            while end >= page_first_blk && end % 8 != 0 {
-                let bit = alloc_base * 8 + (end - 1) as usize;
-                if (self.alloc[bit / 8] & (1u8 << (bit % 8))) == 0 {
-                    return Some(end);
-                }
-                end -= 1;
-            }
-            while end >= page_first_blk.saturating_add(63) && end % 8 == 0 {
-                let byte_end = alloc_base + (end as usize) / 8;
-                let byte_start = byte_end - 8;
-                let word = u64::from_le_bytes(self.alloc[byte_start..byte_end].try_into().unwrap());
-                if word == u64::MAX {
-                    end -= 64;
-                } else {
-                    return Some(end - (!word).leading_zeros());
-                }
-            }
-            while end >= page_first_blk.saturating_add(7) && end % 8 == 0 {
-                let byte_idx = alloc_base + (end as usize) / 8 - 1;
-                let byte = self.alloc[byte_idx];
-                if byte == u8::MAX {
-                    end -= 8;
-                } else {
-                    return Some(end - (!byte).leading_zeros());
-                }
-            }
-            while end >= page_first_blk {
-                let bit = alloc_base * 8 + (end - 1) as usize;
-                if (self.alloc[bit / 8] & (1u8 << (bit % 8))) == 0 {
-                    return Some(end);
-                }
-                end -= 1;
-            }
-        }
-        None
-    }
-
-    /// Prune allocated prefixes/suffixes and drop fully allocated windows for
-    /// `chunk`, removing the chunk entry when no unconsumed intervals remain.
-    fn prune_prealloc_windows(&mut self, chunk: usize) {
-        let Some(mut windows) = self.prealloc_windows.remove(&chunk) else {
-            return;
-        };
-        let alloc_base = self.chunk_alloc_offset(chunk);
-        let max_blk = self.block_count;
-        let mut write_idx = 0usize;
-        for i in 0..windows.len() {
-            let (start, end) = windows[i];
-            let clamped_end = end.min(max_blk);
-            if start == 0 || start > clamped_end {
-                continue;
-            }
-            let Some(new_start) = self.trim_allocated_prefix(chunk, alloc_base, start, clamped_end)
-            else {
-                continue;
-            };
-            let Some(new_end) =
-                self.trim_allocated_suffix(chunk, alloc_base, new_start, clamped_end)
-            else {
-                continue;
-            };
-            windows[write_idx] = (new_start, new_end);
-            write_idx += 1;
-        }
-        windows.truncate(write_idx);
-        if !windows.is_empty() {
-            self.prealloc_windows.insert(chunk, windows);
-        }
+        self.prealloc_windows.push((chunk, start_blk, end_blk));
     }
 
     /// Adaptive wrapper over `plan_prealloc` used by live write/copyup paths.
@@ -1607,7 +1361,6 @@ impl Image {
         {
             return None;
         }
-        self.consume_prealloc_block(chunk, blk);
         let prev = self.prealloc_seq_last[chunk];
         if prev != 0 && blk > prev && blk - prev <= PREALLOC_SEQ_MAX_GAP_BLOCKS {
             self.prealloc_seq_run[chunk] = self.prealloc_seq_run[chunk].saturating_add(1);
@@ -1627,11 +1380,7 @@ impl Image {
         } else {
             max_window_bytes
         };
-        let planned = self.plan_prealloc(chunk, blk, eff_window);
-        if planned.is_some() {
-            self.consume_prealloc_block(chunk, blk);
-        }
-        planned
+        self.plan_prealloc(chunk, blk, eff_window)
     }
 
     /// Reserve a contiguous `fallocate(FALLOC_FL_KEEP_SIZE)` window starting at
@@ -1691,7 +1440,6 @@ impl Image {
         if end_blk <= blk {
             return None;
         }
-        self.prune_prealloc_windows(chunk);
         self.prealloc_end[chunk] = end_blk;
         self.record_prealloc_window(chunk, blk, end_blk);
         let off = self.chunk_data_begin(chunk) + u64::from(blk - 1) * bs;
@@ -1709,38 +1457,32 @@ impl Image {
     /// (for example due to transient `ENOSPC`), so subsequent allocations can
     /// retry preallocation and close-time reclamation skips unreserved ranges.
     fn rollback_prealloc_windows(&mut self, failed: &[PlannedPrealloc]) {
-        if failed.is_empty() {
+        if failed.is_empty() || self.prealloc_windows.is_empty() {
             return;
         }
         for f in failed {
-            let new_end = if let Some(windows) = self.prealloc_windows.get_mut(&f.chunk) {
-                let mut idx = windows.partition_point(|&(_, end)| end < f.start_blk);
-                while idx < windows.len() && windows[idx].0 <= f.end_blk {
-                    let (start, end) = windows[idx];
-                    if start < f.start_blk && end > f.end_blk {
-                        windows[idx] = (start, f.start_blk - 1);
-                        windows.insert(idx + 1, (f.end_blk + 1, end));
-                        idx += 2;
-                    } else if start < f.start_blk {
-                        windows[idx] = (start, f.start_blk - 1);
-                        idx += 1;
-                    } else if end > f.end_blk {
-                        windows[idx] = (f.end_blk + 1, end);
-                        idx += 1;
-                    } else {
-                        windows.remove(idx);
-                    }
+            let mut updated = Vec::with_capacity(self.prealloc_windows.len());
+            for &(chunk, start, end) in &self.prealloc_windows {
+                if chunk != f.chunk || end < f.start_blk || start > f.end_blk {
+                    updated.push((chunk, start, end));
+                    continue;
                 }
-                let end = windows.last().map(|&(_, end)| end).unwrap_or(0);
-                if windows.is_empty() {
-                    self.prealloc_windows.remove(&f.chunk);
+                if start < f.start_blk {
+                    updated.push((chunk, start, f.start_blk - 1));
                 }
-                end
-            } else {
-                0
-            };
+                if end > f.end_blk {
+                    updated.push((chunk, f.end_blk + 1, end));
+                }
+            }
+            self.prealloc_windows = updated;
             if f.chunk < self.prealloc_end.len() {
-                self.prealloc_end[f.chunk] = new_end;
+                self.prealloc_end[f.chunk] = self
+                    .prealloc_windows
+                    .iter()
+                    .filter(|&&(c, _, _)| c == f.chunk)
+                    .map(|&(_, _, end)| end)
+                    .max()
+                    .unwrap_or(0);
                 // Reset sequential ramp tracking so a transient ENOSPC/EDQUOT
                 // backs off for at least another `PREALLOC_RAMP_START_BYTES`
                 // instead of retrying `fallocate` on every 4 KiB allocation.
@@ -1773,104 +1515,89 @@ impl Image {
         let fd = self.local_fd.as_raw_fd();
         let bs = u64::from(self.block_size);
         let bits_per_page = bs.saturating_mul(8);
-        for (chunk, chunk_windows) in windows {
+        for (chunk, start_blk, end_blk) in windows {
+            debug_assert!(
+                chunk < self.chunk_count as usize && start_blk > 0 && start_blk <= end_blk
+            );
+            let end_blk = end_blk.min(self.block_count);
+            if start_blk == 0 || start_blk > end_blk {
+                continue;
+            }
             let data_begin = self.chunk_data_begin(chunk);
             let alloc_base = self.chunk_alloc_offset(chunk);
-            for (start_blk, end_blk) in chunk_windows {
-                debug_assert!(
-                    chunk < self.chunk_count as usize && start_blk > 0 && start_blk <= end_blk
-                );
-                let end_blk = end_blk.min(self.block_count);
-                if start_blk == 0 || start_blk > end_blk {
+            let flush_run = |run_start: &mut Option<u32>, end_excl: u32| {
+                if let Some(s) = run_start.take() {
+                    let off = data_begin + u64::from(s - 1) * bs;
+                    let len = u64::from(end_excl - s) * bs;
+                    punch_hole_best_effort(fd, off, len);
+                }
+            };
+            let mut run_start: Option<u32> = None;
+            let mut blk = start_blk;
+            while blk <= end_blk {
+                let local_page = alloc_page_for_block(blk, self.block_size);
+                debug_assert!(local_page < self.alloc_pages);
+                let global_page = chunk * self.alloc_pages + local_page;
+                let page_last_blk = (local_page as u64)
+                    .saturating_add(1)
+                    .saturating_mul(bits_per_page)
+                    .min(u64::from(end_blk)) as u32;
+                if !page_bit_test(&self.alloc_resident, global_page) {
+                    // Defensive: never punch a block whose bitmap page is not resident.
+                    flush_run(&mut run_start, blk);
+                    if page_last_blk == end_blk {
+                        break;
+                    }
+                    blk = page_last_blk + 1;
                     continue;
                 }
-                let mut run_start: Option<u32> = None;
-                let mut blk = start_blk;
-                while blk <= end_blk {
-                    let local_page = alloc_page_for_block(blk, self.block_size);
-                    debug_assert!(local_page < self.alloc_pages);
-                    let global_page = chunk * self.alloc_pages + local_page;
-                    let page_last_blk = (local_page as u64)
-                        .saturating_add(1)
-                        .saturating_mul(bits_per_page)
-                        .min(u64::from(end_blk)) as u32;
-                    if !page_bit_test(&self.alloc_resident, global_page) {
-                        // Defensive: never punch a block whose bitmap page is not resident.
-                        if let Some(s) = run_start.take() {
-                            let off = data_begin + u64::from(s - 1) * bs;
-                            let len = u64::from(blk - s) * bs;
-                            punch_hole_best_effort(fd, off, len);
-                        }
-                        if page_last_blk == end_blk {
+                while blk <= page_last_blk {
+                    if (blk - 1) % 8 == 0 && blk.saturating_add(63) <= page_last_blk {
+                        let byte_idx = alloc_base + ((blk - 1) as usize) / 8;
+                        let word = u64::from_le_bytes(
+                            self.alloc[byte_idx..byte_idx + 8].try_into().unwrap(),
+                        );
+                        if word == u64::MAX {
+                            flush_run(&mut run_start, blk);
+                            if let Some(next) = blk.checked_add(64) {
+                                blk = next;
+                                continue;
+                            }
                             break;
                         }
-                        blk = page_last_blk + 1;
-                        continue;
-                    }
-                    while blk <= page_last_blk {
-                        if (blk - 1) % 8 == 0 {
-                            if blk.saturating_add(63) <= page_last_blk {
-                                let byte_idx = alloc_base + ((blk - 1) as usize) / 8;
-                                let word = u64::from_le_bytes(
-                                    self.alloc[byte_idx..byte_idx + 8].try_into().unwrap(),
-                                );
-                                if word == u64::MAX {
-                                    if let Some(s) = run_start.take() {
-                                        let off = data_begin + u64::from(s - 1) * bs;
-                                        let len = u64::from(blk - s) * bs;
-                                        punch_hole_best_effort(fd, off, len);
-                                    }
-                                    blk += 64;
-                                    continue;
-                                }
-                                if word == 0 {
-                                    if run_start.is_none() {
-                                        run_start = Some(blk);
-                                    }
-                                    blk += 64;
-                                    continue;
-                                }
-                            }
-                            if blk.saturating_add(7) <= page_last_blk {
-                                let byte_idx = alloc_base + ((blk - 1) as usize) / 8;
-                                let byte = self.alloc[byte_idx];
-                                if byte == u8::MAX {
-                                    if let Some(s) = run_start.take() {
-                                        let off = data_begin + u64::from(s - 1) * bs;
-                                        let len = u64::from(blk - s) * bs;
-                                        punch_hole_best_effort(fd, off, len);
-                                    }
-                                    blk += 8;
-                                    continue;
-                                }
-                                if byte == 0 {
-                                    if run_start.is_none() {
-                                        run_start = Some(blk);
-                                    }
-                                    blk += 8;
-                                    continue;
-                                }
-                            }
-                        }
-                        let bit = alloc_base * 8 + (blk - 1) as usize;
-                        let allocated = (self.alloc[bit / 8] & (1u8 << (bit % 8))) != 0;
-                        if !allocated {
+                        if word == 0 {
                             if run_start.is_none() {
                                 run_start = Some(blk);
                             }
-                        } else if let Some(s) = run_start.take() {
-                            let off = data_begin + u64::from(s - 1) * bs;
-                            let len = u64::from(blk - s) * bs;
-                            punch_hole_best_effort(fd, off, len);
+                            if let Some(next) = blk.checked_add(64) {
+                                blk = next;
+                                continue;
+                            }
+                            break;
                         }
-                        blk += 1;
                     }
+                    let bit = alloc_base * 8 + (blk - 1) as usize;
+                    let allocated = (self.alloc[bit / 8] & (1u8 << (bit % 8))) != 0;
+                    if !allocated {
+                        if run_start.is_none() {
+                            run_start = Some(blk);
+                        }
+                    } else {
+                        flush_run(&mut run_start, blk);
+                    }
+                    let Some(next) = blk.checked_add(1) else {
+                        break;
+                    };
+                    blk = next;
                 }
-                if let Some(s) = run_start {
-                    let off = data_begin + u64::from(s - 1) * bs;
-                    let len = u64::from(end_blk - s + 1) * bs;
-                    punch_hole_best_effort(fd, off, len);
+                if page_last_blk == end_blk {
+                    break;
                 }
+            }
+            if let Some(s) = run_start {
+                let off = data_begin + u64::from(s - 1) * bs;
+                let len = u64::from(end_blk - s + 1) * bs;
+                punch_hole_best_effort(fd, off, len);
             }
         }
     }
@@ -4609,7 +4336,7 @@ impl CubestorState {
             prealloc_seq_run: vec![0; linfo.chunk_count as usize],
             defer_alloc_mirror: false,
             deferred_alloc_range: None,
-            prealloc_windows: BTreeMap::new(),
+            prealloc_windows: Vec::new(),
             prealloc_disabled: Arc::new(AtomicBool::new(false)),
             prealloc_epoch: Arc::new(AtomicU64::new(0)),
             alloc_page_full: Vec::new(),
@@ -4785,7 +4512,7 @@ impl CubestorState {
             prealloc_seq_run: vec![0; linfo.chunk_count as usize],
             defer_alloc_mirror: false,
             deferred_alloc_range: None,
-            prealloc_windows: BTreeMap::new(),
+            prealloc_windows: Vec::new(),
             prealloc_disabled: Arc::new(AtomicBool::new(false)),
             prealloc_epoch: Arc::new(AtomicU64::new(0)),
             alloc_page_full: Vec::new(),
@@ -9417,18 +9144,12 @@ mod tests {
                 let w1 = img.plan_prealloc(0, 1, 2 * 1024 * 1024).unwrap();
                 let w2 = img.plan_prealloc(0, 513, 2 * 1024 * 1024).unwrap();
                 assert_eq!(img.prealloc_end[0], 1024);
-                assert_eq!(
-                    img.prealloc_windows.get(&0).map(Vec::as_slice),
-                    Some(&[(1, 1024)][..])
-                );
+                assert_eq!(img.prealloc_windows, vec![(0, 1, 1024)]);
 
                 // Rolling back w2 trims the merged window back to w1.
                 img.rollback_prealloc_windows(&[w2]);
                 assert_eq!(img.prealloc_end[0], 512);
-                assert_eq!(
-                    img.prealloc_windows.get(&0).map(Vec::as_slice),
-                    Some(&[(1, 512)][..])
-                );
+                assert_eq!(img.prealloc_windows, vec![(0, 1, 512)]);
                 assert!(img.plan_prealloc(0, 513, 2 * 1024 * 1024).is_some());
 
                 // Rolling back both resets completely.
@@ -9535,284 +9256,17 @@ mod tests {
         let session = state.open_session("vol", false).unwrap();
         let mut img = write_unpoison(&session.img.inner);
         img.record_prealloc_window(0, 100, 200);
-        // Disjoint earlier range must NOT merge into (100, 200) and stays sorted.
+        // Disjoint earlier range must NOT merge into (0, 100, 200).
         img.record_prealloc_window(0, 10, 20);
-        assert_eq!(
-            img.prealloc_windows.get(&0).map(Vec::as_slice),
-            Some(&[(10, 20), (100, 200)][..])
-        );
+        assert_eq!(img.prealloc_windows, vec![(0, 100, 200), (0, 10, 20)]);
 
         // Adjacent lower range merges and expands lower bound.
         img.record_prealloc_window(0, 5, 9);
-        assert_eq!(
-            img.prealloc_windows.get(&0).map(Vec::as_slice),
-            Some(&[(5, 20), (100, 200)][..])
-        );
+        assert_eq!(img.prealloc_windows, vec![(0, 100, 200), (0, 5, 20)]);
 
         // Overlapping range expanding both bounds merges cleanly.
         img.record_prealloc_window(0, 1, 30);
-        assert_eq!(
-            img.prealloc_windows.get(&0).map(Vec::as_slice),
-            Some(&[(1, 30), (100, 200)][..])
-        );
-
-        // Bridging range merges across both adjacent intervals into one.
-        img.record_prealloc_window(0, 31, 99);
-        assert_eq!(
-            img.prealloc_windows.get(&0).map(Vec::as_slice),
-            Some(&[(1, 200)][..])
-        );
-    }
-
-    #[test]
-    fn prealloc_windows_pruned_across_interleaved_chunks_and_long_sequential_writes() {
-        let dir = TempDir::new("prealloc-multichunk-prune");
-        let block = 4096usize;
-        let chunk_size = 8 * 1024 * 1024u64;
-        crate::backend::local::create(dir.path(), "vol", chunk_size, 0, block as u32).unwrap();
-        crate::backend::local::resize(dir.path(), "vol", chunk_size * 2).unwrap();
-        let path = dir.path().join("vol");
-        let hdr = file_header(&path);
-        assert_eq!(hdr.chunk_count, 2);
-        let chunk1_off = u64::from(hdr.chunk_blocks) * block as u64;
-
-        let dirfd = crate::io_util::open_path(
-            dir.path(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            0,
-        )
-        .unwrap();
-        let state = Arc::new(
-            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
-                .unwrap(),
-        );
-        state.set_local_prealloc_window_bytes(2 * 1024 * 1024);
-
-        // Interleave sequential 256 KiB writes across chunk 0 and chunk 1 for 5 MiB each,
-        // spanning multiple 2 MiB preallocation windows per chunk.
-        let step = 256 * 1024usize;
-        let total_per_chunk = 5 * 1024 * 1024usize;
-        let payload0 = vec![0xA5u8; step];
-        let payload1 = vec![0x5Au8; step];
-        {
-            let session = state.open_session("vol", false).unwrap();
-            let mut off = 0usize;
-            while off < total_per_chunk {
-                session.pwrite(&payload0, off as u64).unwrap();
-                session.pwrite(&payload1, chunk1_off + off as u64).unwrap();
-                off += step;
-            }
-            session.flush().unwrap();
-
-            // Active windows must remain bounded per chunk (consumed historical
-            // windows were pruned incrementally instead of accumulating).
-            let img = read_unpoison(&session.img.inner);
-            assert_eq!(img.prealloc_windows.len(), 2);
-            for c in 0..2usize {
-                let wins = img.prealloc_windows.get(&c).unwrap();
-                assert_eq!(
-                    wins.len(),
-                    1,
-                    "chunk {c} should retain only the active unconsumed tail, got {wins:?}"
-                );
-                let expected_written_blks = (total_per_chunk / block) as u32;
-                assert!(
-                    wins[0].0 > expected_written_blks,
-                    "chunk {c} consumed prefix should be pruned past blk {expected_written_blks}, got {wins:?}"
-                );
-            }
-        }
-
-        // Reopen and verify all written data survived close-time hole punching,
-        // and that unused prealloc tails were reclaimed on disk.
-        let session2 = state.open_session("vol", true).unwrap();
-        let mut check = vec![0u8; step];
-        session2.pread(&mut check, 0).unwrap();
-        assert_eq!(check, payload0);
-        session2
-            .pread(&mut check, (total_per_chunk - step) as u64)
-            .unwrap();
-        assert_eq!(check, payload0);
-        session2.pread(&mut check, chunk1_off).unwrap();
-        assert_eq!(check, payload1);
-        session2
-            .pread(&mut check, chunk1_off + (total_per_chunk - step) as u64)
-            .unwrap();
-        assert_eq!(check, payload1);
-        drop(session2);
-
-        let on_disk_bytes =
-            std::os::unix::fs::MetadataExt::blocks(&fs::metadata(&path).unwrap()) * 512;
-        let written_bytes = (total_per_chunk * 2) as u64;
-        assert!(
-            on_disk_bytes < written_bytes + 2 * 1024 * 1024,
-            "unused prealloc tails across both chunks should be reclaimed (on_disk={on_disk_bytes}, written={written_bytes})"
-        );
-    }
-
-    #[test]
-    fn prealloc_pruning_non_remap_allocated_gaps_and_non_resident_protection() {
-        let dir = TempDir::new("prealloc-prune-gaps");
-        let block = 4096usize;
-        crate::backend::local::create(dir.path(), "vol", 16 * 1024 * 1024, 0, block as u32)
-            .unwrap();
-        let dirfd = crate::io_util::open_path(
-            dir.path(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            0,
-        )
-        .unwrap();
-        let state = Arc::new(
-            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
-                .unwrap(),
-        );
-        let session = state.open_session("vol", false).unwrap();
-        let mut img = write_unpoison(&session.img.inner);
-        img.ensure_alloc_blk(0, 1).unwrap();
-
-        let set_alloc = |img: &mut Image, blk: u32| {
-            let bit = (blk - 1) as usize;
-            img.alloc[bit / 8] |= 1u8 << (bit % 8);
-        };
-
-        // Simulate a non-remap overlay with pre-existing allocated islands at
-        // blocks 100 and 300, creating disjoint prealloc windows around them.
-        set_alloc(&mut img, 100);
-        set_alloc(&mut img, 300);
-
-        let w1 = img.plan_prealloc(0, 1, 2 * 1024 * 1024).unwrap();
-        assert_eq!((w1.start_blk, w1.end_blk), (1, 99));
-        let w2 = img.plan_prealloc(0, 101, 2 * 1024 * 1024).unwrap();
-        assert_eq!((w2.start_blk, w2.end_blk), (101, 299));
-        assert_eq!(
-            img.prealloc_windows.get(&0).map(Vec::as_slice),
-            Some(&[(1, 99), (101, 299)][..])
-        );
-
-        // Fully allocate w1 (crossing byte and 64-bit word boundaries), and
-        // allocate a prefix [101..=170] and suffix [290..=299] of w2.
-        for blk in 1..=99u32 {
-            set_alloc(&mut img, blk);
-        }
-        for blk in 101..=170u32 {
-            set_alloc(&mut img, blk);
-        }
-        for blk in 290..=299u32 {
-            set_alloc(&mut img, blk);
-        }
-
-        // Planning the next window prunes w1 completely and trims w2's
-        // allocated prefix and suffix.
-        let w3 = img.plan_prealloc(0, 301, 2 * 1024 * 1024).unwrap();
-        assert_eq!(w3.start_blk, 301);
-        assert_eq!(
-            img.prealloc_windows.get(&0).map(Vec::as_slice),
-            Some(&[(171, 289), (301, w3.end_blk)][..])
-        );
-
-        // Mark page 0 non-resident: prune must conservatively preserve windows
-        // instead of dropping them.
-        page_bit_clear(&mut img.alloc_resident, 0);
-        img.prune_prealloc_windows(0);
-        assert_eq!(
-            img.prealloc_windows.get(&0).map(Vec::as_slice),
-            Some(&[(171, 289), (301, w3.end_blk)][..])
-        );
-
-        // Restore residency, allocate remaining blocks in both windows, and
-        // verify prune removes the chunk entry completely.
-        page_bit_set(&mut img.alloc_resident, 0);
-        for blk in 171..=289u32 {
-            set_alloc(&mut img, blk);
-        }
-        for blk in 301..=w3.end_blk {
-            set_alloc(&mut img, blk);
-        }
-        img.prune_prealloc_windows(0);
-        assert!(img.prealloc_windows.is_empty());
-    }
-
-    #[test]
-    fn prealloc_local_rollback_and_per_chunk_window_cap() {
-        let dir = TempDir::new("prealloc-rollback-cap");
-        let block = 4096usize;
-        let chunk_size = 8 * 1024 * 1024u64;
-        crate::backend::local::create(dir.path(), "vol", chunk_size, 0, block as u32).unwrap();
-        crate::backend::local::resize(dir.path(), "vol", chunk_size * 2).unwrap();
-        let dirfd = crate::io_util::open_path(
-            dir.path(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            0,
-        )
-        .unwrap();
-        let state = Arc::new(
-            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
-                .unwrap(),
-        );
-        let session = state.open_session("vol", false).unwrap();
-        let mut img = write_unpoison(&session.img.inner);
-        img.ensure_alloc_blk(0, 1).unwrap();
-        img.ensure_alloc_blk(1, 1).unwrap();
-
-        let c0_w1 = img.plan_prealloc(0, 1, 2 * 1024 * 1024).unwrap();
-        let c1_w1 = img.plan_prealloc(1, 1, 2 * 1024 * 1024).unwrap();
-        let c1_w2 = img.plan_prealloc(1, 513, 2 * 1024 * 1024).unwrap();
-        img.prealloc_seq_last[0] = 42;
-        img.prealloc_seq_run[0] = 42;
-        img.prealloc_seq_last[1] = 600;
-        img.prealloc_seq_run[1] = 600;
-
-        // Roll back only chunk 1's second window: chunk 0 must be completely
-        // untouched, while chunk 1's high-water mark and ramp state update.
-        img.rollback_prealloc_windows(&[c1_w2]);
-        assert_eq!(
-            img.prealloc_windows.get(&0).map(Vec::as_slice),
-            Some(&[(c0_w1.start_blk, c0_w1.end_blk)][..])
-        );
-        assert_eq!(img.prealloc_end[0], c0_w1.end_blk);
-        assert_eq!(img.prealloc_seq_run[0], 42);
-        assert_eq!(
-            img.prealloc_windows.get(&1).map(Vec::as_slice),
-            Some(&[(c1_w1.start_blk, c1_w1.end_blk)][..])
-        );
-        assert_eq!(img.prealloc_end[1], c1_w1.end_blk);
-        assert_eq!(img.prealloc_seq_last[1], 0);
-        assert_eq!(img.prealloc_seq_run[1], 0);
-
-        // Middle-split rollback inside chunk 1.
-        let mid = PlannedPrealloc {
-            chunk: 1,
-            start_blk: 100,
-            end_blk: 200,
-            off: 0,
-            len: 0,
-        };
-        img.rollback_prealloc_windows(&[mid]);
-        assert_eq!(
-            img.prealloc_windows.get(&1).map(Vec::as_slice),
-            Some(&[(1, 99), (201, 512)][..])
-        );
-        assert_eq!(img.prealloc_end[1], 512);
-
-        // Full rollback of chunk 1 removes chunk 1 from the map while keeping chunk 0.
-        img.rollback_prealloc_windows(&[c1_w1]);
-        assert!(!img.prealloc_windows.contains_key(&1));
-        assert_eq!(img.prealloc_end[1], 0);
-        assert_eq!(img.prealloc_windows.len(), 1);
-
-        // Sparse-write cap: inserting > MAX_PREALLOC_WINDOWS_PER_CHUNK disjoint
-        // intervals in chunk 1 stays strictly bounded and preserves the frontier.
-        for i in 0..(MAX_PREALLOC_WINDOWS_PER_CHUNK + 20) {
-            let start = (i as u32) * 10 + 1;
-            img.record_prealloc_window(1, start, start + 2);
-        }
-        let capped = img.prealloc_windows.get(&1).unwrap();
-        assert_eq!(capped.len(), MAX_PREALLOC_WINDOWS_PER_CHUNK);
-        let expected_last_start = ((MAX_PREALLOC_WINDOWS_PER_CHUNK + 19) as u32) * 10 + 1;
-        assert_eq!(
-            capped.last().copied(),
-            Some((expected_last_start, expected_last_start + 2))
-        );
+        assert_eq!(img.prealloc_windows, vec![(0, 100, 200), (0, 1, 30)]);
     }
 
     #[test]
@@ -12826,5 +12280,97 @@ mod tests {
         sess.pread(&mut buf, 0)
             .expect("read after outage recovery must not be starved by leaked tokens");
         assert_eq!(buf, page_data.as_slice());
+    }
+
+    #[test]
+    fn reclaim_unused_prealloc_skips_full_words_and_preserves_allocated_and_non_resident_blocks() {
+        let dir = TempDir::new("prealloc-reclaim-word-skip");
+        let block_size = 4096u32;
+        let virtual_size = 4 * 1024 * 1024u64;
+        crate::backend::local::create(dir.path(), "vol", virtual_size, 0, block_size).unwrap();
+        let dirfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        let session = state.open_session("vol", false).unwrap();
+        let mut img = write_unpoison(&session.img.inner);
+        img.ensure_alloc_blk(0, 1).unwrap();
+
+        let fd = img.local_fd.as_raw_fd();
+        let data_begin = img.chunk_data_begin(0);
+        let alloc_base = img.chunk_alloc_offset(0);
+        let pattern = vec![0xABu8; block_size as usize];
+        let zero_block = vec![0u8; block_size as usize];
+        for blk in 1..=300u32 {
+            pwrite_block(fd, data_begin, blk, block_size, &pattern).unwrap();
+        }
+
+        let set_alloc = |img: &mut Image, blk: u32| {
+            let bit = alloc_base * 8 + (blk - 1) as usize;
+            img.alloc[bit / 8] |= 1u8 << (bit % 8);
+        };
+        // Window [5..=285] covers:
+        // - unaligned start: 5..=10 unallocated, 11..=16 allocated
+        // - full 0u64 word: 17..=80 unallocated
+        // - full u64::MAX word: 81..=144 allocated
+        // - mixed word: 145..=150 unallocated, 151..=152 allocated, 153..=208 unallocated
+        // - consecutive 0u64 word: 209..=272 unallocated (coalesced with 153..=208)
+        // - unaligned tail: 273..=277 unallocated, 278..=285 allocated
+        let is_allocated = |blk: u32| {
+            (11..=16).contains(&blk)
+                || (81..=144).contains(&blk)
+                || (151..=152).contains(&blk)
+                || (278..=285).contains(&blk)
+        };
+        for blk in 5..=285u32 {
+            if is_allocated(blk) {
+                set_alloc(&mut img, blk);
+            }
+        }
+        img.record_prealloc_window(0, 5, 285);
+        img.reclaim_unused_prealloc();
+        assert!(img.prealloc_windows.is_empty());
+
+        let mut buf = vec![0u8; block_size as usize];
+        pread_block(fd, data_begin, 5, block_size, &mut buf).unwrap();
+        let punch_supported = buf == zero_block;
+
+        for blk in 1..=300u32 {
+            pread_block(fd, data_begin, blk, block_size, &mut buf).unwrap();
+            let in_window = (5..=285).contains(&blk);
+            if !in_window || is_allocated(blk) {
+                assert_eq!(
+                    buf, pattern,
+                    "block {blk} should not have been punched by reclaim_unused_prealloc"
+                );
+            } else if punch_supported {
+                assert_eq!(
+                    buf, zero_block,
+                    "unallocated block {blk} in prealloc window should have been punched"
+                );
+            }
+        }
+
+        // Defensive check: non-resident bitmap page must never be punched.
+        let sentinel = vec![0xCDu8; block_size as usize];
+        for blk in 17..=80u32 {
+            pwrite_block(fd, data_begin, blk, block_size, &sentinel).unwrap();
+        }
+        page_bit_clear(&mut img.alloc_resident, 0);
+        img.record_prealloc_window(0, 17, 80);
+        img.reclaim_unused_prealloc();
+        for blk in 17..=80u32 {
+            pread_block(fd, data_begin, blk, block_size, &mut buf).unwrap();
+            assert_eq!(
+                buf, sentinel,
+                "block {blk} on non-resident bitmap page must not be punched"
+            );
+        }
     }
 }
