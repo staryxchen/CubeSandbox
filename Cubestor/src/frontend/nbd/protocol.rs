@@ -874,6 +874,52 @@ pub fn read_request<R: Read>(
     })
 }
 
+pub(super) enum HeaderParse {
+    Request(ParsedRequest),
+    ClientDone,
+    Dead,
+}
+
+#[inline]
+pub(super) fn parse_request_header(state: &TransmissionState, req_buf: &[u8; 28]) -> HeaderParse {
+    let magic = u32::from_be_bytes([req_buf[0], req_buf[1], req_buf[2], req_buf[3]]);
+    if magic != NBD_REQUEST_MAGIC {
+        state.mark_dead();
+        return HeaderParse::Dead;
+    }
+
+    let flags = u16::from_be_bytes([req_buf[4], req_buf[5]]);
+    let cmd = u16::from_be_bytes([req_buf[6], req_buf[7]]);
+    let mut cookie = [0u8; 8];
+    cookie.copy_from_slice(&req_buf[8..16]);
+    let offset = u64::from_be_bytes([
+        req_buf[16],
+        req_buf[17],
+        req_buf[18],
+        req_buf[19],
+        req_buf[20],
+        req_buf[21],
+        req_buf[22],
+        req_buf[23],
+    ]);
+    let count = u32::from_be_bytes([req_buf[24], req_buf[25], req_buf[26], req_buf[27]]);
+
+    if cmd == NBD_CMD_DISC {
+        state.client_done.store(true, Ordering::Release);
+        return HeaderParse::ClientDone;
+    }
+
+    let pre_error = state.validate_request(cmd, flags, offset, count);
+    HeaderParse::Request(ParsedRequest {
+        cookie,
+        cmd,
+        flags,
+        offset,
+        count,
+        pre_error,
+    })
+}
+
 /// The worker supplies aligned storage; keep the public Vec-based entry point.
 pub(super) fn read_request_into<'a, R: Read>(
     state: &TransmissionState,
@@ -900,61 +946,32 @@ pub(super) fn read_request_into<'a, R: Read>(
         }
     }
 
-    let magic = u32::from_be_bytes([req_buf[0], req_buf[1], req_buf[2], req_buf[3]]);
-    if magic != NBD_REQUEST_MAGIC {
-        state.mark_dead();
-        return (ReadRequestOutcome::Dead, None);
-    }
+    let mut req = match parse_request_header(state, &req_buf) {
+        HeaderParse::Request(req) => req,
+        HeaderParse::ClientDone => return (ReadRequestOutcome::ClientDone, None),
+        HeaderParse::Dead => return (ReadRequestOutcome::Dead, None),
+    };
 
-    let flags = u16::from_be_bytes([req_buf[4], req_buf[5]]);
-    let cmd = u16::from_be_bytes([req_buf[6], req_buf[7]]);
-    let mut cookie = [0u8; 8];
-    cookie.copy_from_slice(&req_buf[8..16]);
-    let offset = u64::from_be_bytes([
-        req_buf[16],
-        req_buf[17],
-        req_buf[18],
-        req_buf[19],
-        req_buf[20],
-        req_buf[21],
-        req_buf[22],
-        req_buf[23],
-    ]);
-    let count = u32::from_be_bytes([req_buf[24], req_buf[25], req_buf[26], req_buf[27]]);
-
-    if cmd == NBD_CMD_DISC {
-        state.client_done.store(true, Ordering::Release);
-        return (ReadRequestOutcome::ClientDone, None);
-    }
-
-    let mut pre_error = state.validate_request(cmd, flags, offset, count);
-    if pre_error == 0 && matches!(cmd, NBD_CMD_READ | NBD_CMD_WRITE) {
-        match scratch(count as usize) {
+    if req.pre_error == 0 && matches!(req.cmd, NBD_CMD_READ | NBD_CMD_WRITE) {
+        match scratch(req.count as usize) {
             Some(buf) => {
-                if cmd == NBD_CMD_WRITE && !matches!(read_msg_or_eof(reader, buf), Ok(true)) {
+                if req.cmd == NBD_CMD_WRITE && !matches!(read_msg_or_eof(reader, buf), Ok(true)) {
                     state.mark_dead();
                     return (ReadRequestOutcome::Dead, None);
                 }
             }
-            None => pre_error = libc::ENOMEM,
+            None => req.pre_error = libc::ENOMEM,
         }
     }
-    if pre_error != 0 && cmd == NBD_CMD_WRITE && !skip_write_payload(reader, count as usize) {
+    if req.pre_error != 0
+        && req.cmd == NBD_CMD_WRITE
+        && !skip_write_payload(reader, req.count as usize)
+    {
         state.mark_dead();
         return (ReadRequestOutcome::Dead, None);
     }
 
-    (
-        ReadRequestOutcome::Request,
-        Some(ParsedRequest {
-            cookie,
-            cmd,
-            flags,
-            offset,
-            count,
-            pre_error,
-        }),
-    )
+    (ReadRequestOutcome::Request, Some(req))
 }
 
 #[inline]
