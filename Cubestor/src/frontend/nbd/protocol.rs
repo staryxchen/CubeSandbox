@@ -1153,9 +1153,10 @@ pub(super) fn execute_request(
     scratch: &mut [u8],
     extents_buf: &mut Vec<Extent>,
     shutting_down: bool,
-) -> std::result::Result<i32, std::time::Duration> {
+) -> std::result::Result<(i32, Option<crate::core::ReadCache>), std::time::Duration> {
     let started = observe::metrics_enabled().then(Instant::now);
     let mut errno = req.pre_error;
+    let mut cache = None;
 
     if errno == 0 {
         if shutting_down {
@@ -1163,11 +1164,10 @@ pub(super) fn execute_request(
         } else {
             let flags = io_flags_from_nbd(req.flags);
             let res = match req.cmd {
-                NBD_CMD_READ => {
-                    state
-                        .session
-                        .pread(&mut scratch[..req.count as usize], req.offset, flags)
-                }
+                NBD_CMD_READ => state
+                    .session
+                    .pread_for_reply(&mut scratch[..req.count as usize], req.offset, flags)
+                    .map(|fill| cache = fill),
                 NBD_CMD_WRITE => {
                     state
                         .session
@@ -1215,7 +1215,7 @@ pub(super) fn execute_request(
         );
     }
 
-    Ok(errno)
+    Ok((errno, cache))
 }
 
 /// Encode the NBD reply into stack headers (+ zero-copy payload slice) and pass
@@ -1313,8 +1313,8 @@ pub fn finish_request<W: Write>(
     extents_buf: &mut Vec<Extent>,
     shutting_down: bool,
 ) -> FinishStatus {
-    let errno = match execute_request(state, req, scratch, extents_buf, shutting_down) {
-        Ok(errno) => errno,
+    let (errno, cache) = match execute_request(state, req, scratch, extents_buf, shutting_down) {
+        Ok(res) => res,
         Err(wait) => return FinishStatus::Wait(wait),
     };
     if state.is_dead() {
@@ -1339,6 +1339,13 @@ pub fn finish_request<W: Write>(
             send_structured_block_status(state, writer, req, extents_buf)
         }
     };
+    if !dead {
+        if let Some(fill) = cache {
+            state
+                .session
+                .finish_read_cache(fill, &scratch[..req.count as usize]);
+        }
+    }
     FinishStatus::Done(dead)
 }
 

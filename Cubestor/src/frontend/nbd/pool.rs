@@ -952,23 +952,24 @@ fn run_request(
 ) -> DeferredOutcome {
     let raw_fd = entry.fd.as_raw_fd();
     let shutting_down = shared.stop.load(Ordering::Acquire);
-    let errno = match execute_request(&entry.state, req, scratch, extents_buf, shutting_down) {
-        Ok(errno) => errno,
-        Err(wait) => {
-            let payload = write_payload(req, scratch);
-            let perf = perf_req.suspend_for_throttle();
-            *lock_unpoison(&entry.deferred) = Some(NbdDeferred {
-                req: *req,
-                payload,
-                perf,
-                wake_at: Instant::now() + wait,
-            });
-            shared
-                .wheel
-                .schedule(event_token(entry.slot_id, entry.generation), wait);
-            return DeferredOutcome::Parked;
-        }
-    };
+    let (errno, cache) =
+        match execute_request(&entry.state, req, scratch, extents_buf, shutting_down) {
+            Ok(res) => res,
+            Err(wait) => {
+                let payload = write_payload(req, scratch);
+                let perf = perf_req.suspend_for_throttle();
+                *lock_unpoison(&entry.deferred) = Some(NbdDeferred {
+                    req: *req,
+                    payload,
+                    perf,
+                    wake_at: Instant::now() + wait,
+                });
+                shared
+                    .wheel
+                    .schedule(event_token(entry.slot_id, entry.generation), wait);
+                return DeferredOutcome::Parked;
+            }
+        };
 
     let dead = send_reply_with(&entry.state, req, scratch, extents_buf, errno, |slices| {
         match send_queue.send_or_enqueue_slices(raw_fd, slices) {
@@ -990,6 +991,12 @@ fn run_request(
     if dead {
         DeferredOutcome::Dead
     } else {
+        if let Some(fill) = cache {
+            entry
+                .state
+                .session
+                .finish_read_cache(fill, &scratch[..req.count as usize]);
+        }
         DeferredOutcome::Done
     }
 }
