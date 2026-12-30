@@ -506,6 +506,28 @@ fn or_bits(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+fn write_local_meta_bytes(fd: RawFd, name: &str, off: u64, src: &[u8]) -> Result<()> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    {
+        let queued = FAIL_MIRROR_QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            let pos = q.iter().position(|&(at, _, _)| at == off)?;
+            q.remove(pos)
+        });
+        if let Some((_, prefix, errno)) = queued {
+            let prefix = prefix.min(src.len());
+            if prefix > 0 {
+                pwrite_full(fd, &src[..prefix], off).unwrap();
+            }
+            return Err(Error::new(errno, "injected metadata failure"));
+        }
+    }
+    pwrite_full(fd, src, off).map_err(|e| Error::from_io(&format!("write metadata {name}"), e))
+}
+
 impl FlushPlan {
     fn execute(&self, fd: RawFd) -> Result<()> {
         // Buffered metadata writes already reached the page cache under the
@@ -2167,23 +2189,7 @@ impl Image {
         if !self.writable || src.is_empty() {
             return Ok(());
         }
-        #[cfg(test)]
-        {
-            let queued = FAIL_MIRROR_QUEUE.with(|q| {
-                let mut q = q.borrow_mut();
-                let pos = q.iter().position(|&(at, _, _)| at == off)?;
-                q.remove(pos)
-            });
-            if let Some((_, prefix, errno)) = queued {
-                let prefix = prefix.min(src.len());
-                if prefix > 0 {
-                    pwrite_full(self.local_fd.as_raw_fd(), &src[..prefix], off).unwrap();
-                }
-                return Err(Error::new(errno, "injected metadata failure"));
-            }
-        }
-        pwrite_full(self.local_fd.as_raw_fd(), src, off)
-            .map_err(|e| Error::from_io(&format!("write metadata {}", self.name), e))
+        write_local_meta_bytes(self.local_fd.as_raw_fd(), &self.name, off, src)
     }
 
     fn mirror_u32(&mut self, off: u64, value: u32) -> Result<()> {
@@ -2751,7 +2757,7 @@ impl Image {
         self.try_find_free_loaded(chunk)
     }
 
-    fn mirror_local_flags(&mut self) -> Result<()> {
+    fn compute_local_flags_word(&self) -> u64 {
         let off = self.local_header_begin as usize + CUBESTOR_LOCAL_OFF_FLAGS;
         let prev_flags = self
             .meta
@@ -2777,7 +2783,13 @@ impl Image {
         {
             flags |= CUBESTOR_L_F_READONLY;
         }
-        self.mirror_u64(off as u64, flags)
+        flags
+    }
+
+    fn mirror_local_flags(&mut self) -> Result<()> {
+        let off = self.local_header_begin + CUBESTOR_LOCAL_OFF_FLAGS as u64;
+        let flags = self.compute_local_flags_word();
+        self.mirror_u64(off, flags)
     }
 
     fn mirror_global_flags(&mut self) -> Result<()> {
@@ -3737,6 +3749,9 @@ struct FlushGate {
     on_wait: Option<std::sync::mpsc::Sender<()>>,
 }
 
+/// Lock ordering on `ImageEntry`: `page_locks -> control_lock -> inner`.
+/// `flush_gate` is only held briefly to flip `running`/`epoch` and is never
+/// held while acquiring `inner` or `control_lock`.
 pub struct ImageEntry {
     pub name: String,
     pub writable: AtomicBool,
@@ -3745,12 +3760,99 @@ pub struct ImageEntry {
     storage: Arc<StorageRateLimit>,
     ratelimit: RwLimit,
     page_locks: Vec<RwLock<()>>,
+    /// Serializes control-path flag persistence (`set_local_flags`) on this
+    /// image so disk I/O runs outside `inner.write()`.
+    control_lock: Mutex<()>,
     flush_gate: Mutex<FlushGate>,
     flush_cv: Condvar,
     /// Set if the underlying filesystem rejects `fallocate(FALLOC_FL_KEEP_SIZE)`.
     prealloc_disabled: Arc<AtomicBool>,
     /// Incremented whenever `reclaim_unused_prealloc` runs on `inner`.
     prealloc_epoch: Arc<AtomicU64>,
+    #[cfg(test)]
+    on_fdatasync: Mutex<Option<Box<dyn FnMut() -> Result<()> + Send>>>,
+}
+
+struct FlushGateGuard<'a> {
+    entry: &'a ImageEntry,
+}
+
+impl Drop for FlushGateGuard<'_> {
+    fn drop(&mut self) {
+        let mut gate = lock_unpoison(&self.entry.flush_gate);
+        gate.running = false;
+        gate.epoch = gate.epoch.wrapping_add(1);
+        self.entry.flush_cv.notify_all();
+    }
+}
+
+impl ImageEntry {
+    fn sync_local_fd(&self, fd: RawFd, name: &str) -> Result<()> {
+        #[cfg(test)]
+        {
+            let hook = lock_unpoison(&self.on_fdatasync).take();
+            if let Some(mut hook) = hook {
+                hook()?;
+            }
+        }
+        fdatasync_fd(fd).map_err(|e| Error::from_io(&format!("fdatasync {name}"), e))
+    }
+
+    /// Reclaim unused preallocation and flush any dirty buffers using the
+    /// unlocked `FlushPlan` flow (short `inner.write()` -> unlocked `fdatasync`
+    /// -> short `inner.write()` restore on error), serialized with `flush_gate`
+    /// so concurrent `flush_inner()` / FUA callers never observe a cleared
+    /// dirty state before `fdatasync` completes.
+    fn reclaim_and_flush(&self) -> Result<()> {
+        let _gate = loop {
+            let mut gate = lock_unpoison(&self.flush_gate);
+            if !gate.running {
+                gate.running = true;
+                drop(gate);
+                break FlushGateGuard { entry: self };
+            }
+            let epoch = gate.epoch;
+            while gate.running && gate.epoch == epoch {
+                gate = self
+                    .flush_cv
+                    .wait(gate)
+                    .unwrap_or_else(|err| err.into_inner());
+            }
+        };
+
+        let generation = self.data_io.writebehind.snapshot_gen();
+        let (fd, plan) = {
+            let mut img = write_unpoison(&self.inner);
+            if !img.writable {
+                return Ok(());
+            }
+            img.reclaim_unused_prealloc();
+            let fd = img.local_fd.as_raw_fd();
+            let Some(plan) = img.extract_flush_plan()? else {
+                return Ok(());
+            };
+            (fd, plan)
+        };
+
+        #[cfg(test)]
+        let sync_res = {
+            let hook = lock_unpoison(&self.on_fdatasync).take();
+            if let Some(mut hook) = hook {
+                hook().and_then(|()| plan.execute(fd))
+            } else {
+                plan.execute(fd)
+            }
+        };
+        #[cfg(not(test))]
+        let sync_res = plan.execute(fd);
+
+        if let Err(err) = sync_res {
+            plan.restore(&mut write_unpoison(&self.inner));
+            return Err(err);
+        }
+        self.data_io.writebehind.clear_if_unchanged(generation);
+        Ok(())
+    }
 }
 
 fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Arc<ImageEntry> {
@@ -3766,6 +3868,7 @@ fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Ar
         storage,
         ratelimit,
         page_locks: (0..PAGE_LOCKS).map(|_| RwLock::new(())).collect(),
+        control_lock: Mutex::new(()),
         flush_gate: Mutex::new(FlushGate {
             running: false,
             epoch: 0,
@@ -3775,6 +3878,8 @@ fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Ar
         flush_cv: Condvar::new(),
         prealloc_disabled,
         prealloc_epoch,
+        #[cfg(test)]
+        on_fdatasync: Mutex::new(None),
     })
 }
 
@@ -4631,39 +4736,69 @@ impl CubestorState {
         }
         .ok_or_else(|| Error::new(libc::ENOENT, format!("{name}: export is not attached")))?;
 
-        let mut img = write_unpoison(&entry.inner);
-        let want_ro = img.readonly || (mask & CUBESTOR_L_F_READONLY) != 0;
-        let want_reclaim = img.reclaimable || (mask & CUBESTOR_L_F_RECLAIMABLE) != 0;
-        if want_reclaim && !want_ro {
-            return Err(Error::einval(format!(
-                "{name}: --reclaimable requires READONLY"
-            )));
-        }
-        if want_ro == img.readonly && want_reclaim == img.reclaimable {
-            return Ok(());
-        }
-        if want_reclaim && !img.reclaimable && img.live_sync_state() != CUBESTOR_SYNC_SYNCED {
-            if !img.delta {
+        let _ctrl = lock_unpoison(&entry.control_lock);
+
+        let (
+            writable,
+            fd,
+            local_header_begin,
+            img_name,
+            prev_ro,
+            prev_reclaim,
+            want_ro,
+            want_reclaim,
+            need_dev_write_check,
+        ) = {
+            let img = read_unpoison(&entry.inner);
+            let want_ro = img.readonly || (mask & CUBESTOR_L_F_READONLY) != 0;
+            let want_reclaim = img.reclaimable || (mask & CUBESTOR_L_F_RECLAIMABLE) != 0;
+            if want_reclaim && !want_ro {
                 return Err(Error::einval(format!(
-                    "{name}: cannot set RECLAIMABLE on an unsynced non-delta volume"
+                    "{name}: --reclaimable requires READONLY"
                 )));
             }
-            if img.dev_written {
-                return Err(Error::einval(format!(
-                    "{name}: cannot set RECLAIMABLE on a volume with unpublished writes"
-                )));
+            if want_ro == img.readonly && want_reclaim == img.reclaimable {
+                return Ok(());
             }
-            let stamped = img.stamped_dev_write_sec.load(Ordering::Acquire);
-            let dev_write_time = if stamped != 0 {
-                stamped
-            } else {
-                let mut raw = [0u8; 8];
-                let off = img.local_header_begin + CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME as u64;
-                pread_full(img.local_fd.as_raw_fd(), &mut raw, off)
-                    .map_err(|e| Error::from_io(&format!("read metadata {}", img.name), e))?;
-                u64::from_le_bytes(raw)
-            };
-            if dev_write_time != 0 {
+            let mut need_dev_write_check = false;
+            if want_reclaim && !img.reclaimable && img.live_sync_state() != CUBESTOR_SYNC_SYNCED {
+                if !img.delta {
+                    return Err(Error::einval(format!(
+                        "{name}: cannot set RECLAIMABLE on an unsynced non-delta volume"
+                    )));
+                }
+                if img.dev_written {
+                    return Err(Error::einval(format!(
+                        "{name}: cannot set RECLAIMABLE on a volume with unpublished writes"
+                    )));
+                }
+                let stamped = img.stamped_dev_write_sec.load(Ordering::Acquire);
+                if stamped != 0 {
+                    return Err(Error::einval(format!(
+                        "{name}: cannot set RECLAIMABLE on a volume with unpublished writes"
+                    )));
+                }
+                need_dev_write_check = true;
+            }
+            (
+                img.writable,
+                img.local_fd.as_raw_fd(),
+                img.local_header_begin,
+                img.name.clone(),
+                img.readonly,
+                img.reclaimable,
+                want_ro,
+                want_reclaim,
+                need_dev_write_check,
+            )
+        };
+
+        if need_dev_write_check {
+            let mut raw = [0u8; 8];
+            let off = local_header_begin + CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME as u64;
+            pread_full(fd, &mut raw, off)
+                .map_err(|e| Error::from_io(&format!("read metadata {img_name}"), e))?;
+            if u64::from_le_bytes(raw) != 0 {
                 return Err(Error::einval(format!(
                     "{name}: cannot set RECLAIMABLE on a volume with unpublished writes"
                 )));
@@ -4671,65 +4806,128 @@ impl CubestorState {
         }
 
         let now = unix_time();
-        if img.writable {
-            let prev_ro = img.readonly;
-            let prev_reclaim = img.reclaimable;
-            let prev_flags_dirty = img.flags_dirty;
-            img.readonly = want_ro;
-            img.reclaimable = want_reclaim;
-            if let Err(err) = img.mirror_local_flags().and_then(|()| {
-                let _ = img.stamp_local_time_at(CUBESTOR_LOCAL_OFF_META_WRITE_TIME, now);
-                fdatasync_fd(img.local_fd.as_raw_fd())
-                    .map_err(|e| Error::from_io(&format!("fdatasync {}", img.name), e))
-            }) {
-                img.readonly = prev_ro;
-                img.reclaimable = prev_reclaim;
-                img.flags_dirty = prev_flags_dirty;
+        let flags_off = local_header_begin + CUBESTOR_LOCAL_OFF_FLAGS as u64;
+        let ts_off = local_header_begin + CUBESTOR_LOCAL_OFF_META_WRITE_TIME as u64;
+
+        if writable {
+            let (prev_ro, prev_reclaim, new_flags, need_ts_write) = {
+                let mut img = write_unpoison(&entry.inner);
+                let want_ro = img.readonly || (mask & CUBESTOR_L_F_READONLY) != 0;
+                let want_reclaim = img.reclaimable || (mask & CUBESTOR_L_F_RECLAIMABLE) != 0;
+                if want_reclaim && !want_ro {
+                    return Err(Error::einval(format!(
+                        "{name}: --reclaimable requires READONLY"
+                    )));
+                }
+                if want_ro == img.readonly && want_reclaim == img.reclaimable {
+                    return Ok(());
+                }
+                if want_reclaim && !img.reclaimable && img.live_sync_state() != CUBESTOR_SYNC_SYNCED
+                {
+                    if !img.delta {
+                        return Err(Error::einval(format!(
+                            "{name}: cannot set RECLAIMABLE on an unsynced non-delta volume"
+                        )));
+                    }
+                    if img.dev_written || img.stamped_dev_write_sec.load(Ordering::Acquire) != 0 {
+                        return Err(Error::einval(format!(
+                            "{name}: cannot set RECLAIMABLE on a volume with unpublished writes"
+                        )));
+                    }
+                }
+                let prev_ro = img.readonly;
+                let prev_reclaim = img.reclaimable;
+                // Tentatively publish in-memory flags before releasing `inner`
+                // so concurrent device writes are rejected with EROFS while
+                // header persistence is in flight.
+                img.readonly = want_ro;
+                img.reclaimable = want_reclaim;
+                let new_flags = img.compute_local_flags_word();
+                let need_ts_write = now != 0
+                    && img.meta.as_ref().and_then(|m| m.load_u64(ts_off as usize)) != Some(now);
+                (prev_ro, prev_reclaim, new_flags, need_ts_write)
+            };
+
+            let mut flags_written = false;
+            let persist_res =
+                write_local_meta_bytes(fd, &img_name, flags_off, &new_flags.to_le_bytes())
+                    .and_then(|()| {
+                        flags_written = true;
+                        if need_ts_write {
+                            let _ =
+                                write_local_meta_bytes(fd, &img_name, ts_off, &now.to_le_bytes());
+                        }
+                        entry.sync_local_fd(fd, &img_name)
+                    });
+
+            if let Err(err) = persist_res {
+                let rollback_flags = {
+                    let mut img = write_unpoison(&entry.inner);
+                    img.readonly = prev_ro;
+                    img.reclaimable = prev_reclaim;
+                    flags_written.then(|| img.compute_local_flags_word())
+                };
+                if let Some(restored) = rollback_flags {
+                    let _ = pwrite_full(fd, &restored.to_le_bytes(), flags_off);
+                }
                 return Err(err);
             }
-            img.flags_dirty = prev_flags_dirty;
         } else {
-            let cur_st = fstat_fd(img.local_fd.as_raw_fd())
-                .map_err(|e| Error::from_io(&format!("fstat local {}", img.name), e))?;
+            let cur_st =
+                fstat_fd(fd).map_err(|e| Error::from_io(&format!("fstat local {img_name}"), e))?;
             let wfd = openat_fd(
                 self.local_dirfd.as_raw_fd(),
                 name,
                 libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY,
                 0,
             )
-            .map_err(|e| Error::from_io(&format!("open local {}", img.name), e))?;
+            .map_err(|e| Error::from_io(&format!("open local {img_name}"), e))?;
             let wst = fstat_fd(wfd.as_raw_fd())
-                .map_err(|e| Error::from_io(&format!("fstat local {}", img.name), e))?;
+                .map_err(|e| Error::from_io(&format!("fstat local {img_name}"), e))?;
             if cur_st.st_nlink == 0
                 || wst.st_nlink == 0
                 || wst.st_dev != cur_st.st_dev
                 || wst.st_ino != cur_st.st_ino
             {
                 return Err(Error::eio(format!(
-                    "{}: local file changed while updating local flags",
-                    img.name
+                    "{img_name}: local file changed while updating local flags"
                 )));
             }
-            let flags_off = img.local_header_begin + CUBESTOR_LOCAL_OFF_FLAGS as u64;
             let mut raw = [0u8; 8];
             pread_full(wfd.as_raw_fd(), &mut raw, flags_off)
-                .map_err(|e| Error::from_io(&format!("read local flags {}", img.name), e))?;
-            let mut flags = u64::from_le_bytes(raw);
+                .map_err(|e| Error::from_io(&format!("read local flags {img_name}"), e))?;
+            let orig_flags = u64::from_le_bytes(raw);
+            let mut flags = orig_flags;
             if want_ro {
                 flags |= CUBESTOR_L_F_READONLY;
             }
             if want_reclaim {
                 flags |= CUBESTOR_L_F_RECLAIMABLE;
             }
-            pwrite_full(wfd.as_raw_fd(), &flags.to_le_bytes(), flags_off)
-                .map_err(|e| Error::from_io(&format!("write local flags {}", img.name), e))?;
-            if now != 0 {
-                let ts_off = img.local_header_begin + CUBESTOR_LOCAL_OFF_META_WRITE_TIME as u64;
-                pwrite_full(wfd.as_raw_fd(), &now.to_le_bytes(), ts_off)
-                    .map_err(|e| Error::from_io(&format!("write metadata {}", img.name), e))?;
+            write_local_meta_bytes(wfd.as_raw_fd(), &img_name, flags_off, &flags.to_le_bytes())?;
+            let persist_res = (|| -> Result<()> {
+                if now != 0 {
+                    pwrite_full(wfd.as_raw_fd(), &now.to_le_bytes(), ts_off)
+                        .map_err(|e| Error::from_io(&format!("write metadata {img_name}"), e))?;
+                }
+                entry.sync_local_fd(wfd.as_raw_fd(), &img_name)
+            })();
+            if let Err(err) = persist_res {
+                let _ = pwrite_full(wfd.as_raw_fd(), &orig_flags.to_le_bytes(), flags_off);
+                return Err(err);
             }
-            fdatasync_fd(wfd.as_raw_fd())
-                .map_err(|e| Error::from_io(&format!("fdatasync {}", img.name), e))?;
+            let mut img = write_unpoison(&entry.inner);
+            if img.writable
+                || img.local_fd.as_raw_fd() != fd
+                || img.readonly != prev_ro
+                || img.reclaimable != prev_reclaim
+            {
+                drop(img);
+                let _ = pwrite_full(wfd.as_raw_fd(), &orig_flags.to_le_bytes(), flags_off);
+                return Err(Error::eio(format!(
+                    "{img_name}: image state changed while updating local flags"
+                )));
+            }
             img.readonly = want_ro;
             img.reclaimable = want_reclaim;
         }
@@ -4756,11 +4954,7 @@ impl CubestorState {
         if !removed {
             return;
         }
-        let mut img = write_unpoison(&entry.inner);
-        if img.writable {
-            img.reclaim_unused_prealloc();
-            let _ = img.flush_locked();
-        }
+        let _ = entry.reclaim_and_flush();
     }
 
     pub fn flush_all_and_drain(&self) {
@@ -4770,11 +4964,7 @@ impl CubestorState {
         };
         if drained.len() <= 1 {
             for c in drained {
-                let mut img = write_unpoison(&c.entry.inner);
-                if img.writable {
-                    img.reclaim_unused_prealloc();
-                    let _ = img.flush_locked();
-                }
+                let _ = c.entry.reclaim_and_flush();
             }
             return;
         }
@@ -4791,11 +4981,7 @@ impl CubestorState {
                     let Some(c) = drained.get(idx) else {
                         break;
                     };
-                    let mut img = write_unpoison(&c.entry.inner);
-                    if img.writable {
-                        img.reclaim_unused_prealloc();
-                        let _ = img.flush_locked();
-                    }
+                    let _ = c.entry.reclaim_and_flush();
                 });
             }
         });
@@ -12229,5 +12415,312 @@ mod tests {
         sess.pread(&mut buf, 0)
             .expect("read after outage recovery must not be starved by leaked tokens");
         assert_eq!(buf, page_data.as_slice());
+    }
+
+    #[test]
+    fn set_local_flags_rolls_back_memory_and_header_on_persistence_failure() {
+        let dir = TempDir::new("set-local-flags-rollback");
+        let (local, shared) = make_overlay_pair_for_test(dir.path(), "vol_rw", 4 << 20, 4096);
+        mark_prepared_delta_pair(&local, &shared, "vol_rw");
+        let local_fd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local.to_string_lossy().into_owned(),
+                shared.to_string_lossy().into_owned(),
+                false,
+                local_fd,
+                shared_store,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+
+        // 1) Writable session: pwrite failure on flags offset rolls back in-memory flags.
+        {
+            let rw = state.open_session("vol_rw", false).unwrap();
+            let flags_off =
+                read_unpoison(&rw.img.inner).local_header_begin + CUBESTOR_LOCAL_OFF_FLAGS as u64;
+            inject_mirror_fault_errno(flags_off, 0, libc::EIO);
+            let err = state
+                .set_local_flags("vol_rw", CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE)
+                .unwrap_err();
+            assert_eq!(err.errno, libc::EIO);
+            {
+                let img = read_unpoison(&rw.img.inner);
+                assert!(!img.readonly, "readonly must roll back on pwrite failure");
+                assert!(
+                    !img.reclaimable,
+                    "reclaimable must roll back on pwrite failure"
+                );
+            }
+            let f = OpenOptions::new()
+                .read(true)
+                .open(local.join("vol_rw"))
+                .unwrap();
+            let hdr = read_header(f.as_raw_fd()).unwrap();
+            assert_eq!(
+                hdr.local_flags & (CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE),
+                0
+            );
+
+            // 2) Writable session: fdatasync failure after pwrite rolls back BOTH memory and header.
+            *lock_unpoison(&rw.img.on_fdatasync) =
+                Some(Box::new(|| Err(Error::eio("injected fdatasync failure"))));
+            let err = state
+                .set_local_flags("vol_rw", CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE)
+                .unwrap_err();
+            assert_eq!(err.errno, libc::EIO);
+            {
+                let img = read_unpoison(&rw.img.inner);
+                assert!(
+                    !img.readonly,
+                    "readonly must roll back on fdatasync failure"
+                );
+                assert!(
+                    !img.reclaimable,
+                    "reclaimable must roll back on fdatasync failure"
+                );
+            }
+            let hdr = read_header(f.as_raw_fd()).unwrap();
+            assert_eq!(
+                hdr.local_flags & (CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE),
+                0,
+                "on-disk header flags must roll back on fdatasync failure"
+            );
+            // Device writes must still work after rollback.
+            rw.pwrite(&[0x77; 4096], 0).unwrap();
+        }
+
+        // 3) Read-only session: fdatasync failure rolls back on-disk header and leaves memory unchanged.
+        let (local2, shared2) = make_overlay_pair_for_test(dir.path(), "vol_ro", 4 << 20, 4096);
+        mark_prepared_delta_pair(&local2, &shared2, "vol_ro");
+        let local2_fd = crate::io_util::open_path(
+            &local2,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared2_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared2).unwrap());
+        let state2 = Arc::new(
+            CubestorState::new(
+                local2.to_string_lossy().into_owned(),
+                shared2.to_string_lossy().into_owned(),
+                false,
+                local2_fd,
+                shared2_store,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+        {
+            let ro = state2.open_session("vol_ro", true).unwrap();
+            *lock_unpoison(&ro.img.on_fdatasync) = Some(Box::new(|| {
+                Err(Error::eio("injected ro fdatasync failure"))
+            }));
+            let err = state2
+                .set_local_flags("vol_ro", CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE)
+                .unwrap_err();
+            assert_eq!(err.errno, libc::EIO);
+            {
+                let img = read_unpoison(&ro.img.inner);
+                assert!(!img.readonly);
+                assert!(!img.reclaimable);
+            }
+            let f = OpenOptions::new()
+                .read(true)
+                .open(local2.join("vol_ro"))
+                .unwrap();
+            let hdr = read_header(f.as_raw_fd()).unwrap();
+            assert_eq!(
+                hdr.local_flags & (CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE),
+                0,
+                "ro on-disk header flags must roll back on fdatasync failure"
+            );
+        }
+    }
+
+    #[test]
+    fn set_local_flags_does_not_block_concurrent_reads_during_fdatasync() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new("set-local-flags-concurrent-read");
+        let timeout = Duration::from_secs(5);
+
+        for (vol_name, force_ro) in [("vol_rw", false), ("vol_ro", true)] {
+            let (local, shared) = make_overlay_pair_for_test(dir.path(), vol_name, 4 << 20, 4096);
+            mark_prepared_delta_pair(&local, &shared, vol_name);
+            let local_fd = crate::io_util::open_path(
+                &local,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                0,
+            )
+            .unwrap();
+            let shared_store =
+                Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
+            let state = Arc::new(
+                CubestorState::new(
+                    local.to_string_lossy().into_owned(),
+                    shared.to_string_lossy().into_owned(),
+                    false,
+                    local_fd,
+                    shared_store,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap(),
+            );
+            let sess = Arc::new(state.open_session(vol_name, force_ro).unwrap());
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            *lock_unpoison(&sess.img.on_fdatasync) = Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(timeout)
+                    .expect("timed out waiting to release set_local_flags fdatasync");
+                Ok(())
+            }));
+
+            let bg_state = Arc::clone(&state);
+            let name_owned = vol_name.to_string();
+            let handle = std::thread::spawn(move || {
+                bg_state.set_local_flags(
+                    &name_owned,
+                    CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE,
+                )
+            });
+
+            entered_rx
+                .recv_timeout(timeout)
+                .expect("set_local_flags did not reach unlocked fdatasync");
+            assert!(
+                sess.img.inner.try_read().is_ok(),
+                "set_local_flags ({vol_name}) must not hold inner.write() across fdatasync"
+            );
+            let mut buf = [0u8; 4096];
+            sess.pread(&mut buf, 0).unwrap();
+
+            release_tx.send(()).unwrap();
+            handle.join().unwrap().unwrap();
+            let img = read_unpoison(&sess.img.inner);
+            assert!(img.readonly && img.reclaimable);
+        }
+    }
+
+    #[test]
+    fn image_release_does_not_block_concurrent_reads_during_fdatasync() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new("image-release-concurrent-read");
+        let timeout = Duration::from_secs(5);
+        crate::backend::local::create(dir.path(), "vol1", 4 << 20, 0, 4096).unwrap();
+        crate::backend::local::create(dir.path(), "vol2", 4 << 20, 0, 4096).unwrap();
+        let dirfd = fs::File::open(dir.path()).unwrap().into();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+
+        // 1) Dropping the last session triggers image_release -> reclaim_and_flush.
+        //    Verify inner.write() is released while fdatasync runs.
+        let sess = state.open_session("vol1", false).unwrap();
+        sess.pwrite(&[0x5A; 4096], 0).unwrap();
+        let entry = Arc::clone(&sess.img);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *lock_unpoison(&entry.on_fdatasync) = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(timeout)
+                .expect("timed out waiting to release image_release fdatasync");
+            Ok(())
+        }));
+
+        let releaser = std::thread::spawn(move || drop(sess));
+        entered_rx
+            .recv_timeout(timeout)
+            .expect("image_release did not reach unlocked fdatasync");
+        assert!(
+            entry.inner.try_read().is_ok(),
+            "image_release must not hold inner.write() across fdatasync"
+        );
+        release_tx.send(()).unwrap();
+        releaser.join().unwrap();
+        assert!(!read_unpoison(&entry.inner).dirty());
+
+        // 2) Verify reclaim_and_flush restores dirty tracking under short inner.write() on error.
+        let sess2 = state.open_session("vol2", false).unwrap();
+        sess2.pwrite(&[0x3C; 4096], 0).unwrap();
+        *lock_unpoison(&sess2.img.on_fdatasync) =
+            Some(Box::new(|| Err(Error::eio("injected release flush error"))));
+        let err = sess2.img.reclaim_and_flush().unwrap_err();
+        assert_eq!(err.errno, libc::EIO);
+        assert!(
+            read_unpoison(&sess2.img.inner).dirty(),
+            "failed reclaim_and_flush must restore dirty state"
+        );
+    }
+
+    #[test]
+    fn flush_all_and_drain_does_not_block_concurrent_reads_during_fdatasync() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new("flush-all-and-drain-concurrent-read");
+        let timeout = Duration::from_secs(5);
+        crate::backend::local::create(dir.path(), "vol", 4 << 20, 0, 4096).unwrap();
+        let dirfd = fs::File::open(dir.path()).unwrap().into();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+
+        let sess = Arc::new(state.open_session("vol", false).unwrap());
+        let expected = [0xC3u8; 4096];
+        sess.pwrite(&expected, 0).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *lock_unpoison(&sess.img.on_fdatasync) = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(timeout)
+                .expect("timed out waiting to release flush_all_and_drain fdatasync");
+            Ok(())
+        }));
+
+        let drain_state = Arc::clone(&state);
+        let drainer = std::thread::spawn(move || drain_state.flush_all_and_drain());
+
+        entered_rx
+            .recv_timeout(timeout)
+            .expect("flush_all_and_drain did not reach unlocked fdatasync");
+        assert!(
+            sess.img.inner.try_read().is_ok(),
+            "flush_all_and_drain must not hold inner.write() across fdatasync"
+        );
+        let mut buf = [0u8; 4096];
+        sess.pread(&mut buf, 0).unwrap();
+        assert_eq!(buf, expected);
+
+        release_tx.send(()).unwrap();
+        drainer.join().unwrap();
+        assert!(!read_unpoison(&sess.img.inner).dirty());
     }
 }
