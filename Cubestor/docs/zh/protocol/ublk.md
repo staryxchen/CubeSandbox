@@ -2,7 +2,7 @@
 
 ublk 前端基于内核 `ublk_drv` 和 `io_uring`，把卷直接暴露为本机 `/dev/ublkbN` 块设备。
 
-一个 `cubestord` 实例在分片内联 `io_uring` 工作线程池上托管全部已挂载的 ublk 设备，并监听一个本机回环 TCP 控制地址（默认 `127.0.0.1:10810`），供 `cubestorcli` 执行 `attach`、`detach`、`devices` 和映射查询。非回环监听地址会被拒绝。
+一个 `cubestord` 实例在分片内联 `io_uring` 工作线程池上托管全部已挂载的 ublk 设备，同时监听本机回环 TCP 地址（默认 `127.0.0.1:10810`，用于 `LIST`/`LOOKUP`/`LOOKUP_DEV` 只读查询）以及受控 Unix 域套接字（`<control-dir>/<ip>-<port>.ublk.sock`，`0700` 目录内 `0600` 权限，用于 `ATTACH`/`DETACH` 等写类控制命令）。非回环 TCP 监听地址会被拒绝。
 
 ## 内核前置要求
 
@@ -51,9 +51,12 @@ ublk 前端基于内核 `ublk_drv` 和 `io_uring`，把卷直接暴露为本机 
 - 导出名不能包含空白字符或 NUL 字节。
 - 只读导出上的写与写零操作返回只读错误。
 
-## 本机回环控制协议
+## 控制协议与权限边界
 
-TCP 回环监听接受行文本命令（单行最长 4096 字节，固定 8–32 个控制工作线程 + 默认 512 有界排队队列，由 `[common] accept-queue` 统一控制队列长度与 TCP `listen` backlog；队满返回 `error busy` 并计入 `cubestor_ublk_control_rejected_total`，服务端命令读写超时 5 秒、客户端 RPC 总超时 60 秒）：
+ublk 控制面接受行文本命令（单行最长 4096 字节，固定 8–32 个控制工作线程 + 默认 512 有界排队队列，由 `[common] accept-queue` 统一控制队列长度与 `listen` backlog；队满返回 `error busy` 并计入 `cubestor_ublk_control_rejected_total`，服务端命令读写超时 5 秒、客户端 RPC 总超时 60 秒）：
+
+- **受控 Unix 域套接字**（`<control-dir>/<ip>-<port>.ublk.sock`，其中 `<control-dir>` 对 root 为 `/run/cubestor/control`，非 root 回退到 `$XDG_RUNTIME_DIR/cubestor/control` 或 `$TMPDIR/cubestor-control-<uid>`）：通过原子暂存创建在 `0700` 父目录下并设置 `0600` 权限，每次连接校验 `SO_PEERCRED`（仅允许 `peer_uid == daemon_euid || peer_uid == 0`），允许所有命令（含 `ATTACH` 与 `DETACH`）。
+- **本机回环 TCP 监听**（`--listen`，默认 `127.0.0.1:10810`）：接受只读查询（`LIST`、`LOOKUP`、`LOOKUP_DEV`）。由于回环 TCP 无法认证对端身份，默认拒绝 `ATTACH` 和 `DETACH` 并返回 `error errno=13`（`EACCES`）。`cubestorcli` 会自动通过 Unix 控制套接字发送写类 ublk 命令。
 
 | 命令 | 参数 | 用途 |
 | --- | --- | --- |
@@ -89,3 +92,4 @@ TCP 回环监听接受行文本命令（单行最长 4096 字节，固定 8–32
 | `CUBESTOR_FRONTEND` | `ublk` |
 | `ublk_addr` | 监听回环 IP |
 | `ublk_port` | 实际绑定的端口（`--listen 127.0.0.1:0` 时是内核分配的端口） |
+| `ublk_unix_socket` | ublk Unix 控制套接字路径（`<control-dir>/<ip>-<port>.ublk.sock`） |

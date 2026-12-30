@@ -23,12 +23,12 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -87,6 +87,153 @@ pub fn parse_endpoint(raw: &str) -> Result<ListenAddr, String> {
 
 pub const CONTROL_WORKERS: usize = 8;
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
+static UNIX_BIND_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` if a Unix-socket peer UID is allowed to access a daemon
+/// running under `daemon_euid`: either the same UID or `root` (`0`).
+pub(crate) fn peer_uid_authorized(peer_uid: u32, daemon_euid: u32) -> bool {
+    peer_uid == daemon_euid || peer_uid == 0
+}
+
+/// Query the peer UID of a connected Unix domain socket via `SO_PEERCRED`.
+pub(crate) fn get_unix_peer_uid(fd: RawFd) -> io::Result<u32> {
+    // SAFETY: `libc::ucred` is a plain C struct; zero-initialization is valid.
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` points to a valid `libc::ucred` of size `len`; kernel validates `fd`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::other("short SO_PEERCRED response"));
+    }
+    Ok(cred.uid)
+}
+
+/// Verify that the peer on Unix socket `fd` has UID matching our EUID or `0`.
+pub(crate) fn verify_unix_peer_cred(fd: RawFd) -> io::Result<bool> {
+    // SAFETY: `geteuid` has no preconditions and is always safe.
+    let daemon_euid = unsafe { libc::geteuid() };
+    let peer_uid = get_unix_peer_uid(fd)?;
+    Ok(peer_uid_authorized(peer_uid, daemon_euid))
+}
+
+/// Bind a Unix domain socket without a `bind`->`chmod` permission race and
+/// without mutating process-wide `umask`.
+///
+/// Enforces a `0700` non-symlink parent directory owned by the current EUID,
+/// binds inside a sibling `0700` staging subdirectory, sets mode `0600` on the
+/// socket, and atomically `rename`s it into `path`.
+pub(crate) fn bind_unix_listener_secure(
+    path: &Path,
+    backlog: libc::c_int,
+    label: &str,
+) -> Result<UnixListener, String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "{label} {} must be an absolute path",
+            path.display()
+        ));
+    }
+    let Some(parent) = path.parent() else {
+        return Err(format!(
+            "{label} {} has no parent directory",
+            path.display()
+        ));
+    };
+    ensure_default_control_dir(parent)?;
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{label} {} is a symlink (refusing symlinks)",
+                path.display()
+            ));
+        }
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => {
+            return Err(format!("{label} {} is already in use", path.display()));
+        }
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOENT) | Some(libc::ECONNREFUSED)
+            ) => {}
+        Err(err) => {
+            return Err(format!("check {label} {}: {err}", path.display()));
+        }
+    }
+
+    let seq = UNIX_BIND_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_dir = parent.join(format!(".b.{}.{seq}", std::process::id()));
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+        .create(&staging_dir)
+        .map_err(|e| format!("create {label} staging dir {}: {e}", staging_dir.display()))?;
+
+    // SAFETY: `geteuid` has no preconditions and is always safe.
+    let euid = unsafe { libc::geteuid() };
+    let staging_meta = match fs::symlink_metadata(&staging_dir) {
+        Ok(meta) => meta,
+        Err(err) => {
+            let _ = fs::remove_dir(&staging_dir);
+            return Err(format!(
+                "stat {label} staging dir {}: {err}",
+                staging_dir.display()
+            ));
+        }
+    };
+    if !staging_meta.file_type().is_dir()
+        || staging_meta.uid() != euid
+        || (staging_meta.mode() & 0o077) != 0
+    {
+        let _ = fs::remove_dir(&staging_dir);
+        return Err(format!(
+            "{label} staging dir {} failed permission verification",
+            staging_dir.display()
+        ));
+    }
+
+    let staging_sock = staging_dir.join("s");
+    let listener = match UnixListener::bind(&staging_sock) {
+        Ok(l) => l,
+        Err(err) => {
+            let _ = fs::remove_dir(&staging_dir);
+            return Err(format!("bind {label} {}: {err}", path.display()));
+        }
+    };
+    if let Err(err) = raise_listen_backlog(listener.as_raw_fd(), backlog) {
+        drop(listener);
+        let _ = fs::remove_file(&staging_sock);
+        let _ = fs::remove_dir(&staging_dir);
+        return Err(format!("{label} listen backlog: {err}"));
+    }
+    if let Err(err) = fs::set_permissions(&staging_sock, fs::Permissions::from_mode(0o600)) {
+        drop(listener);
+        let _ = fs::remove_file(&staging_sock);
+        let _ = fs::remove_dir(&staging_dir);
+        return Err(format!("chmod {label} {}: {err}", path.display()));
+    }
+    if let Err(err) = fs::rename(&staging_sock, path) {
+        drop(listener);
+        let _ = fs::remove_file(&staging_sock);
+        let _ = fs::remove_dir(&staging_dir);
+        return Err(format!("publish {label} {}: {err}", path.display()));
+    }
+    let _ = fs::remove_dir(&staging_dir);
+    Ok(listener)
+}
 
 enum ControlListener {
     Unix(UnixListener),
@@ -232,43 +379,16 @@ fn start_unix(
     workers: usize,
     queue_capacity: usize,
 ) -> Result<ControlServer, String> {
-    match UnixStream::connect(&path) {
-        Ok(_) => {
-            return Err(format!(
-                "control socket {} is already in use",
-                path.display()
-            ));
-        }
-        Err(err)
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOENT) | Some(libc::ECONNREFUSED)
-            ) =>
-        {
-            let _ = fs::remove_file(&path);
-        }
-        Err(err) => {
-            return Err(format!("check control socket {}: {err}", path.display()));
-        }
-    }
-    let listener = UnixListener::bind(&path)
-        .map_err(|e| format!("bind control socket {}: {e}", path.display()))?;
-    if let Err(err) = raise_listen_backlog(
-        listener.as_raw_fd(),
+    let listener = bind_unix_listener_secure(
+        &path,
         listen_backlog_for_queue(queue_capacity),
-    ) {
+        "control socket",
+    )?;
+    if let Err(err) = listener.set_nonblocking(true) {
         drop(listener);
         let _ = fs::remove_file(&path);
-        return Err(format!("control socket listen backlog: {err}"));
+        return Err(format!("control socket nonblocking: {err}"));
     }
-    if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
-        drop(listener);
-        let _ = fs::remove_file(&path);
-        return Err(format!("chmod control socket {}: {err}", path.display()));
-    }
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("control socket nonblocking: {e}"))?;
     observe::info(format_args!("control socket {}", path.display()));
     spawn_control(
         ControlListener::Unix(listener),
@@ -580,10 +700,27 @@ fn serve(
     stop: &AtomicBool,
 ) {
     let fd = stream.as_raw_fd();
+    if matches!(stream, ControlStream::Unix(_)) {
+        match verify_unix_peer_cred(fd) {
+            Ok(true) => {}
+            Ok(false) => {
+                let reply = format!("error errno={} permission denied\n", libc::EACCES);
+                let _ = stream.write_all(reply.as_bytes());
+                return;
+            }
+            Err(err) => {
+                observe::warn(format_args!("control socket SO_PEERCRED failed: {err}"));
+                let reply = format!("error errno={} permission denied\n", libc::EACCES);
+                let _ = stream.write_all(reply.as_bytes());
+                return;
+            }
+        }
+    }
     set_io_timeout(fd);
     let deadline = Instant::now() + CONTROL_IO_TIMEOUT;
     let mut buf = [0u8; 1024];
     let mut n = 0usize;
+    let mut saw_newline = false;
     while n < buf.len() {
         match poll_readable_until(fd, deadline, stop) {
             Ok(true) => {}
@@ -594,12 +731,17 @@ fn serve(
             Ok(got) => {
                 n += got;
                 if buf[..n].contains(&b'\n') {
+                    saw_newline = true;
                     break;
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return,
         }
+    }
+    if n == buf.len() && !saw_newline {
+        reject_busy(stream, b"error command too long\n");
+        return;
     }
     let line = String::from_utf8_lossy(&buf[..n]);
     let line = line.trim();
@@ -689,10 +831,10 @@ pub fn default_control_dir() -> PathBuf {
     default_control_dir_for(euid, xdg.as_deref(), &std::env::temp_dir())
 }
 
-/// Create and validate the auto-derived control socket directory.
+/// Create and validate a control socket directory.
 ///
-/// Rejects relative paths, symlinks, and non-directories. When running
-/// non-root (`euid != 0`), enforces ownership by the current effective UID and
+/// Rejects relative paths, symlinks, and non-directories. For both root and
+/// non-root processes, enforces ownership by the current effective UID and
 /// mode `0700` (no group/other bits), returning an error instead of binding
 /// inside an untrusted directory (e.g. a pre-created path in shared `/tmp`).
 pub fn ensure_default_control_dir(dir: &Path) -> Result<(), String> {
@@ -702,8 +844,6 @@ pub fn ensure_default_control_dir(dir: &Path) -> Result<(), String> {
 }
 
 fn ensure_default_control_dir_for(dir: &Path, euid: u32) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-
     if !dir.is_absolute() {
         return Err(format!(
             "control socket dir {} must be an absolute path",
@@ -720,7 +860,10 @@ fn ensure_default_control_dir_for(dir: &Path, euid: u32) -> Result<(), String> {
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder
+                .create(dir)
                 .map_err(|e| format!("create control socket dir {}: {e}", dir.display()))?;
         }
         Err(err) => {
@@ -736,29 +879,24 @@ fn ensure_default_control_dir_for(dir: &Path, euid: u32) -> Result<(), String> {
             dir.display()
         ));
     }
-    if euid != 0 {
-        if meta.uid() != euid {
-            return Err(format!(
-                "control socket dir {} is owned by uid {}, expected {euid}",
-                dir.display(),
-                meta.uid()
-            ));
-        }
-        if (meta.mode() & 0o077) != 0 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("chmod 0700 control socket dir {}: {e}", dir.display()))?;
-        }
-        let verified = fs::symlink_metadata(dir)
-            .map_err(|e| format!("stat control socket dir {}: {e}", dir.display()))?;
-        if !verified.file_type().is_dir()
-            || verified.uid() != euid
-            || (verified.mode() & 0o077) != 0
-        {
-            return Err(format!(
-                "control socket dir {} failed ownership/permission verification",
-                dir.display()
-            ));
-        }
+    if meta.uid() != euid {
+        return Err(format!(
+            "control socket dir {} is owned by uid {}, expected {euid}",
+            dir.display(),
+            meta.uid()
+        ));
+    }
+    if (meta.mode() & 0o077) != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 0700 control socket dir {}: {e}", dir.display()))?;
+    }
+    let verified = fs::symlink_metadata(dir)
+        .map_err(|e| format!("stat control socket dir {}: {e}", dir.display()))?;
+    if !verified.file_type().is_dir() || verified.uid() != euid || (verified.mode() & 0o077) != 0 {
+        return Err(format!(
+            "control socket dir {} failed ownership/permission verification",
+            dir.display()
+        ));
     }
     Ok(())
 }
@@ -1314,17 +1452,107 @@ mod tests {
         let err = ensure_default_control_dir_for(&owned, other_uid).unwrap_err();
         assert!(err.contains("owned by uid"), "{err}");
 
-        // Non-root check tightens loose permissions to 0700 when owned by euid.
-        if actual_uid != 0 {
-            ensure_default_control_dir_for(&owned, actual_uid).unwrap();
-            assert_eq!(fs::symlink_metadata(&owned).unwrap().mode() & 0o777, 0o700);
-        } else {
-            // When running tests as root, verify creating a new directory succeeds.
+        // Both root and non-root checks tighten loose permissions to 0700 when owned by euid.
+        ensure_default_control_dir_for(&owned, actual_uid).unwrap();
+        assert_eq!(fs::symlink_metadata(&owned).unwrap().mode() & 0o777, 0o700);
+        if actual_uid == 0 {
             let created = root.join("root-created");
             ensure_default_control_dir_for(&created, 0).unwrap();
-            assert!(fs::symlink_metadata(&created).unwrap().file_type().is_dir());
+            assert_eq!(
+                fs::symlink_metadata(&created).unwrap().mode() & 0o777,
+                0o700
+            );
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlong_command_without_newline_is_rejected_without_truncation() {
+        let server = ControlServer::start(parse_endpoint("127.0.0.1:0").unwrap()).unwrap();
+        let ListenAddr::Tcp(addr) = *server.bound() else {
+            panic!("bound address is not tcp");
+        };
+
+        // Prefix looks like a valid `STATS` command, padded past 1024 bytes with no newline.
+        let mut payload = b"STATS ".to_vec();
+        payload.resize(1200, b'a');
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(&payload).unwrap();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "error command too long\n");
+
+        // Exact 1024-byte frame with trailing newline is still accepted.
+        let mut ok_payload = b"STATS ".to_vec();
+        ok_payload.resize(1023, b' ');
+        ok_payload.push(b'\n');
+        let mut stream2 = TcpStream::connect(addr).unwrap();
+        stream2
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream2.write_all(&ok_payload).unwrap();
+        let _ = stream2.shutdown(std::net::Shutdown::Write);
+        let mut reply2 = String::new();
+        stream2.read_to_string(&mut reply2).unwrap();
+        assert!(reply2.starts_with("ok\n"), "{reply2}");
+
+        drop(server);
+    }
+
+    #[test]
+    fn unix_control_socket_enforces_0700_dir_0600_mode_and_refuses_symlinks() {
+        let root =
+            std::env::temp_dir().join(format!("cubestor-ctl-secure-bind-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sock = root.join("daemon.ctl");
+        let server = ControlServer::start(ListenAddr::Unix(sock.clone())).unwrap();
+
+        // Parent dir was tightened to 0700, socket is 0600, and no staging dir remains.
+        assert_eq!(fs::symlink_metadata(&root).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::symlink_metadata(&sock).unwrap().mode() & 0o777, 0o600);
+        let entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["daemon.ctl".to_string()]);
+
+        // Authorized peer (same UID) can connect and query STATS.
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        stream.write_all(b"STATS\n").unwrap();
+        let mut body = String::new();
+        stream.read_to_string(&mut body).unwrap();
+        assert!(body.starts_with("ok\n"), "{body}");
+
+        drop(server);
+
+        // Symlink at target socket path is rejected.
+        let decoy = root.join("decoy");
+        fs::write(&decoy, b"x").unwrap();
+        std::os::unix::fs::symlink(&decoy, &sock).unwrap();
+        let err = match ControlServer::start(ListenAddr::Unix(sock.clone())) {
+            Ok(_) => panic!("expected symlink target to be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.contains("refusing symlinks"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_uid_authorization_allows_same_uid_and_root_only() {
+        assert!(peer_uid_authorized(1000, 1000));
+        assert!(peer_uid_authorized(0, 1000));
+        assert!(peer_uid_authorized(0, 0));
+        assert!(!peer_uid_authorized(1001, 1000));
+        assert!(!peer_uid_authorized(1000, 0));
     }
 }

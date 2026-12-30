@@ -139,7 +139,11 @@ struct StartupSignalGuard {
 }
 
 impl StartupSignalGuard {
-    fn start(sig_read: &OwnedFd, backend: std::sync::Arc<dyn cubestor::core::Backend>) -> Self {
+    fn start(
+        sig_read: &OwnedFd,
+        backend: std::sync::Arc<dyn cubestor::core::Backend>,
+        startup_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         let mut fds = [-1 as RawFd; 2];
         // SAFETY: `fds` is a valid 2-element array for `pipe2`.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
@@ -182,6 +186,7 @@ impl StartupSignalGuard {
                         break;
                     }
                     if (pfds[0].revents & libc::POLLIN) != 0 && drain_signals_raw(sig_fd) {
+                        startup_stop.store(true, Ordering::Release);
                         backend.begin_shutdown();
                         // Re-queue a stop byte so the main signal loop exits
                         // immediately if startup happens to finish concurrently.
@@ -602,10 +607,32 @@ fn run() -> Result<i32, String> {
         Ok(fd) => fd,
         Err(err) => return fail_startup(&mut notify, err),
     };
+    let startup_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let server = {
-        let _startup_sig = StartupSignalGuard::start(&sig_read, std::sync::Arc::clone(&backend));
-        match config::start_frontend(&frontend, &common, std::sync::Arc::clone(&backend)) {
+        let _startup_sig = StartupSignalGuard::start(
+            &sig_read,
+            std::sync::Arc::clone(&backend),
+            std::sync::Arc::clone(&startup_stop),
+        );
+        match config::start_frontend_with_stop(
+            &frontend,
+            &common,
+            std::sync::Arc::clone(&backend),
+            Some(std::sync::Arc::clone(&startup_stop)),
+        ) {
             Ok(server) => server,
+            Err(err) if startup_stop.load(Ordering::Acquire) => {
+                observe::info(format_args!(
+                    "cubestord interrupted by signal during startup: {}",
+                    err.message
+                ));
+                backend.shutdown();
+                if let Some(ref pf) = common.pidfile {
+                    let _ = fs::remove_file(pf);
+                }
+                drop(pidfile_lock);
+                return Ok(0);
+            }
             Err(err) => return fail_startup(&mut notify, err.message),
         }
     };

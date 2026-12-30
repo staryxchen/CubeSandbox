@@ -41,9 +41,9 @@ pub const DEFAULT_UBLK_QUEUE_DEPTH: u16 = 16;
 static BIND_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub use server::{
-    cleanup_stale_bindings, rpc_attach, rpc_detach_all, rpc_detach_dev, rpc_detach_name, rpc_list,
-    rpc_lookup, rpc_lookup_dev, AttachRequest, AttachResponse, DetachedDevice, ListedDevice,
-    UblkConfig, UblkServer,
+    cleanup_stale_bindings, default_ublk_unix_socket, rpc_attach, rpc_detach_all, rpc_detach_dev,
+    rpc_detach_name, rpc_list, rpc_lookup, rpc_lookup_dev, AttachRequest, AttachResponse,
+    DetachedDevice, ListedDevice, UblkConfig, UblkServer,
 };
 
 /// Persisted mapping metadata for one attached ublk device.

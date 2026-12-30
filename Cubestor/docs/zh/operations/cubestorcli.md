@@ -359,7 +359,7 @@ ublk：
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
-| `--listen` | 配置里的 ublk 地址（`127.0.0.1:10810`） | 守护进程 ublk 本机回环 TCP 控制地址 |
+| `--listen` | 配置里的 ublk 地址（`127.0.0.1:10810`） | 守护进程 ublk 本机地址（写类 `attach`/`detach` 会自动优先使用 `<control-dir>/<ip>-<port>.ublk.sock` 或 `$ublk_unix_socket` 完成 `SO_PEERCRED` 认证） |
 | `--control` | 配置里的 `control-socket` 或 `<control-dir>/<ip>-<port>.ctl`（root 为 `/run/cubestor/control`，非 root 回退 `$XDG_RUNTIME_DIR`/`$TMPDIR`） | 守护进程 Unix 控制套接字（供 `--reclaimable` 使用） |
 | `--device` | 内核自选空闲 `/dev/ublkbN` | 指定 `/dev/ublkbN` 设备 |
 | `--readonly` | 可写 | 只读挂载 |

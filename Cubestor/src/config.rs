@@ -1336,6 +1336,15 @@ pub fn start_frontend(
     common: &CommonConfig,
     backend: std::sync::Arc<dyn Backend>,
 ) -> Result<Box<dyn Frontend>> {
+    start_frontend_with_stop(cfg, common, backend, None)
+}
+
+pub fn start_frontend_with_stop(
+    cfg: &FrontendConfig,
+    common: &CommonConfig,
+    backend: std::sync::Arc<dyn Backend>,
+    startup_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Box<dyn Frontend>> {
     match cfg {
         FrontendConfig::Nbd(nbd) => {
             let server = NbdServer::start_with_accept_queue(
@@ -1387,6 +1396,9 @@ pub fn start_frontend(
                     bind_dir: PathBuf::from(UBLK_BIND_DIR),
                     bindings_dir: PathBuf::from(crate::bindings::BINDINGS_DIR),
                     control_endpoint,
+                    unix_socket: None,
+                    allow_tcp_mutate: false,
+                    startup_stop,
                 },
                 backend,
                 common.accept_queue,

@@ -17,13 +17,14 @@
 //! `UBLK_F_USER_RECOVERY` takeover on daemon restart.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -61,11 +62,73 @@ const CONTROL_IO_TIMEOUT_SECS: i64 = 60;
 const MAX_IO_BYTES_CAP: u32 = 512 * 1024;
 const MAX_QUEUE_DEPTH: u16 = 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTROL_THREAD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Linux 6.6 `UBLK_DAEMON_MONITOR_PERIOD` is 5s (`5 * HZ`); allow comfortable
 /// headroom for all devices to transition `LIVE` -> `QUIESCED` on restart.
 const RECOVERY_STATE_WAIT: Duration = Duration::from_secs(15);
 const RECOVERY_OPEN_WAIT: Duration = Duration::from_secs(3);
 const DEVICE_READY_WAIT: Duration = Duration::from_secs(10);
+
+/// Default controlled Unix domain socket path for a ublk daemon listening on
+/// loopback TCP `listen`. Placed inside [`crate::control::default_control_dir`]
+/// (`0700`) with mode `0600` and distinct from the daemon stats/flags `.ctl`
+/// socket.
+pub fn default_ublk_unix_socket(listen: SocketAddr) -> PathBuf {
+    let ip = listen.ip().to_string().replace(':', "_");
+    crate::control::default_control_dir().join(format!("{ip}-{}.ublk.sock", listen.port()))
+}
+
+enum UblkControlStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl UblkControlStream {
+    fn is_unix(&self) -> bool {
+        matches!(self, UblkControlStream::Unix(_))
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            UblkControlStream::Unix(s) => s.set_nonblocking(nonblocking),
+            UblkControlStream::Tcp(s) => s.set_nonblocking(nonblocking),
+        }
+    }
+}
+
+impl Read for UblkControlStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            UblkControlStream::Unix(s) => s.read(buf),
+            UblkControlStream::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for UblkControlStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            UblkControlStream::Unix(s) => s.write(buf),
+            UblkControlStream::Tcp(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            UblkControlStream::Unix(s) => s.flush(),
+            UblkControlStream::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+impl AsRawFd for UblkControlStream {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            UblkControlStream::Unix(s) => s.as_raw_fd(),
+            UblkControlStream::Tcp(s) => s.as_raw_fd(),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct UblkConfig {
@@ -78,6 +141,9 @@ pub struct UblkConfig {
     pub bind_dir: PathBuf,
     pub bindings_dir: PathBuf,
     pub control_endpoint: String,
+    pub unix_socket: Option<PathBuf>,
+    pub allow_tcp_mutate: bool,
+    pub startup_stop: Option<Arc<AtomicBool>>,
 }
 
 impl UblkConfig {
@@ -92,6 +158,9 @@ impl UblkConfig {
             bind_dir: PathBuf::from(BIND_DIR),
             bindings_dir: PathBuf::from(BINDINGS_DIR),
             control_endpoint: String::new(),
+            unix_socket: None,
+            allow_tcp_mutate: false,
+            startup_stop: None,
         }
     }
 }
@@ -117,12 +186,51 @@ struct DeviceTable {
     detaching: HashSet<u32>,
 }
 
+struct ControlWorkerLatch {
+    active: Mutex<usize>,
+    done: Condvar,
+}
+
+impl ControlWorkerLatch {
+    fn new(count: usize) -> Self {
+        Self {
+            active: Mutex::new(count),
+            done: Condvar::new(),
+        }
+    }
+
+    fn worker_exited(&self) {
+        let mut active = lock_unpoison(&self.active);
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.done.notify_all();
+        }
+    }
+
+    fn wait_all(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut active = lock_unpoison(&self.active);
+        while *active > 0 {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, _) = self
+                .done
+                .wait_timeout(active, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            active = guard;
+        }
+        true
+    }
+}
+
 struct ServerShared {
     backend: Arc<dyn Backend>,
     pool: WorkerPool,
     table: Mutex<DeviceTable>,
     bound: SocketAddr,
     readonly: bool,
+    allow_tcp_mutate: bool,
     default_io_queues: u16,
     default_queue_depth: u16,
     max_io_bytes_cap: u32,
@@ -131,17 +239,20 @@ struct ServerShared {
     control_endpoint: Mutex<String>,
     dev_flags: u64,
     online_cpus: usize,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     #[cfg(test)]
     clients: AtomicUsize,
 }
 
 pub struct UblkServer {
     shared: Arc<ServerShared>,
+    unix_socket_path: Option<PathBuf>,
     wake_write: Option<OwnedFd>,
     listener_thread: Option<JoinHandle<()>>,
-    control_queue: Arc<BoundedQueue<TcpStream>>,
+    control_queue: Arc<BoundedQueue<UblkControlStream>>,
+    control_latch: Arc<ControlWorkerLatch>,
     control_threads: Vec<JoinHandle<()>>,
+    control_shutdown_timeout: Duration,
 }
 
 impl UblkServer {
@@ -190,9 +301,34 @@ impl UblkServer {
             .local_addr()
             .map_err(|e| Error::from_io("ublk local_addr", e))?;
 
+        let unix_socket_path = cfg
+            .unix_socket
+            .unwrap_or_else(|| default_ublk_unix_socket(bound));
+        let unix_listener = crate::control::bind_unix_listener_secure(
+            &unix_socket_path,
+            listen_backlog_for_queue(accept_queue),
+            "ublk control socket",
+        )
+        .map_err(Error::eio)?;
+        if let Err(err) = unix_listener.set_nonblocking(true) {
+            drop(unix_listener);
+            let _ = fs::remove_file(&unix_socket_path);
+            return Err(Error::from_io("ublk unix nonblocking", err));
+        }
+
         let threads = cfg.threads.unwrap_or_else(default_worker_threads).max(1);
-        let pool =
-            WorkerPool::start(threads).map_err(|e| Error::from_io("start ublk workers", e))?;
+        let pool = match WorkerPool::start(threads) {
+            Ok(pool) => pool,
+            Err(e) => {
+                drop(unix_listener);
+                let _ = fs::remove_file(&unix_socket_path);
+                return Err(Error::from_io("start ublk workers", e));
+            }
+        };
+
+        let stop = cfg
+            .startup_stop
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
         let shared = Arc::new(ServerShared {
             backend,
@@ -200,6 +336,7 @@ impl UblkServer {
             table: Mutex::new(DeviceTable::default()),
             bound,
             readonly: cfg.readonly,
+            allow_tcp_mutate: cfg.allow_tcp_mutate,
             default_io_queues: cfg.io_queues,
             default_queue_depth: cfg.queue_depth,
             max_io_bytes_cap,
@@ -208,21 +345,41 @@ impl UblkServer {
             control_endpoint: Mutex::new(cfg.control_endpoint),
             dev_flags,
             online_cpus: crate::frontend::online_cpus(),
-            stop: AtomicBool::new(false),
+            stop,
             #[cfg(test)]
             clients: AtomicUsize::new(0),
         });
 
         let recovered = recover_existing_devices(&shared);
+        if shared.stop.load(Ordering::Acquire) {
+            shared.pool.shutdown();
+            shared.backend.shutdown();
+            {
+                let mut tbl = lock_unpoison(&shared.table);
+                tbl.devices.clear();
+                tbl.by_export.clear();
+            }
+            drop(unix_listener);
+            let _ = fs::remove_file(&unix_socket_path);
+            return Err(Error::new(
+                libc::EINTR,
+                "ublk startup recovery interrupted by signal",
+            ));
+        }
         observe::info(format_args!(
-            "ublk listening {bound} threads {threads} accept-queue {accept_queue} io-queues {} queue-depth {} max-io-size {max_io_bytes_cap} readonly {} recovered {recovered}",
-            cfg.io_queues, cfg.queue_depth, cfg.readonly
+            "ublk listening {bound} unix {} threads {threads} accept-queue {accept_queue} io-queues {} queue-depth {} max-io-size {max_io_bytes_cap} readonly {} recovered {recovered}",
+            unix_socket_path.display(),
+            cfg.io_queues,
+            cfg.queue_depth,
+            cfg.readonly
         ));
 
         let mut fds = [-1 as RawFd; 2];
         // SAFETY: `fds` is a valid 2-element array for `pipe2`.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
             shared.pool.shutdown();
+            drop(unix_listener);
+            let _ = fs::remove_file(&unix_socket_path);
             return Err(Error::from_io("pipe2", io::Error::last_os_error()));
         }
         // SAFETY: `pipe2` succeeded; both fds are owned exclusively here.
@@ -231,13 +388,15 @@ impl UblkServer {
 
         let control_queue = Arc::new(BoundedQueue::new(accept_queue));
         let control_workers = threads.clamp(UBLK_CONTROL_WORKERS_MIN, UBLK_CONTROL_WORKERS_MAX);
+        let control_latch = Arc::new(ControlWorkerLatch::new(control_workers));
         let mut control_threads = Vec::with_capacity(control_workers);
         for i in 0..control_workers {
             let q = Arc::clone(&control_queue);
             let s = Arc::clone(&shared);
+            let latch = Arc::clone(&control_latch);
             match thread::Builder::new()
                 .name(format!("cubestord-ublk-ctl-{i}"))
-                .spawn(move || control_worker(q, s))
+                .spawn(move || control_worker(q, s, latch))
             {
                 Ok(h) => control_threads.push(h),
                 Err(e) => {
@@ -247,6 +406,8 @@ impl UblkServer {
                         let _ = h.join();
                     }
                     shared.pool.shutdown();
+                    drop(unix_listener);
+                    let _ = fs::remove_file(&unix_socket_path);
                     return Err(Error::from_io("spawn ublk control worker", e));
                 }
             }
@@ -256,8 +417,15 @@ impl UblkServer {
         let accept_queue_ref = Arc::clone(&control_queue);
         let listener_thread = match thread::Builder::new()
             .name("cubestord-ublk-accept".to_string())
-            .spawn(move || accept_loop(listener, wake_read, accept_queue_ref, accept_shared))
-        {
+            .spawn(move || {
+                accept_loop(
+                    listener,
+                    Some(unix_listener),
+                    wake_read,
+                    accept_queue_ref,
+                    accept_shared,
+                )
+            }) {
             Ok(h) => h,
             Err(e) => {
                 shared.stop.store(true, Ordering::Release);
@@ -266,21 +434,29 @@ impl UblkServer {
                     let _ = h.join();
                 }
                 shared.pool.shutdown();
+                let _ = fs::remove_file(&unix_socket_path);
                 return Err(Error::from_io("spawn ublk accept", e));
             }
         };
 
         Ok(Self {
             shared,
+            unix_socket_path: Some(unix_socket_path),
             wake_write: Some(wake_write),
             listener_thread: Some(listener_thread),
             control_queue,
+            control_latch,
             control_threads,
+            control_shutdown_timeout: CONTROL_THREAD_SHUTDOWN_TIMEOUT,
         })
     }
 
     pub fn bound_addr(&self) -> SocketAddr {
         self.shared.bound
+    }
+
+    pub fn bound_unix_socket(&self) -> Option<&Path> {
+        self.unix_socket_path.as_deref()
     }
 
     pub fn shutdown(mut self) {
@@ -301,8 +477,18 @@ impl UblkServer {
             let _ = h.join();
         }
         self.control_queue.close();
-        for h in self.control_threads.drain(..) {
-            let _ = h.join();
+        if self.control_latch.wait_all(self.control_shutdown_timeout) {
+            for h in self.control_threads.drain(..) {
+                let _ = h.join();
+            }
+        } else {
+            let stuck = *lock_unpoison(&self.control_latch.active);
+            observe::warn(format_args!(
+                "ublk shutdown timed out after {:?} waiting for {stuck} control worker(s); proceeding with pool and backend shutdown",
+                self.control_shutdown_timeout
+            ));
+            // Detach stuck control threads so we never block pool/backend flush indefinitely.
+            self.control_threads.clear();
         }
 
         // Stop workers first without sending `STOP_DEV`, so no I/O is in flight
@@ -321,12 +507,19 @@ impl UblkServer {
             tbl.devices.clear();
             tbl.by_export.clear();
         }
+
+        if let Some(path) = self.unix_socket_path.take() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
 impl Drop for UblkServer {
     fn drop(&mut self) {
-        if self.listener_thread.is_some() || self.wake_write.is_some() {
+        if self.listener_thread.is_some()
+            || self.wake_write.is_some()
+            || self.unix_socket_path.is_some()
+        {
             self.shutdown_inner();
         }
     }
@@ -339,11 +532,15 @@ impl Frontend for UblkServer {
 
     fn run_env(&self) -> Vec<(&'static str, String)> {
         let addr = self.shared.bound;
-        vec![
+        let mut vars = vec![
             ("CUBESTOR_FRONTEND", "ublk".to_string()),
             ("ublk_addr", addr.ip().to_string()),
             ("ublk_port", addr.port().to_string()),
-        ]
+        ];
+        if let Some(path) = &self.unix_socket_path {
+            vars.push(("ublk_unix_socket", path.to_string_lossy().into_owned()));
+        }
+        vars
     }
 
     fn bound_endpoint(&self) -> Option<String> {
@@ -387,7 +584,18 @@ fn probe_kernel_features() -> Result<u64> {
     Ok(flags)
 }
 
-fn control_worker(queue: Arc<BoundedQueue<TcpStream>>, shared: Arc<ServerShared>) {
+fn control_worker(
+    queue: Arc<BoundedQueue<UblkControlStream>>,
+    shared: Arc<ServerShared>,
+    latch: Arc<ControlWorkerLatch>,
+) {
+    struct ExitGuard(Arc<ControlWorkerLatch>);
+    impl Drop for ExitGuard {
+        fn drop(&mut self) {
+            self.0.worker_exited();
+        }
+    }
+    let _guard = ExitGuard(latch);
     while let Some(stream) = queue.pop() {
         #[cfg(test)]
         shared.clients.fetch_add(1, Ordering::AcqRel);
@@ -397,16 +605,31 @@ fn control_worker(queue: Arc<BoundedQueue<TcpStream>>, shared: Arc<ServerShared>
     }
 }
 
+fn enqueue_control_stream(stream: UblkControlStream, queue: &BoundedQueue<UblkControlStream>) {
+    if let Err(stream) = queue.push(stream) {
+        let total = observe::ublk_control_rejected();
+        let cap = queue.capacity();
+        if should_log_rate_limited(total) {
+            observe::warn(format_args!(
+                "ublk control connection queue full ({cap}), rejecting client (rejected_total={total})"
+            ));
+        }
+        let reply = format!("error busy: ublk control connection queue full ({cap})\n");
+        crate::control::reject_busy(stream, reply.as_bytes());
+    }
+}
+
 fn accept_loop(
-    listener: TcpListener,
+    tcp_listener: TcpListener,
+    unix_listener: Option<UnixListener>,
     wake: OwnedFd,
-    queue: Arc<BoundedQueue<TcpStream>>,
+    queue: Arc<BoundedQueue<UblkControlStream>>,
     shared: Arc<ServerShared>,
 ) {
     let mut accept_errors = 0u64;
     let mut pfds = [
         libc::pollfd {
-            fd: listener.as_raw_fd(),
+            fd: tcp_listener.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -415,12 +638,19 @@ fn accept_loop(
             events: libc::POLLIN,
             revents: 0,
         },
+        libc::pollfd {
+            fd: unix_listener.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
     ];
+    let nfds = if unix_listener.is_some() { 3 } else { 2 };
     loop {
-        pfds[0].revents = 0;
-        pfds[1].revents = 0;
-        // SAFETY: `pfds` contains 2 valid `pollfd` entries.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        for pfd in &mut pfds[..nfds] {
+            pfd.revents = 0;
+        }
+        // SAFETY: `pfds[..nfds]` contains `nfds` valid `pollfd` entries.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, -1) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -430,46 +660,85 @@ fn accept_loop(
         if shared.stop.load(Ordering::Acquire) || (pfds[1].revents & libc::POLLIN) != 0 {
             break;
         }
-        if (pfds[0].revents & libc::POLLIN) == 0 {
-            continue;
-        }
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    if shared.stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if let Err(stream) = queue.push(stream) {
-                        let total = observe::ublk_control_rejected();
-                        let cap = queue.capacity();
-                        if should_log_rate_limited(total) {
-                            observe::warn(format_args!(
-                                "ublk control connection queue full ({cap}), rejecting client (rejected_total={total})"
-                            ));
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            loop {
+                match tcp_listener.accept() {
+                    Ok((stream, _)) => {
+                        if shared.stop.load(Ordering::Acquire) {
+                            break;
                         }
-                        let reply =
-                            format!("error busy: ublk control connection queue full ({cap})\n");
-                        crate::control::reject_busy(stream, reply.as_bytes());
+                        enqueue_control_stream(UblkControlStream::Tcp(stream), &queue);
+                    }
+                    Err(err) => match classify_accept_error(&err) {
+                        AcceptErrorAction::Break => break,
+                        AcceptErrorAction::Retry => continue,
+                        AcceptErrorAction::Backoff => {
+                            accept_errors += 1;
+                            if should_log_rate_limited(accept_errors) {
+                                observe::warn(format_args!(
+                                    "ublk control accept failed ({err}), backing off (errors_total={accept_errors})"
+                                ));
+                            }
+                            wait_accept_backoff(wake.as_raw_fd(), &shared.stop, 25);
+                            break;
+                        }
+                        AcceptErrorAction::Fatal => {
+                            observe::warn(format_args!("ublk control accept fatal error: {err}"));
+                            return;
+                        }
+                    },
+                }
+            }
+        }
+        if let Some(ref unix_listener) = unix_listener {
+            if (pfds[2].revents & libc::POLLIN) != 0 {
+                loop {
+                    match unix_listener.accept() {
+                        Ok((stream, _)) => {
+                            if shared.stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            match crate::control::verify_unix_peer_cred(stream.as_raw_fd()) {
+                                Ok(true) => {
+                                    enqueue_control_stream(UblkControlStream::Unix(stream), &queue);
+                                }
+                                Ok(false) => {
+                                    let reply =
+                                        format!("error errno={} permission denied\n", libc::EACCES);
+                                    crate::control::reject_busy(stream, reply.as_bytes());
+                                }
+                                Err(err) => {
+                                    observe::warn(format_args!(
+                                        "ublk unix control SO_PEERCRED failed: {err}"
+                                    ));
+                                    let reply =
+                                        format!("error errno={} permission denied\n", libc::EACCES);
+                                    crate::control::reject_busy(stream, reply.as_bytes());
+                                }
+                            }
+                        }
+                        Err(err) => match classify_accept_error(&err) {
+                            AcceptErrorAction::Break => break,
+                            AcceptErrorAction::Retry => continue,
+                            AcceptErrorAction::Backoff => {
+                                accept_errors += 1;
+                                if should_log_rate_limited(accept_errors) {
+                                    observe::warn(format_args!(
+                                        "ublk unix control accept failed ({err}), backing off (errors_total={accept_errors})"
+                                    ));
+                                }
+                                wait_accept_backoff(wake.as_raw_fd(), &shared.stop, 25);
+                                break;
+                            }
+                            AcceptErrorAction::Fatal => {
+                                observe::warn(format_args!(
+                                    "ublk unix control accept fatal error: {err}"
+                                ));
+                                return;
+                            }
+                        },
                     }
                 }
-                Err(err) => match classify_accept_error(&err) {
-                    AcceptErrorAction::Break => break,
-                    AcceptErrorAction::Retry => continue,
-                    AcceptErrorAction::Backoff => {
-                        accept_errors += 1;
-                        if should_log_rate_limited(accept_errors) {
-                            observe::warn(format_args!(
-                                "ublk control accept failed ({err}), backing off (errors_total={accept_errors})"
-                            ));
-                        }
-                        wait_accept_backoff(wake.as_raw_fd(), &shared.stop, 25);
-                        break;
-                    }
-                    AcceptErrorAction::Fatal => {
-                        observe::warn(format_args!("ublk control accept fatal error: {err}"));
-                        return;
-                    }
-                },
             }
         }
     }
@@ -500,7 +769,8 @@ fn set_socket_timeout(fd: RawFd, secs: i64) {
     }
 }
 
-fn serve_client(mut stream: TcpStream, shared: &ServerShared) {
+fn serve_client(mut stream: UblkControlStream, shared: &ServerShared) {
+    let allow_mutate = stream.is_unix() || shared.allow_tcp_mutate;
     let _ = stream.set_nonblocking(false);
     let fd = stream.as_raw_fd();
     set_socket_timeout(fd, CONTROL_READ_TIMEOUT_SECS);
@@ -527,7 +797,7 @@ fn serve_client(mut stream: TcpStream, shared: &ServerShared) {
         }
     }
     if n == buf.len() && !saw_newline {
-        let _ = stream.write_all(b"error command too long\n");
+        crate::control::reject_busy(stream, b"error command too long\n");
         return;
     }
     let line = String::from_utf8_lossy(&buf[..n]);
@@ -535,11 +805,11 @@ fn serve_client(mut stream: TcpStream, shared: &ServerShared) {
     if line.is_empty() {
         return;
     }
-    let reply = handle_command(shared, line);
+    let reply = handle_command(shared, line, allow_mutate);
     let _ = stream.write_all(reply.as_bytes());
 }
 
-fn handle_command(shared: &ServerShared, line: &str) -> String {
+fn handle_command(shared: &ServerShared, line: &str, allow_mutate: bool) -> String {
     if shared.stop.load(Ordering::Acquire) {
         return "error daemon is stopping\n".to_string();
     }
@@ -548,8 +818,24 @@ fn handle_command(shared: &ServerShared, line: &str) -> String {
         return "error empty command\n".to_string();
     };
     match cmd {
-        "ATTACH" => handle_attach_cmd(shared, parts),
-        "DETACH" => handle_detach_cmd(shared, parts),
+        "ATTACH" => {
+            if !allow_mutate {
+                return format!(
+                    "error errno={} ATTACH requires a Unix control socket\n",
+                    libc::EACCES
+                );
+            }
+            handle_attach_cmd(shared, parts)
+        }
+        "DETACH" => {
+            if !allow_mutate {
+                return format!(
+                    "error errno={} DETACH requires a Unix control socket\n",
+                    libc::EACCES
+                );
+            }
+            handle_detach_cmd(shared, parts)
+        }
         "LIST" => handle_list_cmd(shared),
         "LOOKUP" => handle_lookup_cmd(shared, parts),
         "LOOKUP_DEV" => handle_lookup_dev_cmd(shared, parts),
@@ -654,6 +940,9 @@ fn handle_detach_cmd<'a>(
     let mut out = String::from("ok\n");
     let mut errors = Vec::new();
     for id in dev_ids {
+        if shared.stop.load(Ordering::Acquire) {
+            return "error daemon is stopping\n".to_string();
+        }
         match detach_device(shared, id) {
             Ok(binding) => {
                 out.push_str(&format!(
@@ -663,7 +952,12 @@ fn handle_detach_cmd<'a>(
                     binding.export
                 ));
             }
-            Err(err) => errors.push(format!("detach ublkb{id}: {err}")),
+            Err(err) => {
+                if shared.stop.load(Ordering::Acquire) {
+                    return "error daemon is stopping\n".to_string();
+                }
+                errors.push(format!("detach ublkb{id}: {err}"));
+            }
         }
     }
     if !errors.is_empty() {
@@ -1077,6 +1371,9 @@ fn attach_device(
 }
 
 fn detach_device(shared: &ServerShared, dev_id: u32) -> std::result::Result<UblkBinding, String> {
+    if shared.stop.load(Ordering::Acquire) {
+        return Err("daemon is stopping".to_string());
+    }
     let (runtime, worker_indices, binding, major_minor, sysfs_ino) = {
         let mut tbl = lock_unpoison(&shared.table);
         if tbl.detaching.contains(&dev_id) {
@@ -1107,6 +1404,9 @@ fn detach_device(shared: &ServerShared, dev_id: u32) -> std::result::Result<Ublk
                 .sysfs_ino
                 .max(ublk_block_sysfs_ino(dev_id).unwrap_or(0))
         };
+        if shared.stop.load(Ordering::Acquire) {
+            return Err("daemon is stopping".to_string());
+        }
         runtime.mark_stopping();
         shared.pool.drain_device(&worker_indices, dev_id);
         let mut ctrl = UblkControl::open().map_err(|e| format!("open /dev/ublk-control: {e}"))?;
@@ -1115,9 +1415,15 @@ fn detach_device(shared: &ServerShared, dev_id: u32) -> std::result::Result<Ublk
             Err(err) if matches!(err.raw_os_error(), Some(libc::ENODEV) | Some(libc::EINVAL)) => {}
             Err(err) => return Err(format!("ublk STOP_DEV dev {dev_id}: {err}")),
         }
-        if !runtime.wait_queues_drained(DRAIN_TIMEOUT) {
+        if !runtime.wait_queues_drained_or_stop(DRAIN_TIMEOUT, &shared.stop) {
+            if shared.stop.load(Ordering::Acquire) {
+                return Err("daemon is stopping".to_string());
+            }
             shared.pool.force_drop_device(&worker_indices, dev_id);
-            if !runtime.wait_queues_drained(Duration::from_secs(2)) {
+            if !runtime.wait_queues_drained_or_stop(Duration::from_secs(2), &shared.stop) {
+                if shared.stop.load(Ordering::Acquire) {
+                    return Err("daemon is stopping".to_string());
+                }
                 return Err(format!(
                     "timed out waiting for ublkb{dev_id} worker queues to drain"
                 ));
@@ -1216,7 +1522,7 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
     let deadline = Instant::now() + RECOVERY_STATE_WAIT;
     let recovered = AtomicUsize::new(0);
 
-    while !pending.is_empty() {
+    while !pending.is_empty() && !shared.stop.load(Ordering::Acquire) {
         let workers = pending.len().min(shared.pool.worker_count().min(32)).max(1);
         let next = AtomicUsize::new(0);
         let deferred: Mutex<Vec<UblkBinding>> = Mutex::new(Vec::new());
@@ -1230,6 +1536,9 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
                 let recovered = &recovered;
                 let deferred = &deferred;
                 scope.spawn(move || {
+                    if shared.stop.load(Ordering::Acquire) {
+                        return;
+                    }
                     let mut ctrl = match UblkControl::open() {
                         Ok(c) => c,
                         Err(err) => {
@@ -1240,6 +1549,9 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
                         }
                     };
                     loop {
+                        if shared.stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         let idx = next.fetch_add(1, Ordering::Relaxed);
                         let Some(binding) = pending_ref.get(idx) else {
                             break;
@@ -1251,6 +1563,9 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
                             Ok(RecoverStep::Removed) => {}
                             Ok(RecoverStep::WaitQuiesce) => {
                                 lock_unpoison(deferred).push(binding.clone());
+                            }
+                            Ok(RecoverStep::Aborted) => {
+                                break;
                             }
                             Err(err) => {
                                 observe::error(format_args!(
@@ -1266,7 +1581,13 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
 
         pending = lock_unpoison(&deferred).drain(..).collect();
         if !pending.is_empty() {
-            thread::sleep(Duration::from_millis(50));
+            let sleep_until = Instant::now() + Duration::from_millis(50);
+            while Instant::now() < sleep_until {
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
@@ -1277,6 +1598,7 @@ enum RecoverStep {
     Recovered,
     Removed,
     WaitQuiesce,
+    Aborted,
 }
 
 fn recover_one(
@@ -1285,6 +1607,9 @@ fn recover_one(
     binding: &UblkBinding,
     allow_wait: bool,
 ) -> std::result::Result<RecoverStep, String> {
+    if shared.stop.load(Ordering::Acquire) {
+        return Ok(RecoverStep::Aborted);
+    }
     let dev_id = binding.dev_id;
 
     // Verify `sysfs_ino` before touching the kernel device so a reused `dev_id`
@@ -1337,6 +1662,9 @@ fn recover_one(
 
     let open_deadline = Instant::now() + RECOVERY_OPEN_WAIT;
     let (session, effective_ro) = loop {
+        if shared.stop.load(Ordering::Acquire) {
+            return Ok(RecoverStep::Aborted);
+        }
         match open_backend_session(
             shared.backend.as_ref(),
             &binding.export,
@@ -1353,6 +1681,10 @@ fn recover_one(
             Err(err) => return Err(format!("open export '{}': {}", binding.export, err.message)),
         }
     };
+
+    if shared.stop.load(Ordering::Acquire) {
+        return Ok(RecoverStep::Aborted);
+    }
 
     let info = session.info();
 
@@ -1522,14 +1854,20 @@ pub struct ListedDevice {
 }
 
 fn send_rpc(listen: &str, request: &str) -> std::result::Result<Vec<String>, String> {
-    let addr: SocketAddr = listen
-        .parse()
-        .map_err(|_| format!("invalid ublk listen address '{listen}'"))?;
-    if !addr.ip().is_loopback() {
-        return Err(format!("ublk listen '{listen}' must be loopback"));
-    }
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| format!("connect ublk control {listen}: {e}"))?;
+    let addr = crate::control::parse_endpoint(listen)
+        .map_err(|e| format!("invalid ublk control endpoint '{listen}': {e}"))?;
+    let mut stream = match addr {
+        crate::control::ListenAddr::Unix(path) => {
+            let s = UnixStream::connect(&path)
+                .map_err(|e| format!("connect ublk control {listen}: {e}"))?;
+            UblkControlStream::Unix(s)
+        }
+        crate::control::ListenAddr::Tcp(addr) => {
+            let s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+                .map_err(|e| format!("connect ublk control {listen}: {e}"))?;
+            UblkControlStream::Tcp(s)
+        }
+    };
     set_socket_timeout(stream.as_raw_fd(), CONTROL_IO_TIMEOUT_SECS);
     let write_err = stream.write_all(request.as_bytes()).err();
     if let Some(ref e) = write_err {
@@ -1540,7 +1878,14 @@ fn send_rpc(listen: &str, request: &str) -> std::result::Result<Vec<String>, Str
             return Err(format!("write ublk control {listen}: {e}"));
         }
     }
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    match &stream {
+        UblkControlStream::Unix(s) => {
+            let _ = s.shutdown(std::net::Shutdown::Write);
+        }
+        UblkControlStream::Tcp(s) => {
+            let _ = s.shutdown(std::net::Shutdown::Write);
+        }
+    }
     let mut body = String::new();
     if let Err(e) = stream.read_to_string(&mut body) {
         // If `reject_busy` sent an `error ...` line and closed the socket before
@@ -1797,8 +2142,22 @@ pub fn cleanup_stale_bindings(dir: &Path, listen: Option<&str>) {
 mod tests {
     use super::*;
     use crate::core::Session;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Barrier;
 
-    struct DummyBackend;
+    struct DummyBackend {
+        shutdown_called: AtomicBool,
+        begin_shutdown_called: AtomicBool,
+    }
+
+    impl DummyBackend {
+        fn new() -> Self {
+            Self {
+                shutdown_called: AtomicBool::new(false),
+                begin_shutdown_called: AtomicBool::new(false),
+            }
+        }
+    }
 
     impl Backend for DummyBackend {
         fn name(&self) -> &'static str {
@@ -1810,7 +2169,39 @@ mod tests {
         fn open(&self, _export_name: &str, _force_readonly: bool) -> Result<Arc<dyn Session>> {
             Err(Error::new(libc::ENOENT, "unused"))
         }
-        fn shutdown(&self) {}
+        fn begin_shutdown(&self) {
+            self.begin_shutdown_called.store(true, Ordering::Release);
+        }
+        fn shutdown(&self) {
+            self.shutdown_called.store(true, Ordering::Release);
+        }
+    }
+
+    fn make_test_shared(
+        bound: SocketAddr,
+        backend: Arc<dyn Backend>,
+        bind_dir: PathBuf,
+        stop: Arc<AtomicBool>,
+    ) -> Arc<ServerShared> {
+        let pool = WorkerPool::start(1).unwrap();
+        Arc::new(ServerShared {
+            backend,
+            pool,
+            table: Mutex::new(DeviceTable::default()),
+            bound,
+            readonly: false,
+            allow_tcp_mutate: false,
+            default_io_queues: 1,
+            default_queue_depth: 64,
+            max_io_bytes_cap: MAX_IO_BYTES_CAP,
+            bind_dir,
+            bindings_dir: PathBuf::from(BINDINGS_DIR),
+            control_endpoint: Mutex::new(String::new()),
+            dev_flags: 0,
+            online_cpus: 1,
+            stop,
+            clients: AtomicUsize::new(0),
+        })
     }
 
     #[test]
@@ -1821,24 +2212,12 @@ mod tests {
         raise_listen_backlog(listener.as_raw_fd(), listen_backlog_for_queue(queue_cap)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let bound = listener.local_addr().unwrap();
-        let pool = WorkerPool::start(1).unwrap();
-        let shared = Arc::new(ServerShared {
-            backend: Arc::new(DummyBackend),
-            pool,
-            table: Mutex::new(DeviceTable::default()),
+        let shared = make_test_shared(
             bound,
-            readonly: false,
-            default_io_queues: 1,
-            default_queue_depth: 64,
-            max_io_bytes_cap: MAX_IO_BYTES_CAP,
-            bind_dir: std::env::temp_dir(),
-            bindings_dir: PathBuf::from(BINDINGS_DIR),
-            control_endpoint: Mutex::new(String::new()),
-            dev_flags: 0,
-            online_cpus: 1,
-            stop: AtomicBool::new(false),
-            clients: AtomicUsize::new(0),
-        });
+            Arc::new(DummyBackend::new()),
+            std::env::temp_dir(),
+            Arc::new(AtomicBool::new(false)),
+        );
 
         let mut fds = [-1 as RawFd; 2];
         // SAFETY: `fds` is a valid 2-element array for `pipe2`.
@@ -1850,16 +2229,19 @@ mod tests {
         let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
         let queue = Arc::new(BoundedQueue::new(queue_cap));
+        let latch = Arc::new(ControlWorkerLatch::new(workers));
         let mut worker_threads = Vec::with_capacity(workers);
         for _ in 0..workers {
             let q = Arc::clone(&queue);
             let s = Arc::clone(&shared);
-            worker_threads.push(thread::spawn(move || control_worker(q, s)));
+            let l = Arc::clone(&latch);
+            worker_threads.push(thread::spawn(move || control_worker(q, s, l)));
         }
         let shared_thread = Arc::clone(&shared);
         let queue_thread = Arc::clone(&queue);
-        let accept_thread =
-            thread::spawn(move || accept_loop(listener, wake_read, queue_thread, shared_thread));
+        let accept_thread = thread::spawn(move || {
+            accept_loop(listener, None, wake_read, queue_thread, shared_thread)
+        });
 
         // Occupy every control worker thread first.
         let mut active = Vec::with_capacity(workers);
@@ -1951,8 +2333,6 @@ mod tests {
 
     #[test]
     fn ublk_control_fixed_pool_absorbs_concurrent_burst() {
-        use std::sync::Barrier;
-
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         raise_listen_backlog(
             listener.as_raw_fd(),
@@ -1961,24 +2341,12 @@ mod tests {
         .unwrap();
         listener.set_nonblocking(true).unwrap();
         let bound = listener.local_addr().unwrap();
-        let pool = WorkerPool::start(1).unwrap();
-        let shared = Arc::new(ServerShared {
-            backend: Arc::new(DummyBackend),
-            pool,
-            table: Mutex::new(DeviceTable::default()),
+        let shared = make_test_shared(
             bound,
-            readonly: false,
-            default_io_queues: 1,
-            default_queue_depth: 64,
-            max_io_bytes_cap: MAX_IO_BYTES_CAP,
-            bind_dir: std::env::temp_dir(),
-            bindings_dir: PathBuf::from(BINDINGS_DIR),
-            control_endpoint: Mutex::new(String::new()),
-            dev_flags: 0,
-            online_cpus: 1,
-            stop: AtomicBool::new(false),
-            clients: AtomicUsize::new(0),
-        });
+            Arc::new(DummyBackend::new()),
+            std::env::temp_dir(),
+            Arc::new(AtomicBool::new(false)),
+        );
 
         let mut fds = [-1 as RawFd; 2];
         // SAFETY: `fds` is a valid 2-element array for `pipe2`.
@@ -1990,16 +2358,19 @@ mod tests {
         let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
         let queue = Arc::new(BoundedQueue::new(ACCEPT_QUEUE_CAPACITY));
+        let latch = Arc::new(ControlWorkerLatch::new(UBLK_CONTROL_WORKERS_MIN));
         let mut worker_threads = Vec::with_capacity(UBLK_CONTROL_WORKERS_MIN);
         for _ in 0..UBLK_CONTROL_WORKERS_MIN {
             let q = Arc::clone(&queue);
             let s = Arc::clone(&shared);
-            worker_threads.push(thread::spawn(move || control_worker(q, s)));
+            let l = Arc::clone(&latch);
+            worker_threads.push(thread::spawn(move || control_worker(q, s, l)));
         }
         let shared_thread = Arc::clone(&shared);
         let queue_thread = Arc::clone(&queue);
-        let accept_thread =
-            thread::spawn(move || accept_loop(listener, wake_read, queue_thread, shared_thread));
+        let accept_thread = thread::spawn(move || {
+            accept_loop(listener, None, wake_read, queue_thread, shared_thread)
+        });
 
         let n = 128;
         let barrier = Arc::new(Barrier::new(n));
@@ -2030,5 +2401,299 @@ mod tests {
             let _ = h.join();
         }
         shared.pool.shutdown();
+    }
+
+    #[test]
+    fn ublk_loopback_tcp_rejects_mutations_with_eacces_while_unix_socket_allows_authorized_uid() {
+        let root = std::env::temp_dir().join(format!(
+            "cubestor-ublk-auth-boundary-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let unix_path = root.join("ublk.sock");
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        tcp_listener.set_nonblocking(true).unwrap();
+        let bound = tcp_listener.local_addr().unwrap();
+
+        let unix_listener = crate::control::bind_unix_listener_secure(
+            &unix_path,
+            listen_backlog_for_queue(ACCEPT_QUEUE_CAPACITY),
+            "ublk control socket",
+        )
+        .unwrap();
+        unix_listener.set_nonblocking(true).unwrap();
+
+        // Verify 0700 parent dir and 0600 socket permissions immediately on creation.
+        assert_eq!(fs::symlink_metadata(&root).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::symlink_metadata(&unix_path).unwrap().mode() & 0o777,
+            0o600
+        );
+
+        let shared = make_test_shared(
+            bound,
+            Arc::new(DummyBackend::new()),
+            root.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let mut fds = [-1 as RawFd; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        // SAFETY: `pipe2` returned two newly opened fds owned here.
+        let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let queue = Arc::new(BoundedQueue::new(ACCEPT_QUEUE_CAPACITY));
+        let latch = Arc::new(ControlWorkerLatch::new(2));
+        let mut control_threads = Vec::new();
+        for _ in 0..2 {
+            let q = Arc::clone(&queue);
+            let s = Arc::clone(&shared);
+            let l = Arc::clone(&latch);
+            control_threads.push(thread::spawn(move || control_worker(q, s, l)));
+        }
+        let s_accept = Arc::clone(&shared);
+        let q_accept = Arc::clone(&queue);
+        let listener_thread = thread::spawn(move || {
+            accept_loop(
+                tcp_listener,
+                Some(unix_listener),
+                wake_read,
+                q_accept,
+                s_accept,
+            )
+        });
+
+        let server = UblkServer {
+            shared,
+            unix_socket_path: Some(unix_path.clone()),
+            wake_write: Some(wake_write),
+            listener_thread: Some(listener_thread),
+            control_queue: queue,
+            control_latch: latch,
+            control_threads,
+            control_shutdown_timeout: Duration::from_secs(2),
+        };
+
+        let tcp_ep = bound.to_string();
+        let unix_ep = unix_path.to_string_lossy().into_owned();
+        let eacces_tag = format!("errno={}", libc::EACCES);
+
+        // Read-only commands succeed over loopback TCP.
+        assert!(rpc_list(&tcp_ep).unwrap().is_empty());
+        assert_eq!(rpc_lookup(&tcp_ep, "vol").unwrap(), None);
+        assert_eq!(rpc_lookup_dev(&tcp_ep, 0).unwrap(), None);
+
+        // All mutating commands over loopback TCP are rejected with EACCES.
+        let attach_req = AttachRequest {
+            export: "vol",
+            dev_id: None,
+            readonly: false,
+            io_queues: None,
+            queue_depth: None,
+        };
+        let err = rpc_attach(&tcp_ep, &attach_req).unwrap_err();
+        assert!(
+            err.contains(&eacces_tag) && err.contains("ATTACH requires a Unix control socket"),
+            "{err}"
+        );
+        let err = rpc_detach_dev(&tcp_ep, 0).unwrap_err();
+        assert!(
+            err.contains(&eacces_tag) && err.contains("DETACH requires a Unix control socket"),
+            "{err}"
+        );
+        let err = rpc_detach_name(&tcp_ep, "vol").unwrap_err();
+        assert!(
+            err.contains(&eacces_tag) && err.contains("DETACH requires a Unix control socket"),
+            "{err}"
+        );
+        let err = rpc_detach_all(&tcp_ep).unwrap_err();
+        assert!(
+            err.contains(&eacces_tag) && err.contains("DETACH requires a Unix control socket"),
+            "{err}"
+        );
+
+        // Authorized UID over Unix control socket passes auth and executes handlers.
+        assert!(rpc_list(&unix_ep).unwrap().is_empty());
+        assert!(rpc_detach_all(&unix_ep).unwrap().is_empty());
+        let unix_detach_err = rpc_detach_dev(&unix_ep, 42).unwrap_err();
+        assert!(
+            unix_detach_err.contains("is not attached"),
+            "expected handler error rather than EACCES, got: {unix_detach_err}"
+        );
+        let unix_attach_err = rpc_attach(&unix_ep, &attach_req).unwrap_err();
+        assert!(
+            !unix_attach_err.contains(&eacces_tag),
+            "authorized Unix peer should not get EACCES: {unix_attach_err}"
+        );
+
+        server.shutdown();
+        assert!(
+            !unix_path.exists(),
+            "shutdown should remove ublk Unix control socket"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ublk_shutdown_proceeds_within_budget_when_control_worker_is_wedged() {
+        let root = std::env::temp_dir().join(format!(
+            "cubestor-ublk-bounded-shutdown-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let unix_path = root.join("ublk.sock");
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        tcp_listener.set_nonblocking(true).unwrap();
+        let bound = tcp_listener.local_addr().unwrap();
+
+        let unix_listener = crate::control::bind_unix_listener_secure(
+            &unix_path,
+            listen_backlog_for_queue(ACCEPT_QUEUE_CAPACITY),
+            "ublk control socket",
+        )
+        .unwrap();
+        unix_listener.set_nonblocking(true).unwrap();
+
+        let backend = Arc::new(DummyBackend::new());
+        let shared = make_test_shared(
+            bound,
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            root.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let mut fds = [-1 as RawFd; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        // SAFETY: `pipe2` returned two newly opened fds owned here.
+        let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let queue = Arc::new(BoundedQueue::new(ACCEPT_QUEUE_CAPACITY));
+        let latch = Arc::new(ControlWorkerLatch::new(1));
+        let release_wedged = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_worker = Arc::clone(&release_wedged);
+        let latch_worker = Arc::clone(&latch);
+        // Simulate a control worker wedged in a kernel call that ignores stop.
+        let wedged_thread = thread::spawn(move || {
+            let (mu, cv) = &*release_worker;
+            let mut done = lock_unpoison(mu);
+            while !*done {
+                done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+            }
+            latch_worker.worker_exited();
+        });
+        let s_accept = Arc::clone(&shared);
+        let q_accept = Arc::clone(&queue);
+        let listener_thread = thread::spawn(move || {
+            accept_loop(
+                tcp_listener,
+                Some(unix_listener),
+                wake_read,
+                q_accept,
+                s_accept,
+            )
+        });
+
+        let server = UblkServer {
+            shared,
+            unix_socket_path: Some(unix_path.clone()),
+            wake_write: Some(wake_write),
+            listener_thread: Some(listener_thread),
+            control_queue: queue,
+            control_latch: latch,
+            control_threads: vec![wedged_thread],
+            control_shutdown_timeout: Duration::from_millis(150),
+        };
+
+        let start = Instant::now();
+        server.shutdown();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded shutdown took too long with wedged control worker: {elapsed:?}"
+        );
+        assert!(
+            backend.begin_shutdown_called.load(Ordering::Acquire),
+            "expected backend.begin_shutdown() to be called"
+        );
+        assert!(
+            backend.shutdown_called.load(Ordering::Acquire),
+            "expected backend.shutdown() to flush even after control worker timeout"
+        );
+        assert!(!unix_path.exists());
+
+        // Release the simulated wedged thread cleanly so the test leaks nothing.
+        {
+            let (mu, cv) = &*release_wedged;
+            *lock_unpoison(mu) = true;
+            cv.notify_all();
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ublk_detach_all_and_recovery_abort_promptly_when_stop_is_set() {
+        let root =
+            std::env::temp_dir().join(format!("cubestor-ublk-stop-abort-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let bound: SocketAddr = "127.0.0.1:10899".parse().unwrap();
+        let stop = Arc::new(AtomicBool::new(true));
+        let shared = make_test_shared(
+            bound,
+            Arc::new(DummyBackend::new()),
+            root.clone(),
+            Arc::clone(&stop),
+        );
+
+        // Write a persisted binding matching `bound`; with `stop == true`,
+        // `recover_existing_devices` must abort immediately without looping or sleeping.
+        let binding = UblkBinding {
+            dev_id: 99,
+            listen: bound.to_string(),
+            export: "vol0".to_string(),
+            readonly: false,
+            io_queues: 1,
+            queue_depth: 16,
+            max_io_bytes: 512 * 1024,
+            size: 4096,
+            blocksize: 4096,
+            pid: 1,
+            sysfs_ino: 12345,
+        };
+        write_binding(&root, &binding).unwrap();
+
+        let start = Instant::now();
+        let recovered = recover_existing_devices(&shared);
+        assert_eq!(recovered, 0);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "recovery did not abort promptly on stop signal"
+        );
+
+        // With `stop == true`, `DETACH all` aborts immediately with "daemon is stopping".
+        let reply = handle_detach_cmd(&shared, ["all"].into_iter());
+        assert!(
+            reply == "ok\nend\n" || reply == "error daemon is stopping\n",
+            "{reply}"
+        );
+        let reply_dev = handle_detach_cmd(&shared, ["dev_id=99"].into_iter());
+        assert_eq!(reply_dev, "error daemon is stopping\n");
+
+        shared.pool.shutdown();
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -2,7 +2,7 @@
 
 The ublk frontend exposes volumes as Linux `/dev/ublkbN` block devices backed by kernel `ublk_drv` and `io_uring`.
 
-One `cubestord` hosts all attached ublk devices on a sharded inline `io_uring` worker pool and listens on a loopback TCP control endpoint (default `127.0.0.1:10810`) for `cubestorcli attach`, `detach`, `devices`, and mapping checks. Non-loopback listen addresses are rejected.
+One `cubestord` hosts all attached ublk devices on a sharded inline `io_uring` worker pool. It binds both a loopback TCP listener (default `127.0.0.1:10810`) for read-only queries (`LIST`, `LOOKUP`, `LOOKUP_DEV`) and a controlled Unix domain socket (`<control-dir>/<ip>-<port>.ublk.sock`, mode `0600` inside a `0700` directory) for mutating commands (`ATTACH`, `DETACH`). Non-loopback TCP listen addresses are rejected.
 
 ## Kernel requirements
 
@@ -51,9 +51,12 @@ Unsupported operations and constraints:
 - Export names containing whitespace or NUL bytes are rejected.
 - Writes and write-zeroes on read-only exports fail with `-EROFS` / read-only error.
 
-## Loopback control protocol
+## Control protocol and auth boundary
 
-The TCP loopback listener accepts line-oriented commands (max 4096 bytes per line, served by a fixed pool of 8–32 control workers backed by a bounded pending queue defaulting to 512 via `[common] accept-queue`, which also sizes the TCP `listen` backlog; queue overflow returns explicit `error busy` counted in `cubestor_ublk_control_rejected_total`, 5 s command read/reply timeout, 60 s client RPC timeout):
+The ublk control plane accepts line-oriented commands (max 4096 bytes per line, served by a fixed pool of 8–32 control workers backed by a bounded pending queue defaulting to 512 via `[common] accept-queue`, which also sizes the `listen` backlog; queue overflow returns explicit `error busy` counted in `cubestor_ublk_control_rejected_total`, 5 s command read/reply timeout, 60 s client RPC timeout):
+
+- **Controlled Unix domain socket** (`<control-dir>/<ip>-<port>.ublk.sock`, where `<control-dir>` is `/run/cubestor/control` for root or `$XDG_RUNTIME_DIR/cubestor/control` / `$TMPDIR/cubestor-control-<uid>` for non-root): created with `0700` parent directory and `0600` socket permissions via atomic staging, and verified per connection via `SO_PEERCRED` (`peer_uid == daemon_euid || peer_uid == 0`). Accepts all commands including `ATTACH` and `DETACH`.
+- **Loopback TCP listener** (`--listen`, default `127.0.0.1:10810`): accepts read-only queries (`LIST`, `LOOKUP`, `LOOKUP_DEV`). By default, `ATTACH` and `DETACH` over loopback TCP are rejected with `error errno=13` (`EACCES`) because loopback TCP cannot authenticate peer credentials. `cubestorcli` automatically routes mutating ublk commands to the Unix control socket.
 
 | Command | Arguments | Purpose |
 | --- | --- | --- |
@@ -89,3 +92,4 @@ Available to the child command:
 | `CUBESTOR_FRONTEND` | `ublk` |
 | `ublk_addr` | Bound loopback IP |
 | `ublk_port` | Actual bound port (kernel-assigned when `--listen 127.0.0.1:0`) |
+| `ublk_unix_socket` | Path to the ublk Unix control socket (`<control-dir>/<ip>-<port>.ublk.sock`) |

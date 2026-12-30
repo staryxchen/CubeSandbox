@@ -107,6 +107,22 @@ async fn resolve_listen_addr(listen: &str, allow_non_loopback: bool) -> Result<S
     Ok(first)
 }
 
+#[cfg(unix)]
+async fn wait_for_shutdown_signal(mut sigterm: tokio::signal::unix::Signal) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    tokio::select! {
+        _ = sigterm.recv() => {}
+        _ = ctrl_c => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 async fn run() -> Result<(), String> {
     let Some(cfg) = parse_args(env::args().skip(1))? else {
         return Ok(());
@@ -118,6 +134,9 @@ async fn run() -> Result<(), String> {
     let bound = listener
         .local_addr()
         .map_err(|error| format!("local address: {error}"))?;
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|error| format!("install SIGTERM handler: {error}"))?;
     if !bound.ip().is_loopback() {
         eprintln!(
             "cubestor-shared-fs-grpc: WARNING: listening on non-loopback address {bound} without TLS or authentication"
@@ -127,7 +146,11 @@ async fn run() -> Result<(), String> {
         "cubestor-shared-fs-grpc listening on {bound} dir {}",
         cfg.dir.display()
     );
-    cubestor_shared_fs_grpc::client::serve_listener(cfg.dir, listener)
+    #[cfg(unix)]
+    let shutdown = wait_for_shutdown_signal(sigterm);
+    #[cfg(not(unix))]
+    let shutdown = wait_for_shutdown_signal();
+    cubestor_shared_fs_grpc::client::serve_listener_with_shutdown(cfg.dir, listener, shutdown)
         .await
         .map_err(|error| error.to_string())
 }

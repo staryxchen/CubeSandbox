@@ -177,6 +177,26 @@ impl QueueDrainSignal {
         }
         true
     }
+
+    fn wait_with_stop(&self, timeout: Duration, stop: &AtomicBool) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = lock_unpoison(&self.done_mu);
+        while self.active_queues.load(Ordering::Acquire) > 0 {
+            if stop.load(Ordering::Acquire) {
+                return false;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let slice = rem.min(Duration::from_millis(20));
+            let (g, _) = self
+                .done_cv
+                .wait_timeout(guard, slice)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+        true
+    }
 }
 
 /// Shared runtime state for one live ublk device across all of its queues.
@@ -225,6 +245,12 @@ impl UblkDeviceRuntime {
     /// ring, dropped its `Arc<UblkDeviceRuntime>` reference, and retired its slot.
     pub fn wait_queues_drained(&self, timeout: Duration) -> bool {
         self.drain.wait(timeout)
+    }
+
+    /// Like [`Self::wait_queues_drained`], but returns `false` promptly if `stop`
+    /// becomes `true`.
+    pub fn wait_queues_drained_or_stop(&self, timeout: Duration, stop: &AtomicBool) -> bool {
+        self.drain.wait_with_stop(timeout, stop)
     }
 }
 

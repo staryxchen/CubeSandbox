@@ -9540,6 +9540,35 @@ fn ublk_listen_addr(given: Option<&str>) -> String {
     }
 }
 
+/// Resolve the control endpoint for mutating ublk RPCs (`ATTACH`/`DETACH`).
+/// Prefers the controlled Unix domain socket (`ublk_unix_socket` env when it
+/// matches the target listen address, or `default_ublk_unix_socket(addr)` when
+/// present on disk), falling back to `listen` only if no Unix socket exists.
+fn ublk_mutate_endpoint(listen: &str) -> String {
+    match cubestor::control::parse_endpoint(listen) {
+        Ok(cubestor::control::ListenAddr::Unix(_)) => listen.to_string(),
+        Ok(cubestor::control::ListenAddr::Tcp(addr)) => {
+            if let Ok(env_sock) = env::var("ublk_unix_socket") {
+                if !env_sock.is_empty() && Path::new(&env_sock).exists() {
+                    let env_matches = match (env::var("ublk_addr"), env::var("ublk_port")) {
+                        (Ok(a), Ok(p)) => format!("{a}:{p}") == addr.to_string(),
+                        _ => true,
+                    };
+                    if env_matches {
+                        return env_sock;
+                    }
+                }
+            }
+            let derived = cubestor::frontend::ublk::default_ublk_unix_socket(addr);
+            if derived.exists() {
+                return derived.to_string_lossy().into_owned();
+            }
+            listen.to_string()
+        }
+        Err(_) => listen.to_string(),
+    }
+}
+
 fn parse_ublk_u16_opt(flag: &str, raw: &str, min: u16, max: u16) -> u16 {
     let value: u16 = raw
         .parse()
@@ -9596,10 +9625,11 @@ fn cmd_ublk_attach(args: &[String]) {
         io_queues: io_queues.map(|v| parse_io_queues_opt("--io-queues", v)),
         queue_depth: queue_depth.map(|v| parse_ublk_u16_opt("--queue-depth", v, 1, 1024)),
     };
+    let mutate_ep = ublk_mutate_endpoint(&listen);
     let mut attempt = 0u8;
     let reply = loop {
         let local_path = prepare_attach_for_listen(&listen, name);
-        match cubestor::frontend::ublk::rpc_attach(&listen, &req) {
+        match cubestor::frontend::ublk::rpc_attach(&mutate_ep, &req) {
             Ok(reply) => break reply,
             Err(err)
                 if local_path.is_some()
@@ -9614,7 +9644,7 @@ fn cmd_ublk_attach(args: &[String]) {
     };
     if let Some(ref ctl) = reclaim_control {
         if let Err((code, errno, msg)) = try_set_attached_reclaimable(ctl, name) {
-            let _ = cubestor::frontend::ublk::rpc_detach_dev(&listen, reply.dev_id);
+            let _ = cubestor::frontend::ublk::rpc_detach_dev(&mutate_ep, reply.dev_id);
             match code {
                 Some(code) => die_coded(code, errno, msg),
                 None => die_errno(errno, msg),
@@ -9810,7 +9840,8 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
                 flush_err = Some(err);
             }
         }
-        match cubestor::frontend::ublk::rpc_detach_dev(&endpoint, dev_id) {
+        let mutate_ep = ublk_mutate_endpoint(&endpoint);
+        match cubestor::frontend::ublk::rpc_detach_dev(&mutate_ep, dev_id) {
             Ok(items) => {
                 for item in items {
                     fence_volume(local_dir, &item.name);
@@ -9943,7 +9974,8 @@ fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
                         }
                     }
                 }
-                match cubestor::frontend::ublk::rpc_detach_all(endpoint) {
+                let mutate_ep = ublk_mutate_endpoint(endpoint);
+                match cubestor::frontend::ublk::rpc_detach_all(&mutate_ep) {
                     Ok(detached) => {
                         for item in detached {
                             detached_ids.insert(item.dev_id);
@@ -10002,7 +10034,8 @@ fn detach_ublk_by_name(
                     flush_err = Some(err);
                 }
             }
-            match cubestor::frontend::ublk::rpc_detach_name(endpoint, want) {
+            let mutate_ep = ublk_mutate_endpoint(endpoint);
+            match cubestor::frontend::ublk::rpc_detach_name(&mutate_ep, want) {
                 Ok(items) => {
                     for item in items {
                         fence_volume(local_dir, &item.name);
