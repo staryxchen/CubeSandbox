@@ -24,7 +24,7 @@ This directory is used to build and deliver the single-machine one-click release
 
 ## Lifecycle prerequisites (control and compute hosts)
 
-CubeMaster handles lifecycle transitions, Cubelet observes node traffic, and Proxy sends wake requests directly to Master. There is no mode switch. Before installing or upgrading, select a Proxy image built for the same release using `CUBE_SANDBOX_CUBE_PROXY_IMAGE` (prefer a digest) on control hosts and provision the files below. Both systemd and pidfile starts require them; the installer does not generate shared fallback tokens.
+CubeMaster handles lifecycle transitions, Cubelet observes node traffic, and Proxy sends wake requests directly to Master. There is no mode switch. On control hosts, `cube-proxy` defaults to the release-matched image selected by `MIRROR`; optionally override it via `CUBE_SANDBOX_CUBE_PROXY_IMAGE` (prefer a digest for strict pinning). Provision the files below before installing or upgrading. Both systemd and pidfile starts require them; the installer does not generate shared fallback tokens.
 
 Keep Proxy registration and a reachable `CUBE_PROXY_ADMIN_URL`: Master calls `/admin/backend_cache/delete` after resume. Provision **the same `CUBE_PROXY_ADMIN_TOKEN`** in `cubemaster.env` and `cube-proxy.env`. For upgrades, migrate the previous `CUBE_ADMIN_TOKEN` there (or rotate both ends while drained) and remove it from shared environments. Restrict the admin listener to the trusted control plane.
 
@@ -189,6 +189,7 @@ One-click does not create an extra global `configs/` layer on the target machine
 
 - `configs/single-node/cubemaster.yaml` → `CubeMaster/conf.yaml`
   - `cubelet_conf.default_timeout_insec`: cluster default sandbox idle TTL when the client omits `timeout`; unset or `<= 0` means **no cluster-wide idle timeout** (shipped default `-1`). See [lifecycle — Operational Notes](../../docs/guide/lifecycle.md#cluster-default-idle-timeout-default_timeout_insec).
+  - `cubelet_conf.default_restart_policy`: cluster default restart policy when a create request omits `restartPolicy` (`OnFailure` / `Never` / `Always`); defaults to **`OnFailure`** when unset. See [lifecycle — Restart after exit](../../docs/guide/lifecycle.md#_4-restart-after-exit).
 - `Cubelet/config/` → `Cubelet/config/`
 - `Cubelet/dynamicconf/` → `Cubelet/dynamicconf/`
 - `CUBE_L7_MARK_{HTTP,HTTPS,MASK}` (env) → `/etc/cubeegress/l7-marks.conf` — the L7 egress skb->mark values shared by Cubelet's embedded network runtime eBPF dataplane (which stamps `skb->mark`) and the `cube-egress-iptables-init` TPROXY rules (which match it). Both read the same file, and both validate the values (`HTTP != HTTPS`, bits confined to the mask). See `env.example` for the shipped defaults and how to override them.
@@ -328,9 +329,10 @@ each compute node. Neither `install.sh` nor `install-compute.sh` accepts a
 denylist override. `--mode=install` resets `Cubelet/dynamicconf/conf.yaml` to
 the packaged defaults (`deny_enabled: false`, 14 prefilled IPv4 CIDRs).
 `--mode=upgrade` preserves existing `common.global_egress_policy`,
-`common.default_dns_servers`, `common.operator_allow_out`, and
-`common.dns_learn_server_ip_check_enabled`; a missing DNS-learn key is
-written as `false`. Other missing fields use the package default. An omitted, `null` or empty `deny_out`
+`common.default_dns_servers`, `common.operator_allow_out`,
+`common.dns_learn_server_ip_check_enabled` (a missing DNS-learn key is written
+as `false`), and node-local `host` settings (`scheduler_label`, `quota`, and
+`gc`). Other missing fields use the package default. An omitted, `null` or empty `deny_out`
 in an existing policy denies nothing. Set `deny_enabled: false` to disable
 enforcement without losing the list.
 
@@ -818,6 +820,8 @@ sudo yum install -y e2fsprogs util-linux
 - `cube-snapshot/spec.json` is not a mandatory artifact in the current first release of one-click. If absent, the related plugin degrades to a warning rather than blocking the basic startup.
 - The default `NetworkManager + dnsmasq` fallback relies on NetworkManager to spawn the `dnsmasq` child. On hosts where NetworkManager initializes the plugin but never spawns it (for example bonded interfaces managed via `ifcfg` + `assume`), set `CUBE_PROXY_DNSMASQ_MODE=standalone` so the DNS scripts launch and manage `dnsmasq` themselves. Standalone mode does not require a restartable `NetworkManager`, but on hosts with no resolver manager at all you must ensure nothing else overwrites `/etc/resolv.conf` afterwards. In this mode `dnsmasq` runs as a bare child that systemd does not supervise, so if it later crashes nothing restarts it automatically; recover with `systemctl restart cube-sandbox-dns`.
 - **Snap Docker is not supported.** Ubuntu Server's installer (Subiquity) offers Docker as a "Featured Snap" during OS setup; users who check that option — or later run `snap install docker` — end up with a sandboxed Docker daemon that cannot access paths outside its AppArmor confinement (e.g. `/usr/local/services`). The install scripts detect this automatically and abort with remediation steps. Fix: `sudo snap remove docker`, then install docker-ce per <https://docs.docker.com/engine/install/ubuntu/>.
+- **Host SELinux enforcing mode blocks installation by default.** `online-install.sh`, `install.sh`, and `install-compute.sh` abort early when host SELinux is in enforcing mode, because enforcing SELinux can block container bind-mounts and services. Switch SELinux to permissive mode (`sudo setenforce 0` and set `SELINUX=permissive` in `/etc/selinux/config`) before deploying, or set `ONE_CLICK_SKIP_SELINUX_CHECK=1` (in `.env` or the process environment) if compatible SELinux policies are already configured.
+- **Host AppArmor (Ubuntu / Debian).** You do not need to disable host AppArmor to install with `docker-ce`. When Docker reports `name=apparmor`, the Cubestor / JuiceFS mount scripts automatically pass `--security-opt apparmor=unconfined` to the JuiceFS FUSE mount container only (since Docker's `docker-default` profile denies `mount(2)`), keeping all other containers under their default confinement.
 
 ## DNS Troubleshooting
 

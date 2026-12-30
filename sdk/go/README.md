@@ -59,6 +59,13 @@ func main() {
 }
 ```
 
+`Execution.Results` and the `RunCodeOptions.OnResult` callback expose the same
+`Result` values. `Result.JSONData` reads an object from `json` with `json_data` as
+a fallback. `Result.Data` and `Result.Chart` keep the separate top-level `data`
+and `chart` values as `json.RawMessage`. An omitted field is `nil`, while an
+explicit JSON `null` contains the bytes `null`. Use `json.Unmarshal` to decode
+a known payload into your own Go type.
+
 `Client.Close` releases local idle HTTP connections held by the SDK client. It does not pause or destroy remote sandboxes.
 Use `Sandbox.Kill` to destroy a sandbox, or `Sandbox.Pause` when you want to keep the sandbox for a later `Client.Connect`.
 When `WithHTTPClient` is used with a shared `*http.Client`, `Client.Close` also closes that shared client's idle connections.
@@ -464,7 +471,7 @@ _ = resumed
 
 `Sandbox.Resume` is available for compatibility but deprecated; prefer `Client.Connect`.
 
-## MCP Gateway (Preview)
+## MCP Gateway
 
 Set `MCP` to start an E2B-compatible MCP gateway inside the sandbox. It needs a template that ships `mcp-gateway`; when `TemplateID` is empty, the alias `mcp-gateway` is tried first (override with `CUBE_MCP_TEMPLATE_ID` or `Config.MCPTemplateID`), then `CUBE_TEMPLATE_ID` if that template does not exist. An error matching `ErrTemplateNotFound` is returned when neither exists. A failed start returns an error wrapping `ErrMCPGateway` and kills the sandbox. See [MCP Gateway](../../docs/guide/mcp-gateway.md).
 

@@ -59,8 +59,9 @@ and (when `observability.logs.enabled=true`) sandbox `stdout`/`stderr` logs. The
 `observability.metrics.components.targets` (on by default: CubeMaster `:8089`,
 CubeTemplateCenter `:8090`, CubeAPI `:13000`, CubeOps `:3010`, plus CubeProxy
 when `cubeProxy.metrics` is enabled on a non-loopback listen). `node-otelcol`
-also scrapes node-local CubeEgress (`127.0.0.1:9091`, when
-`cubeNode.hostNetwork=true`) and, when Cubestor is
+also scrapes CubeEgress (`127.0.0.1:9091` when `cubeNode.hostNetwork=true`, or
+the same-node `cube-node` Pod's dedicated `egress-metrics` port `:19091` bound
+to `status.podIP` when `cubeNode.hostNetwork=false`) and, when Cubestor is
 enabled, Cubestor (`127.0.0.1:19092`). Setting both `observability.logs.enabled=true` and
 `observability.logs.components.enabled=true` adds component logs:
 `component-otelcol` tails allowlisted control-plane containers under
@@ -233,7 +234,7 @@ Host kernel dev packages (`kernel-devel`, `kernel-headers`) are not installed by
 ## Build and push images
 
 ```bash
-PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.9.1-rc1 ./deploy/kubernetes/images/build-cube-images.sh
+PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.9.1 ./deploy/kubernetes/images/build-cube-images.sh
 ```
 
 Cube-owned images default to `imagePullPolicy: IfNotPresent`. To pick up a
@@ -318,6 +319,11 @@ password, `bucket`, path-style s3fs options) — same model as one-click
 `CUBE_S3_*` after local MinIO. Leave `minio.rootPassword` empty to generate a
 password on first install (reused from the existing Secret on upgrade).
 
+On a fresh install (not on upgrades), a `post-install` hook creates
+`minio.bucket` (default `cube-volumes`) once the bundled MinIO is reachable,
+so the default S3 volume plugin and S3-backed artifact store work without
+manual bucket setup. Existing clusters are not touched by the hook.
+
 To use an existing S3-compatible store, set `minio.enabled=false` and
 `volumeS3.endpoint` (or `volumeS3.existingSecret`). Combining both fails render.
 
@@ -387,6 +393,41 @@ Notes:
 - The controller runs unprivileged without FUSE; `cube-master` requires no extra privileges.
 - `controller.networkPolicy` takes effect only on clusters whose CNI enforces `NetworkPolicy`.
 
+## Third-party volume plugins
+
+Use `volumePlugins.extra` to register externally deployed volume drivers without
+patching the chart or rebuilding the Cubelet image. Extra drivers are appended
+after the packaged ones, so `s3` remains the default when `Volume.create()`
+omits `driver`.
+
+Each role selects its transport independently by setting either `socketPath`
+(gRPC) or `binaryPath` (executable):
+
+```yaml
+volumePlugins:
+  extra:
+    # Mixed mode: RPC controller Service + node binary (same pattern as built-in juicefs)
+    - name: myfs
+      master:
+        socketPath: myfs-controller.myfs.svc:9200
+      node:
+        binaryPath: /data/cube-shared/plugins/myfs-node
+
+    # Dual RPC: controller TCP Service + node Unix socket
+    - name: cos-custom
+      master:
+        socketPath: cos-custom-controller.storage.svc:9200
+      node:
+        socketPath: /data/cube-shared/run/cos-custom/node.sock
+```
+
+Notes:
+- `name` must be unique and match `[A-Za-z0-9_-]+`; `s3`, `cos`, and `juicefs` are reserved.
+- In split deployments, `master` is required only when `controlPlane.master` is enabled, and `node` is required only when `cubeNode` is enabled.
+- Updating `volumePlugins.extra` rolls CubeMaster and compute-node Pods automatically. Detach and delete volumes before removing their driver; setting `extra: []` clears all extra registrations on the next rollout.
+- Deploy plugin workloads and credentials separately. For a master RPC plugin, point `master.socketPath` at a reachable TCP Service (a master binary requires a custom `images.master`). Place node sockets and binaries on a host path visible to Cubelet (for example under `hostPaths.dataCubeShared`, default `/data/cube-shared`), and ensure `Attach` returns a `host_path` inside `volume_plugin_base_dir` (default `/data/cube-shared/volume`).
+- Install only trusted plugins: a node binary runs with Cubelet's privileges and access to its mounted files and ServiceAccount token.
+
 ## Private-CA registry trust (trustedCACerts)
 
 If the image registries the TemplateCenter pod pulls from sit behind a
@@ -423,6 +464,11 @@ During the `CREATING_TEMPLATE` phase, the CubeMaster-to-Cubelet `AppSnapshot`
 RPC defaults to a 300-second deadline. Increase
 `controlPlane.master.appSnapshotTimeoutSeconds` for large templates or slow
 networks/disks. Non-positive values fall back to 300 seconds.
+
+New sandboxes default to `OnFailure` restart policy when not explicitly set.
+Set `controlPlane.master.defaultRestartPolicy` (`OnFailure`, `Never`, or
+`Always`) to change the cluster default; updating it rolls `cube-master` Pods
+automatically.
 
 CubeMaster artifact storage maps to `/data/CubeMaster/storage`, matching one-click.
 The chart uses PVC-backed persistence by default so state can survive
@@ -935,7 +981,7 @@ durations, see [Distributed Tracing](https://cubesandbox.com/guide/tracing) /
 
 CubeEgress always runs inside the Cube Node Big Pod:
 
-- `cube-egress` mounts `/etc/cube/ca` and exposes the loopback admin API on `127.0.0.1:9091` by default (`cubeEgress.adminPort` / `CUBE_EGRESS_ADMIN_PORT`);
+- `cube-egress` mounts `/etc/cube/ca` and exposes the loopback admin API on `127.0.0.1:9091` by default (`cubeEgress.adminPort` / `CUBE_EGRESS_ADMIN_PORT`). In Pod-network mode (`cubeNode.hostNetwork=false`), it also opens a dedicated read-only `/metrics` listener on `status.podIP:19091` (`cubeEgress.metricsPort` / `CUBE_EGRESS_METRICS_LISTEN`) for `node-otelcol` Pod discovery while `:9091` remains loopback-only;
 - `cube-egress-net` waits for the `cube-dev` interface, applies the upstream `CubeEgress/scripts/cube-egress-iptables-init.sh` rules, periodically reapplies them, and removes them on Pod termination;
 - CubeMaster and CubeAPI both mount the same CA Secret at `/etc/cube/ca` so template CA bake and AgentHub/OpenClaw CA injection use the same trust root.
 
