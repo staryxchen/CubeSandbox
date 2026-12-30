@@ -12,9 +12,9 @@
 
 - **x86_64** 或 **aarch64**（ARM64）架构的 Linux 机器
 - **Linux 内核版本 ≥ 5.4**（`uname -r`）
+- **CubeEgress**：计算节点 Linux 内核 **≥ 5.4.259**。见[出网安全代理 · 宿主机内核](./security-proxy.md#宿主机内核)。
 - `/dev/kvm` 存在且可读写（`ls -la /dev/kvm`）
 - 有 **root 权限**
-- 一键部署前按[快速开始的前置条件](./quickstart.md#前置条件)准备生命周期凭据，单机部署同样需要。
 - **Docker** 已安装并正常运行
 - 可访问互联网（用于下载发布包、拉取 Docker 镜像）
 - 内存 ≥ 8 GB，磁盘空余 ≥ 50 GB

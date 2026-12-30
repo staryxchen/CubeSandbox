@@ -2452,6 +2452,7 @@ def parse(path):
 # database (configured via the WebUI), and the DB master key is auto-bootstrapped
 # by CubeAPI, so AGENTHUB_SECRET_KEY is obsolete too.
 DEPRECATED_KEYS = {
+    "CUBE_CUBESTOR_SHARED_FALLBACK_LOW", "CUBE_CUBESTOR_SHARED_FALLBACK_HIGH",
     "ONE_CLICK_INSTALL_PREFIX",
     "ONE_CLICK_TOOLBOX_ROOT",
     "AGENTHUB_DEEPSEEK_API_KEY",
@@ -2532,6 +2533,11 @@ LEGACY_CUBE_PROXY_IMAGE_TAG_DEFAULT = "cube-proxy:one-click"
 
 LEGACY_CUBESTORD_TCR_IMAGE_RE = re.compile(
     r"^cube-sandbox-(?:int|cn)\.tencentcloudcr\.com/cube-sandbox/cubestord:v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?$"
+)
+# Matches unpinned official TCR cube-proxy version tags (not @sha256 digests or
+# custom registries) so upgrades release stale pins persisted by earlier versions.
+LEGACY_CUBE_PROXY_TCR_IMAGE_RE = re.compile(
+    r"^cube-sandbox-(?:int|cn)\.tencentcloudcr\.com/cube-sandbox/cube-proxy:v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?$"
 )
 
 # Missing or stored-off values stay off across upgrade.
@@ -2653,6 +2659,23 @@ if (legacy_proxy_image_tag
         "CUBE_SANDBOX_CUBE_PROXY_IMAGE=%s" % legacy_proxy_image_tag,
     ))
 
+# Release official unpinned TCR cube-proxy version tags persisted in older
+# .one-click.env files so upgrades adopt the new release's default image via
+# MIRROR. Custom registries and @sha256 digest pins are preserved verbatim.
+old_proxy_image = old_values.get("CUBE_SANDBOX_CUBE_PROXY_IMAGE", "").strip().strip('"').strip("'")
+explicit_proxy_override = new_overrides.get("CUBE_SANDBOX_CUBE_PROXY_IMAGE", "").strip().strip('"').strip("'")
+if (
+    old_proxy_image
+    and not explicit_proxy_override
+    and LEGACY_CUBE_PROXY_TCR_IMAGE_RE.match(old_proxy_image)
+):
+    old_values.pop("CUBE_SANDBOX_CUBE_PROXY_IMAGE", None)
+    migrated_legacy.append((
+        "CUBE_SANDBOX_CUBE_PROXY_IMAGE",
+        old_proxy_image,
+        "auto (release default via MIRROR)",
+    ))
+
 # Comment out untouched legacy CUBE_CUBESTOR_THREADS=16 on upgrade so cubestord
 # auto-derives worker threads; preserve explicit overrides and post-migration values.
 _new_t = new_overrides.get("CUBE_CUBESTOR_THREADS", "").strip().strip("\"'")
@@ -2672,6 +2695,8 @@ elif "CUBE_CUBESTOR_THREADS" in old_values and (
 # host/user specific (NODE_IP, ROLE, control-plane addr, custom vars). Never
 # drop them: append verbatim so the running system keeps working.
 dropped = [k for k in old_values if k in DEPRECATED_KEYS]
+if any(k.startswith("CUBE_CUBESTOR_SHARED_FALLBACK_") for k in dropped):
+    sys.stderr.write("[one-click] NOTE: removed obsolete CUBE_CUBESTOR_SHARED_FALLBACK_LOW/HIGH from the runtime environment.\n")
 extra = [(k, v) for k, v in old_values.items()
          if k not in new_defaults and k not in DEPRECATED_KEYS]
 if extra:

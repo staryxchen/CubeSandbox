@@ -82,7 +82,8 @@ pub const CUBESTOR_L_F_FOLLOW: u64 = 0x1;
 /// Local image cloned from a synced `FULL` baseline. `sync` publishes only
 /// blocks whose delta bit was set after that clone.
 pub const CUBESTOR_L_F_DELTA: u64 = 0x2;
-/// Local header. Device writes are going to the shared file until space recovers.
+/// Legacy local header marker for writes redirected to shared by older daemons.
+/// Reclaim skips marked volumes until a writable open or `sync` clears it.
 pub const CUBESTOR_L_F_FALLBACK: u64 = 0x4;
 /// Local header. Local file is eligible for level-2 reclaim when its shared
 /// baseline is `FULL` (automatically set on `sync` and overlay `import`, or
@@ -1121,23 +1122,6 @@ pub fn first_free_bit(bitmap: &[u8], start: u32, end: u32) -> Option<u32> {
     None
 }
 
-/// Whether device writes should use the shared file.
-/// `low == 0` keeps the caller off this function. `high == 0` exits once
-/// available bytes are above `low`. A positive `high` must be greater than `low`
-/// and holds the mode until available bytes reach it.
-pub fn shared_fallback_active(active: bool, available: u64, low: u64, high: u64) -> bool {
-    if low == 0 {
-        return false;
-    }
-    if !active {
-        return available <= low;
-    }
-    if high == 0 {
-        return available <= low;
-    }
-    available < high
-}
-
 pub fn parse_size(s: &str) -> Result<u64> {
     let s = s.trim();
     if s.is_empty() {
@@ -1996,22 +1980,24 @@ pub fn apply_local_header(info: &mut CubestorInfo, raw: &[u8; CUBESTOR_HEADER_SI
     Ok(())
 }
 
-/// Return the first structural or known-feature metadata field that differs
-/// between a local overlay image and its shared baseline, or `None` when the
-/// pair matches.
-///
-/// `CUBESTOR_G_F_FULL`, unknown `compat_features`, and unknown `global_flags`
-/// bits are ignored here so a prepared local layer remains usable alongside a
-/// shared baseline carrying forward-compatible metadata written by a newer
-/// binary.
-pub fn overlay_pair_mismatch(local: &CubestorInfo, shared: &CubestorInfo) -> Option<&'static str> {
+fn overlay_pair_mismatch_inner(
+    local: &CubestorInfo,
+    shared: &CubestorInfo,
+    check_size: bool,
+) -> Option<&'static str> {
     let checks = [
         ("version", local.version == shared.version),
         ("header_size", local.header_size == shared.header_size),
         ("block_size", local.block_size == shared.block_size),
-        ("virtual_size", local.virtual_size == shared.virtual_size),
+        (
+            "virtual_size",
+            !check_size || local.virtual_size == shared.virtual_size,
+        ),
         ("chunk_blocks", local.chunk_blocks == shared.chunk_blocks),
-        ("chunk_count", local.chunk_count == shared.chunk_count),
+        (
+            "chunk_count",
+            !check_size || local.chunk_count == shared.chunk_count,
+        ),
         (
             "chunk_meta_offset",
             local.chunk_meta_offset == shared.chunk_meta_offset,
@@ -2066,6 +2052,28 @@ pub fn overlay_pair_mismatch(local: &CubestorInfo, shared: &CubestorInfo) -> Opt
         }
     }
     None
+}
+
+/// Return the first structural or known-feature metadata field that differs
+/// between a local overlay image and its shared baseline, or `None` when the
+/// pair matches.
+///
+/// `CUBESTOR_G_F_FULL`, unknown `compat_features`, and unknown `global_flags`
+/// bits are ignored here so a prepared local layer remains usable alongside a
+/// shared baseline carrying forward-compatible metadata written by a newer
+/// binary.
+pub fn overlay_pair_mismatch(local: &CubestorInfo, shared: &CubestorInfo) -> Option<&'static str> {
+    overlay_pair_mismatch_inner(local, shared, true)
+}
+
+/// Like [`overlay_pair_mismatch`], but ignores `virtual_size` and `chunk_count`
+/// so offline resize can distinguish an interrupted resize from structural or
+/// feature metadata corruption.
+pub fn overlay_pair_structural_mismatch(
+    local: &CubestorInfo,
+    shared: &CubestorInfo,
+) -> Option<&'static str> {
+    overlay_pair_mismatch_inner(local, shared, false)
 }
 
 /// Decode both header pages. Only a complete zero page denotes a shared image.
@@ -2769,20 +2777,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_fallback_watermarks_enter_and_leave() {
-        assert!(!shared_fallback_active(false, 0, 0, 0));
-        assert!(!shared_fallback_active(true, 0, 0, 0));
-        assert!(shared_fallback_active(false, 10, 10, 0));
-        assert!(!shared_fallback_active(false, 11, 10, 0));
-        assert!(shared_fallback_active(true, 10, 10, 0));
-        assert!(!shared_fallback_active(true, 11, 10, 0));
-        assert!(shared_fallback_active(true, 11, 10, 20));
-        assert!(shared_fallback_active(true, 19, 10, 20));
-        assert!(!shared_fallback_active(true, 20, 10, 20));
-        assert!(!shared_fallback_active(false, 15, 10, 20));
-    }
-
-    #[test]
     fn stored_info_lines_cover_header_fields() {
         let mut info =
             CubestorInfo::with_journal(8192, "vol", "base", CUBESTOR_BLOCK_SIZE, 8192).unwrap();
@@ -3009,6 +3003,39 @@ mod tests {
         assert_eq!(
             overlay_pair_mismatch(&gm_off_diff, &gm_len_diff),
             Some("global_meta_bytes")
+        );
+    }
+
+    #[test]
+    fn overlay_pair_structural_mismatch_ignores_size_fields_only() {
+        let base =
+            CubestorInfo::with_journal_verify(1024 * 4096, "vol", "", 4096, 0, true).unwrap();
+        let mut grown = base.grown_to(3 * 1024 * 4096).unwrap();
+        grown.global_flags |= CUBESTOR_G_F_FULL;
+
+        assert_eq!(overlay_pair_mismatch(&base, &grown), Some("virtual_size"));
+        assert_eq!(overlay_pair_structural_mismatch(&base, &grown), None);
+
+        let mut chunk_only = base.clone();
+        chunk_only.chunk_count += 1;
+        assert_eq!(
+            overlay_pair_mismatch(&base, &chunk_only),
+            Some("chunk_count")
+        );
+        assert_eq!(overlay_pair_structural_mismatch(&base, &chunk_only), None);
+
+        let mut verify_diff = grown.clone();
+        verify_diff.global_flags &= !CUBESTOR_G_F_DATA_VERIFY;
+        assert_eq!(
+            overlay_pair_structural_mismatch(&base, &verify_diff),
+            Some("data_verify")
+        );
+
+        let mut incompat_diff = grown.clone();
+        incompat_diff.incompat_features = 0x1;
+        assert_eq!(
+            overlay_pair_structural_mismatch(&base, &incompat_diff),
+            Some("incompat_features")
         );
     }
 }

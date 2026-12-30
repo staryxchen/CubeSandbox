@@ -12,9 +12,9 @@ If you plan to use Cube Sandbox in a production environment, please refer to the
 
 - **x86_64** or **aarch64** (ARM64) Linux machine
 - **Linux kernel ≥ 5.4** (`uname -r`)
+- **CubeEgress**: compute-node Linux kernel **≥ 5.4.259**. See [Egress Proxy · Host kernel](./security-proxy.md#host-kernel).
 - `/dev/kvm` present and read/writable (`ls -la /dev/kvm`)
 - **Root access**
-- For one-click installation, provision the [lifecycle credentials](./quickstart.md#prerequisites) before running the installer, even on an all-in-one host.
 - **Docker** installed and running
 - Internet access (for downloading release packages and Docker images)
 - RAM ≥ 8 GB, free disk ≥ 50 GB
