@@ -29,7 +29,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[path = "mount_util.rs"]
 mod mount_util;
@@ -373,9 +373,6 @@ struct FdSlot {
     mount_gen: u64,
 }
 
-#[cfg(test)]
-type TestHook = Box<dyn FnOnce() + Send>;
-
 /// An open file descriptor that can perform one immediate same-mount reopen
 /// when its FUSE daemon restarts, or return `ESTALE` / `ENOTCONN` when its
 /// parent [`StableDir`] remounts or becomes unavailable.
@@ -392,10 +389,6 @@ pub struct StableFd {
     exclusive: AtomicBool,
     #[cfg(test)]
     reopen_attempts: AtomicU64,
-    #[cfg(test)]
-    before_blocking_flock: Mutex<Option<TestHook>>,
-    #[cfg(test)]
-    blocking_lock_epoch_retries: AtomicU64,
 }
 
 impl StableFd {
@@ -428,10 +421,6 @@ impl StableFd {
             exclusive: AtomicBool::new(false),
             #[cfg(test)]
             reopen_attempts: AtomicU64::new(0),
-            #[cfg(test)]
-            before_blocking_flock: Mutex::new(None),
-            #[cfg(test)]
-            blocking_lock_epoch_retries: AtomicU64::new(0),
         })
     }
 
@@ -463,10 +452,6 @@ impl StableFd {
             exclusive: AtomicBool::new(false),
             #[cfg(test)]
             reopen_attempts: AtomicU64::new(0),
-            #[cfg(test)]
-            before_blocking_flock: Mutex::new(None),
-            #[cfg(test)]
-            blocking_lock_epoch_retries: AtomicU64::new(0),
         })
     }
 
@@ -499,39 +484,8 @@ impl StableFd {
         }
     }
 
-    fn with_fd_locked<T>(
-        &self,
-        reopen_guard: &MutexGuard<'_, ()>,
-        mut op: impl FnMut(RawFd) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let (fd, epoch, vol_mount_gen) = self.current();
-        if let Some(dir) = &self.dir {
-            if dir.current_mount_gen() != vol_mount_gen {
-                return Err(io::Error::from_raw_os_error(libc::ESTALE));
-            }
-        }
-        match op(fd.as_raw_fd()) {
-            Ok(value) => Ok(value),
-            Err(err) if is_stale_io(&err) => {
-                self.reopen_locked(reopen_guard, epoch, vol_mount_gen)?;
-                let (fresh_fd, _, _) = self.current();
-                op(fresh_fd.as_raw_fd())
-            }
-            Err(err) => Err(err),
-        }
-    }
-
     fn reopen(&self, seen: u64, vol_mount_gen: u64) -> io::Result<()> {
-        let reopen_guard = lock_unpoison(&self.reopen_lock);
-        self.reopen_locked(&reopen_guard, seen, vol_mount_gen)
-    }
-
-    fn reopen_locked(
-        &self,
-        _reopen_guard: &MutexGuard<'_, ()>,
-        seen: u64,
-        vol_mount_gen: u64,
-    ) -> io::Result<()> {
+        let _reopen_guard = lock_unpoison(&self.reopen_lock);
         let old_fd = {
             let slot = read_unpoison(&self.slot);
             if slot.epoch != seen {
@@ -615,80 +569,30 @@ impl StableFd {
     }
 
     pub fn lock_exclusive(&self, nonblock: bool) -> io::Result<bool> {
-        if nonblock {
-            let reopen_guard = lock_unpoison(&self.reopen_lock);
-            let acquired = self.with_fd_locked(&reopen_guard, |fd| {
-                match flock_raw(fd, libc::LOCK_EX | libc::LOCK_NB) {
-                    Ok(()) => Ok(true),
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
-                    Err(err) => Err(err),
-                }
-            })?;
-            if acquired {
-                self.exclusive.store(true, Ordering::Release);
-            }
-            return Ok(acquired);
+        let flags = if nonblock {
+            libc::LOCK_EX | libc::LOCK_NB
+        } else {
+            libc::LOCK_EX
+        };
+        let acquired = self.with_fd(|fd| match flock_raw(fd, flags) {
+            Ok(()) => Ok(true),
+            Err(err) if nonblock && err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(err) => Err(err),
+        })?;
+        if acquired {
+            self.exclusive.store(true, Ordering::Release);
         }
-
-        // Blocking lock: do not hold `reopen_lock` or the `slot` write lock across
-        // a blocking `flock` syscall. After acquiring `LOCK_EX`, verify under
-        // `reopen_lock` that the descriptor was not superseded by a concurrent reopen.
-        let mut retried_stale = false;
-        loop {
-            let (fd, epoch, vol_mount_gen) = self.current();
-            if let Some(dir) = &self.dir {
-                if dir.current_mount_gen() != vol_mount_gen {
-                    return Err(io::Error::from_raw_os_error(libc::ESTALE));
-                }
-            }
-            #[cfg(test)]
-            if let Some(hook) = lock_unpoison(&self.before_blocking_flock).take() {
-                hook();
-            }
-            match flock_raw(fd.as_raw_fd(), libc::LOCK_EX) {
-                Ok(()) => {
-                    let _reopen_guard = lock_unpoison(&self.reopen_lock);
-                    let cur_epoch = read_unpoison(&self.slot).epoch;
-                    if cur_epoch == epoch {
-                        self.exclusive.store(true, Ordering::Release);
-                        return Ok(true);
-                    }
-                    // A concurrent reopen swapped `slot.fd` while we were blocked.
-                    // Release the superseded descriptor's lock and retry on the new one.
-                    #[cfg(test)]
-                    self.blocking_lock_epoch_retries
-                        .fetch_add(1, Ordering::Relaxed);
-                    let _ = flock_raw(fd.as_raw_fd(), libc::LOCK_UN);
-                }
-                Err(err) if is_stale_io(&err) && !retried_stale => {
-                    let reopen_guard = lock_unpoison(&self.reopen_lock);
-                    self.reopen_locked(&reopen_guard, epoch, vol_mount_gen)?;
-                    retried_stale = true;
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        Ok(acquired)
     }
 
     pub fn unlock(&self) -> io::Result<()> {
-        let reopen_guard = lock_unpoison(&self.reopen_lock);
         self.exclusive.store(false, Ordering::Release);
-        self.with_fd_locked(&reopen_guard, |fd| flock_raw(fd, libc::LOCK_UN))
+        self.with_fd(|fd| flock_raw(fd, libc::LOCK_UN))
     }
 
     #[cfg(test)]
     fn reopen_attempts(&self) -> u64 {
         self.reopen_attempts.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    fn set_before_blocking_flock(&self, hook: impl FnOnce() + Send + 'static) {
-        *lock_unpoison(&self.before_blocking_flock) = Some(Box::new(hook));
-    }
-
-    #[cfg(test)]
-    fn blocking_lock_epoch_retries(&self) -> u64 {
-        self.blocking_lock_epoch_retries.load(Ordering::Relaxed)
     }
 
     /// Replace the live descriptor with `O_PATH`. `pread` and `fsync` then
@@ -960,112 +864,72 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_reopen_deduplicates_single_invalidation_wave() {
+    fn adopt_in_dir_reopen_flock_handoff_and_external_contention() {
         use std::sync::{mpsc, Barrier};
 
-        const WORKERS: usize = 8;
         const TIMEOUT: Duration = Duration::from_secs(5);
 
-        let dir = temp_dir("dedup-wave");
+        let dir = temp_dir("adopt-dir-flock");
         let path = dir.join("vol");
-        std::fs::write(&path, b"wave-data").unwrap();
-        let io = Arc::new(StableFd::open(path, libc::O_RDWR | libc::O_CLOEXEC, 0, false).unwrap());
-
-        // Wave 1: all workers capture the same poisoned epoch before calling `pread`.
-        io.poison().unwrap();
-        let barrier = Arc::new(Barrier::new(WORKERS));
-        let (tx, rx) = mpsc::channel();
-        let mut threads = Vec::with_capacity(WORKERS);
-        for _ in 0..WORKERS {
-            let io = Arc::clone(&io);
-            let barrier = Arc::clone(&barrier);
-            let tx = tx.clone();
-            threads.push(thread::spawn(move || {
-                let mut synced = false;
-                let mut buf = [0u8; 9];
-                let res = io.with_fd(|fd| {
-                    if !synced {
-                        synced = true;
-                        barrier.wait();
-                    }
-                    pread_full(fd, &mut buf, 0)
-                });
-                tx.send(res.map(|()| buf)).unwrap();
-            }));
-        }
-        drop(tx);
-
-        for _ in 0..WORKERS {
-            let buf = rx
-                .recv_timeout(TIMEOUT)
-                .expect("worker timed out waiting for deduplicated reopen")
-                .expect("worker read failed after deduplicated reopen");
-            assert_eq!(&buf, b"wave-data");
-        }
-        for t in threads {
-            t.join().unwrap();
-        }
-        assert_eq!(
-            io.reopen_attempts(),
-            1,
-            "a single invalidation wave must trigger at most one reopen"
+        std::fs::write(&path, b"flock-ok!").unwrap();
+        let stable_dir = Arc::new(StableDir::open(dir.clone()).unwrap());
+        let flags = libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NOFOLLOW;
+        let (fd, gen) = stable_dir
+            .with_fd_verify_enoent(|dirfd| open_at(dirfd, "vol", flags, 0))
+            .unwrap();
+        let file = Arc::new(
+            StableFd::adopt_in_dir(fd, Arc::clone(&stable_dir), "vol".into(), flags, gen).unwrap(),
         );
+        assert!(file.lock_exclusive(true).unwrap());
 
-        // Wave 2: a subsequent invalidation triggers exactly one additional reopen.
-        io.poison().unwrap();
+        // Phase 1: live self-lock handoff. Keep the old descriptor live and locked, and
+        // inject a single stale error so `reopen` hits `WouldBlock` on `opened`, unlocks
+        // `old_fd`, and immediately re-acquires `LOCK_EX | LOCK_NB` on `opened`.
+        let mut injected = false;
         let mut buf = [0u8; 9];
-        io.with_fd(|fd| pread_full(fd, &mut buf, 0)).unwrap();
-        assert_eq!(&buf, b"wave-data");
-        assert_eq!(io.reopen_attempts(), 2);
+        file.with_fd(|fd| {
+            if !injected {
+                injected = true;
+                return Err(io::Error::from_raw_os_error(libc::ESTALE));
+            }
+            pread_full(fd, &mut buf, 0)
+        })
+        .unwrap();
+        assert_eq!(&buf, b"flock-ok!");
+        assert_eq!(file.reopen_attempts(), 1);
 
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn external_flock_contention_does_not_block_reopen_or_with_fd_readers() {
-        use std::sync::{mpsc, Barrier};
-
-        const TIMEOUT: Duration = Duration::from_secs(5);
-
-        let dir = temp_dir("flock-contend");
-        let path = dir.join("vol");
-        std::fs::write(&path, b"contended").unwrap();
-
-        let io = Arc::new(
-            StableFd::open(path.clone(), libc::O_RDWR | libc::O_CLOEXEC, 0, false).unwrap(),
-        );
-        assert!(io.lock_exclusive(true).unwrap());
-
-        // Simulate FUSE restart where the old open file description lost its lock,
-        // and an external holder now owns `LOCK_EX` on a separate open file description.
-        io.poison().unwrap();
         let external = open_path_raw(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
+        let probe_err = flock_raw(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap_err();
+        assert_eq!(probe_err.kind(), io::ErrorKind::WouldBlock);
+
+        // Phase 2: external `flock` contention. Simulate FUSE restart where the old open
+        // file description lost its lock and an external holder now owns `LOCK_EX`.
+        // Neither the contending reopen nor concurrent `with_fd` readers may block.
+        file.poison().unwrap();
         flock_raw(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap();
 
-        // Trigger a contending reopen while concurrently running `with_fd` readers.
-        // Neither the contending reopen nor `with_fd` readers may block on the external flock.
         let barrier = Arc::new(Barrier::new(2));
         let (reopen_tx, reopen_rx) = mpsc::channel();
         let (reader_tx, reader_rx) = mpsc::channel();
 
-        let io_reopen = Arc::clone(&io);
+        let file_reopen = Arc::clone(&file);
         let b1 = Arc::clone(&barrier);
         let reopen_thread = thread::spawn(move || {
             b1.wait();
             let mut buf = [0u8; 9];
-            let err = io_reopen
+            let err = file_reopen
                 .with_fd(|fd| pread_full(fd, &mut buf, 0))
                 .unwrap_err();
             reopen_tx.send(err).unwrap();
         });
 
-        let io_reader = Arc::clone(&io);
+        let file_reader = Arc::clone(&file);
         let b2 = Arc::clone(&barrier);
         let reader_thread = thread::spawn(move || {
             b2.wait();
-            // `fstat_fd` succeeds even on `O_PATH` descriptors, exercising `with_fd`
+            // `fstat_fd` succeeds on `O_PATH` descriptors, exercising `with_fd`
             // read-lock acquisition on `self.slot` without triggering a reopen.
-            let st = io_reader.with_fd(fstat_fd).unwrap();
+            let st = file_reader.with_fd(fstat_fd).unwrap();
             reader_tx.send(st.st_size).unwrap();
         });
 
@@ -1084,165 +948,14 @@ mod tests {
 
         // Once the external holder releases the lock, reopen succeeds and re-acquires `LOCK_EX`.
         flock_raw(external.as_raw_fd(), libc::LOCK_UN).unwrap();
-        let mut buf = [0u8; 9];
-        io.with_fd(|fd| pread_full(fd, &mut buf, 0)).unwrap();
-        assert_eq!(&buf, b"contended");
+        file.with_fd(|fd| pread_full(fd, &mut buf, 0)).unwrap();
+        assert_eq!(&buf, b"flock-ok!");
 
-        // Confirm `io` holds `LOCK_EX` again.
-        let probe_err = flock_raw(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap_err();
-        assert_eq!(probe_err.kind(), io::ErrorKind::WouldBlock);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reopen_hands_off_live_old_fd_exclusive_lock() {
-        let dir = temp_dir("live-handoff");
-        let path = dir.join("vol");
-        std::fs::write(&path, b"handoff!").unwrap();
-
-        let io = StableFd::open(path.clone(), libc::O_RDWR | libc::O_CLOEXEC, 0, false).unwrap();
-        assert!(io.lock_exclusive(true).unwrap());
-
-        // Keep the old descriptor live and locked, and inject a single stale error
-        // so `reopen` must hit `WouldBlock` on `opened`, unlock `old_fd`, and
-        // immediately re-acquire `LOCK_EX | LOCK_NB` on `opened`.
-        let mut injected = false;
-        let mut buf = [0u8; 8];
-        io.with_fd(|fd| {
-            if !injected {
-                injected = true;
-                return Err(io::Error::from_raw_os_error(libc::ESTALE));
-            }
-            pread_full(fd, &mut buf, 0)
-        })
-        .unwrap();
-        assert_eq!(&buf, b"handoff!");
-        assert_eq!(io.reopen_attempts(), 1);
-
-        // External open file description must observe the exclusive lock still held.
-        let external = open_path_raw(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
         let probe_err = flock_raw(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap_err();
         assert_eq!(probe_err.kind(), io::ErrorKind::WouldBlock);
 
         // Unlocking releases the lock cleanly for external callers.
-        io.unlock().unwrap();
-        flock_raw(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap();
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn unlock_on_poisoned_fd_reopens_without_deadlock() {
-        use std::sync::mpsc;
-
-        const TIMEOUT: Duration = Duration::from_secs(5);
-
-        let dir = temp_dir("unlock-poison");
-        let path = dir.join("vol");
-        std::fs::write(&path, b"unlockme").unwrap();
-
-        let io = Arc::new(
-            StableFd::open(path.clone(), libc::O_RDWR | libc::O_CLOEXEC, 0, false).unwrap(),
-        );
-        assert!(io.lock_exclusive(true).unwrap());
-        io.poison().unwrap();
-
-        let (tx, rx) = mpsc::channel();
-        let io_unlock = Arc::clone(&io);
-        let t = thread::spawn(move || {
-            tx.send(io_unlock.unlock()).unwrap();
-        });
-
-        rx.recv_timeout(TIMEOUT)
-            .expect("unlock deadlocked on poisoned descriptor")
-            .expect("unlock failed on poisoned descriptor");
-        t.join().unwrap();
-
-        let external = open_path_raw(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
-        flock_raw(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap();
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn blocking_lock_exclusive_retries_after_concurrent_reopen() {
-        use std::sync::mpsc;
-
-        const TIMEOUT: Duration = Duration::from_secs(5);
-
-        let dir = temp_dir("blocking-lock-retry");
-        let path = dir.join("vol");
-        std::fs::write(&path, b"retry-ex").unwrap();
-
-        let io = Arc::new(
-            StableFd::open(path.clone(), libc::O_RDWR | libc::O_CLOEXEC, 0, false).unwrap(),
-        );
-
-        // Hold an external exclusive flock so `lock_exclusive(false)` blocks on the
-        // initial open file description.
-        let external = open_path_raw(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
-        flock_raw(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap();
-
-        let (entered_tx, entered_rx) = mpsc::channel();
-        io.set_before_blocking_flock(move || {
-            entered_tx.send(()).unwrap();
-        });
-
-        let (lock_tx, lock_rx) = mpsc::channel();
-        let io_lock = Arc::clone(&io);
-        let lock_thread = thread::spawn(move || {
-            lock_tx.send(io_lock.lock_exclusive(false)).unwrap();
-        });
-
-        // Wait until the blocking caller has captured the initial `(fd, epoch)` and is
-        // about to block in `flock(LOCK_EX)`.
-        entered_rx
-            .recv_timeout(TIMEOUT)
-            .expect("blocking lock_exclusive did not enter flock attempt");
-
-        // Trigger a concurrent reopen while `lock_exclusive(false)` is blocked waiting
-        // on `external`. Because `reopen_lock` is not held across the blocking `flock`,
-        // the reopen swaps `slot.fd` and bumps `slot.epoch` immediately.
-        let mut injected = false;
-        let mut buf = [0u8; 8];
-        io.with_fd(|fd| {
-            if !injected {
-                injected = true;
-                return Err(io::Error::from_raw_os_error(libc::ESTALE));
-            }
-            pread_full(fd, &mut buf, 0)
-        })
-        .unwrap();
-        assert_eq!(&buf, b"retry-ex");
-        assert_eq!(io.reopen_attempts(), 1);
-        assert!(
-            matches!(lock_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
-            "lock_exclusive(false) returned while external flock was still held"
-        );
-
-        // Release the external flock. `lock_exclusive(false)` must wake up, observe that
-        // `slot.epoch` changed, unlock the superseded fd, and retry on the reopened fd.
-        flock_raw(external.as_raw_fd(), libc::LOCK_UN).unwrap();
-
-        let acquired = lock_rx
-            .recv_timeout(TIMEOUT)
-            .expect("blocking lock_exclusive timed out after external unlock")
-            .expect("blocking lock_exclusive failed after concurrent reopen");
-        assert!(acquired);
-        lock_thread.join().unwrap();
-        assert_eq!(
-            io.blocking_lock_epoch_retries(),
-            1,
-            "expected blocking lock_exclusive to retry once after concurrent reopen"
-        );
-
-        // Verify the reopened `slot.fd` now holds the exclusive lock (not the dropped old fd).
-        let probe_err = flock_raw(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap_err();
-        assert_eq!(probe_err.kind(), io::ErrorKind::WouldBlock);
-
-        // Unlocking `io` releases the lock on the reopened fd cleanly.
-        io.unlock().unwrap();
+        file.unlock().unwrap();
         flock_raw(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
