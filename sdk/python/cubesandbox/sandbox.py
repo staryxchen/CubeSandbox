@@ -954,13 +954,16 @@ class Sandbox:
         running until it closes.
 
         Args:
-            network: The complete desired policy. A replacement, not a patch —
-                an omitted key is cleared, and ``None`` clears everything.
-                Accepts ``allow_out``, ``deny_out``, ``rules``,
-                ``allow_internet_access``, plus the CubeSandbox extensions
-                ``allow_public_traffic`` and ``mask_request_host``. ``rules``
-                takes either CubeEgress's list of rules or E2B's
-                ``{host: [{transform: ...}]}`` mapping.
+            network: The complete desired egress policy. A replacement, not a
+                patch — an omitted egress key is cleared, and ``None`` clears
+                everything. Accepts ``allow_out``, ``deny_out``, ``rules`` and
+                ``allow_internet_access``. The CubeSandbox extensions
+                ``allow_public_traffic`` and ``mask_request_host`` are still
+                accepted for compatibility but **ignored**: inbound access is
+                create-only, so the create-time value is kept unchanged. A body
+                containing only these extensions is an empty policy and clears
+                the egress rules. ``rules`` takes either CubeEgress's list of
+                rules or E2B's ``{host: [{transform: ...}]}`` mapping.
 
         Raises:
             SandboxNotFoundError: If the sandbox does not exist (HTTP 404).
@@ -1024,9 +1027,11 @@ class Sandbox:
         Checks the control-plane state first so a paused sandbox is answered
         without a data-plane probe (which could wake it). The
         envd /health probe runs only for running/unknown states.
+        The request timeout applies separately to each probe.
         """
         try:
-            state = self.get_info().state
+            info = self.get_info() if request_timeout is None else self._get_info(request_timeout)
+            state = info.state
         except SandboxNotFoundError:
             return False
         if state in ("paused", "pausing"):

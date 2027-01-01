@@ -111,6 +111,10 @@ network-online.target
 - 顶层环境：`/usr/local/services/cubetoolbox/.one-click.env`
 - 组件原生配置：`Cubelet/config/config.toml`、`Cubelet/dynamicconf/conf.yaml`、`CubeMaster/conf.yaml`、`cubeproxy/global.conf`、`coredns/Corefile.template`
 
+::: warning 升级时组件静态配置会被替换
+执行 `--mode=upgrade` 升级时，`.one-click.env` 和 `Cubelet/dynamicconf/conf.yaml` 会自动保留，但 `CubeMaster/conf.yaml`、`CubeTemplateCenter/conf.yaml`、`Cubelet/config/config.toml` 及 `coredns/Corefile.template` 等静态配置会用新包替换。安装器会在升级前备份旧文件，并在检测到前三个文件有本地修改时暂停提醒；升级后请按备份重新应用修改。详见 [one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md#升级与组件配置文件)。
+:::
+
 改完之后，重启**直接读这份配置的那个服务**：
 
 ```bash
@@ -266,6 +270,21 @@ sudo systemctl restart cube-sandbox-cubemaster.service
 ```
 
 相关说明见[沙箱生命周期 — 设计与运维要点](lifecycle.md#集群默认空闲超时default_timeout_insec)。
+
+### 宿主机目录挂载 {#host-mount}
+
+宿主机目录挂载（`metadata["host-mount"]`）**默认关闭**。如需开启，修改 `CubeMaster/conf.yaml` 中的 `extra_conf` 并重启 CubeMaster：
+
+```yaml
+extra_conf:
+  enable_host_mount: true
+  allowed_host_mount_prefixes:
+    - "/data/shared/"
+```
+
+该开关仅对新创建的沙箱生效；已有沙箱在暂停/恢复和重启后仍保留原有挂载。Kubernetes 部署请在 Helm values 中设置 `hostMount.enabled: true`，见 [Helm 安装](kubernetes/install.md)。
+
+每个允许前缀及其上级目录必须由运维控制，沙箱不能重命名或替换它们。前缀本身可以是符号链接（例如 `/data -> /mnt/ssd/data`），但 hostPath 在前缀以下只要经过符号链接，Cubelet 就会拒绝，因此在前缀内创建的符号链接无法改变挂载目标。升级时请先升级 CubeMaster 再升级 Cubelet：新版 Cubelet 搭配旧版 CubeMaster 时，只接受路径中不含符号链接的前缀。在升级 CubeMaster 之前创建的沙箱保留创建时的原始请求，其中没有记录允许根目录；Cubelet 重启校验时会以 `/` 为锚点，因此如果允许前缀的上级目录经过符号链接（例如 `/data -> /mnt/ssd/data`），这类沙箱重启会失败（`must be reachable from allowed root "/" without symlinks`）。请在升级后重建这类沙箱。
 
 ## 查看日志
 

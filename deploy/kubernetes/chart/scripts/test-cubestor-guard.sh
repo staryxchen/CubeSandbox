@@ -7,7 +7,7 @@ CHART_DIR="$(dirname "$SCRIPT_DIR")"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-COMMON_SETS="--set-string mysql.password=test --set-string mysql.rootPassword=test --set-string redis.password=test"
+COMMON_SETS="--set-string mysql.password=test --set-string mysql.rootPassword=test --set-string redis.password=test --set hostMount.enabled=false"
 
 expect_fail() {
   name="$1"
@@ -677,6 +677,10 @@ awk '/name: cs-on-cube-node-runtime-test/,/^---$/' "$TMP_DIR/on.yaml" | grep -q 
 # overrides are still validated and written to cubestor.conf.
 if grep -Eq '^[[:space:]]*threads[[:space:]]*=' "$TMP_DIR/on.yaml"; then
   echo "default cubestor.conf must omit threads so cubestord derives worker threads automatically" >&2
+  exit 1
+fi
+if grep -Eq '^[[:space:]]*reclaim-(low|high)[[:space:]]*=' "$TMP_DIR/on.yaml"; then
+  echo "default cubestor.conf must omit reclaim-low/high so cubestord uses its built-in defaults" >&2
   exit 1
 fi
 helm template cs-threads-explicit "$CHART_DIR" $COMMON_SETS \
