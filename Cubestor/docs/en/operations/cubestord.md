@@ -47,6 +47,7 @@ Frontend flags:
 --listen ADDR:PORT
 --io-queues N          NBD, NVMe, and ublk (default 4, 1..=128; sets ublk default nr_hw_queues and cubestorcli attach default via shared config, not a daemon hard ceiling for NBD/NVMe; runtime cap min(online CPUs, threads))
 --queue-depth N        ublk only (1..=1024, default 16)
+--max-controllers N    nvme only (1..=65534, default 256)
 ```
 
 Backend flags:

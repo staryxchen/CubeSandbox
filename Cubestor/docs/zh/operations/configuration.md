@@ -38,6 +38,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | --- | --- | --- |
 | `listen` | `127.0.0.1:4420` | 本机回环 TCP |
 | `io-queues` | 4 | 每卷默认 I/O 队列数（静态范围 `1..=128`，可通过 `cubestorcli attach --io-queues` 覆盖；运行时上限为 `min(在线 CPU 数, threads)`） |
+| `max-controllers` | 256 | 最大并发 NVMe 控制器数（有效范围 `1..=65534`，命令行 `--max-controllers`）；仅 NVMe 支持（NBD 和 ublk 段中配置会被拒绝） |
 | `max-io-size` | 协议默认（NVMe `128K` / ublk `512K` / NBD `64M`） | 可选跨前端统一单次 I/O 传输上限（命令行 `--max-io-size`，须为 `64K`–`1M` 之间的 2 的幂，如 `256K`、`512K`、`1M`）；未配置时各前端沿用各自默认值。NVMe 用于设置 `MDTS`/`MAXH2CDATA`，ublk 用于设置 `max_io_buf_bytes`/`max_sectors`，NBD 用于通告并校验 `NBD_INFO_BLOCK_SIZE` 上限 |
 | `vol-read-iops` | 0 | 每个卷各自的读 IOPS，0 不限制 |
 | `vol-read-bandwidth` | 0 | 每个卷各自的读带宽，字节/秒，后缀 K/M/G/T |
@@ -53,7 +54,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `max-io-size` | 协议默认（`64M`） | 与 NVMe 相同，可选跨前端单次 I/O 上限（`64K`–`1M`，2 的幂） |
 | `vol-*` | 0 | 与 NVMe 相同，按卷限流 |
 
-`queue-depth` 出现在 NBD 或 NVMe 段里会报错。
+`queue-depth` 出现在 NBD 或 NVMe 段里会报错；`max-controllers` 出现在 NBD 或 ublk 段里会报错。
 
 ### `type = ublk`
 
