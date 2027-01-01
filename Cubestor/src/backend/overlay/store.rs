@@ -2797,7 +2797,7 @@ impl Image {
         policy: VerifyPolicy,
     ) -> Result<LocalReadSnapshot> {
         let data_begin = self.data_begin_for_page(first_page)?;
-        let verify = if self.data_verify && policy != VerifyPolicy::Off {
+        let expected_crcs = if self.data_verify && policy != VerifyPolicy::Off {
             let expected = if count == 1 {
                 ExpectedCrcs::Single(self.crc_expected(first_page)?)
             } else {
@@ -2807,26 +2807,25 @@ impl Image {
                 }
                 ExpectedCrcs::Many(crcs)
             };
-            Some((Arc::clone(&self.fence_flags), expected))
+            Some(expected)
         } else {
             None
         };
         Ok(LocalReadSnapshot {
-            local_fd: Arc::clone(&self.local_fd),
+            local_fd: self.local_fd.as_raw_fd(),
             data_begin,
             block_size: self.block_size,
             data_verify: self.data_verify,
-            verify,
+            expected_crcs,
         })
     }
 
     #[inline]
-    fn snapshot_base_read(&self, count: u32, policy: VerifyPolicy) -> BaseReadSnapshot {
+    fn snapshot_base_read(&self, count: u32) -> BaseReadSnapshot {
         if !self.base_alive.load(Ordering::Acquire) {
             return BaseReadSnapshot {
                 base: None,
                 check_nlink: false,
-                base_fence_flags: None,
             };
         }
         let prev = self.base_reads.fetch_add(count, Ordering::Relaxed);
@@ -2841,19 +2840,11 @@ impl Image {
             return BaseReadSnapshot {
                 base: None,
                 check_nlink: false,
-                base_fence_flags: None,
             };
         };
-        let base_fence_flags =
-            if !self.data_verify && base.data_verify && policy != VerifyPolicy::Off {
-                Some(Arc::clone(&self.fence_flags))
-            } else {
-                None
-            };
         BaseReadSnapshot {
             base: Some(base),
             check_nlink,
-            base_fence_flags,
         }
     }
 
@@ -3020,17 +3011,16 @@ impl ExpectedCrcs {
 }
 
 struct LocalReadSnapshot {
-    local_fd: Arc<OwnedFd>,
+    local_fd: RawFd,
     data_begin: u64,
     block_size: u32,
     data_verify: bool,
-    verify: Option<(Arc<AtomicU8>, ExpectedCrcs)>,
+    expected_crcs: Option<ExpectedCrcs>,
 }
 
 struct BaseReadSnapshot {
     base: Option<Arc<BaseImage>>,
     check_nlink: bool,
-    base_fence_flags: Option<Arc<AtomicU8>>,
 }
 
 impl ExportSession {
@@ -3055,13 +3045,13 @@ impl ExportSession {
         policy: VerifyPolicy,
         source: &str,
     ) -> Result<()> {
-        if let Some((fence_flags, expected_crcs)) = &snap.verify {
+        if let Some(expected_crcs) = &snap.expected_crcs {
             let blk = snap.block_size as usize;
             for i in 0..count {
                 let start = i as usize * blk;
                 verify_crc_value_with(
                     &self.img.name,
-                    fence_flags,
+                    &self.img.fence_flags,
                     first_page + u64::from(i),
                     &dst[start..start + blk],
                     expected_crcs.get(i as usize),
@@ -3087,7 +3077,7 @@ impl ExportSession {
         self.img.storage.local.read.charge_request(1, bytes)?;
         let res = if count == 1 {
             pread_block(
-                snap.local_fd.as_raw_fd(),
+                snap.local_fd,
                 snap.data_begin,
                 start_blk,
                 snap.block_size,
@@ -3095,7 +3085,7 @@ impl ExportSession {
             )
         } else {
             pread_blocks(
-                snap.local_fd.as_raw_fd(),
+                snap.local_fd,
                 snap.data_begin,
                 start_blk,
                 count,
@@ -3183,10 +3173,6 @@ impl ExportSession {
         };
         if res.is_ok() {
             if !data_verify && base.data_verify && policy != VerifyPolicy::Off {
-                let fence_flags = base_snap
-                    .base_fence_flags
-                    .as_deref()
-                    .expect("base_fence_flags required when verifying parent CRC");
                 let blk = block_size as usize;
                 for i in 0..count {
                     let page = start_page + u64::from(i);
@@ -3198,7 +3184,7 @@ impl ExportSession {
                     let start = i as usize * blk;
                     verify_crc_value_with(
                         &self.img.name,
-                        fence_flags,
+                        &self.img.fence_flags,
                         page,
                         &dst[start..start + blk],
                         expected,
@@ -3326,7 +3312,7 @@ impl ExportSession {
             }
             PageReadSource::BaseOrLocal(b) => {
                 let snap = img.snapshot_local_read(page, 1, policy)?;
-                let base_snap = img.snapshot_base_read(1, policy);
+                let base_snap = img.snapshot_base_read(1);
                 drop(img);
                 self.read_base_or_local_unlocked(
                     &snap,
@@ -3532,7 +3518,7 @@ impl ExportSession {
                 }
                 PageReadSource::BaseOrLocal(start_blk) => {
                     let snap = guard.snapshot_local_read(first_page, run as u32, policy)?;
-                    let base_snap = guard.snapshot_base_read(run as u32, policy);
+                    let base_snap = guard.snapshot_base_read(run as u32);
                     drop(guard);
                     self.read_base_or_local_unlocked(
                         &snap, base_snap, first_page, start_blk, run as u32, dst, policy,
@@ -3842,6 +3828,7 @@ pub struct ImageEntry {
     pub inner: RwLock<Image>,
     data_io: Arc<LocalDataIo>,
     storage: Arc<StorageRateLimit>,
+    fence_flags: Arc<AtomicU8>,
     ratelimit: RwLimit,
     page_locks: Vec<RwLock<()>>,
     flush_gate: Mutex<FlushGate>,
@@ -3855,6 +3842,7 @@ pub struct ImageEntry {
 fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Arc<ImageEntry> {
     let data_io = Arc::clone(&img.data_io);
     let storage = Arc::clone(&img.storage);
+    let fence_flags = Arc::clone(&img.fence_flags);
     let prealloc_disabled = Arc::clone(&img.prealloc_disabled);
     let prealloc_epoch = Arc::clone(&img.prealloc_epoch);
     Arc::new(ImageEntry {
@@ -3863,6 +3851,7 @@ fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Ar
         inner: RwLock::new(img),
         data_io,
         storage,
+        fence_flags,
         ratelimit,
         page_locks: (0..PAGE_LOCKS).map(|_| RwLock::new(())).collect(),
         flush_gate: Mutex::new(FlushGate {

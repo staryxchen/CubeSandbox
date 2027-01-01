@@ -109,7 +109,8 @@ take the page lock for that virtual page
   │     ├── already mapped → set delta, clear FROM_SHARED → pwrite → update CRC if enabled
   │     └── new mapping → claim block → pwrite → optional CRC → delta → map
   └── partial
-        → under metadata read lock, assemble the old page via the read path
+        → assemble the old page via the single-page read path (data I/O outside metadata lock;
+          unmapped shared pages drop the page lock to prefetch outside both locks)
         → patch the bytes and write the full block as above
 ```
 
