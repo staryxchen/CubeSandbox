@@ -69,8 +69,14 @@ enabled, Cubestor (`127.0.0.1:19092`). Setting both `observability.logs.enabled=
 Cubelet container and node-side component log files (`cubelet`, `cube-egress`,
 `cubestord`, `CubeShim`, `CubeVmm`, `cubecow`, `rcow`, `template`), all mounted
 read-only. Control-plane components emit business logs to `stdout`/`stderr` by
-default (`controlPlane.logs.console.enabled=true`; set to `false` to restore
-local file logging). Collector
+default (`controlPlane.logs.console.enabled=true`), so both built-in and
+external collectors can tail `/var/log/pods/<namespace>_*_*/<container>/*.log`
+for control-plane logs while compute-node components write log files under
+`hostPaths.dataLog` (`/data/log`) plus their container logs in `/var/log/pods`
+(for example `cubestord`, `cubelet`, and `cube-egress`). Setting `controlPlane.logs.console.enabled=false`
+writes container-local files (`emptyDir` for Master/TemplateCenter, container
+filesystem for API/Ops — not host `/data/log`); only `cubeProxy.logs.hostPath`
+is retained for backward compatibility with legacy external log shippers. Collector
 and backend Pods carry readiness/liveness probes. The chart also generates a random Grafana admin password in a
 release-scoped Secret unless `observability.backend.grafana.existingSecret` is
 set. See `observability` in [values.yaml](values.yaml) for endpoints,
@@ -234,7 +240,7 @@ Host kernel dev packages (`kernel-devel`, `kernel-headers`) are not installed by
 ## Build and push images
 
 ```bash
-PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.9.1 ./deploy/kubernetes/images/build-cube-images.sh
+PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v1.0.0-rc2 ./deploy/kubernetes/images/build-cube-images.sh
 ```
 
 Cube-owned images default to `imagePullPolicy: IfNotPresent`. To pick up a
@@ -469,6 +475,17 @@ New sandboxes default to `OnFailure` restart policy when not explicitly set.
 Set `controlPlane.master.defaultRestartPolicy` (`OnFailure`, `Never`, or
 `Always`) to change the cluster default; updating it rolls `cube-master` Pods
 automatically.
+
+### Host directory mounts (`hostMount.enabled`)
+
+Disabled by default on fresh installs. Set `hostMount.enabled: true` to allow
+`metadata["host-mount"]` requests (compute nodes expose `hostPaths.dataShared`,
+default `/data/shared`).
+
+On `helm upgrade` with cluster access, leaving `hostMount.enabled` unset keeps
+the cluster's current setting (set `hostMount.enabled: false` explicitly to
+turn it off). For offline/GitOps renders (`helm template`, Argo CD, Flux), set
+`hostMount.enabled` explicitly (`true` or `false`).
 
 CubeMaster artifact storage maps to `/data/CubeMaster/storage`, matching one-click.
 The chart uses PVC-backed persistence by default so state can survive

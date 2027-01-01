@@ -94,10 +94,13 @@ pub const CUBESTOR_L_F_RECLAIMABLE: u64 = 0x8;
 /// (automatically set on `sync` and overlay `import`, or explicitly set on
 /// `UNSYNCED` volumes via `prepare` / `clone` / `set-local-flags`).
 pub const CUBESTOR_L_F_READONLY: u64 = 0x10;
+/// Sticky record of a previous device write or writeback failure.
+pub const CUBESTOR_L_F_WRITE_ERROR_SEEN: u64 = 0x20;
 /// Local flags that callers may explicitly set or clear through CLI policy
 /// options (`--readonly`, `--reclaimable`, `set-local-flags`, `clear-local-flags`).
 pub const CUBESTOR_USER_LOCAL_FLAG_MASK: u64 = CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
 
+/// Flags replaced by header updates and live metadata mirroring. Excludes WRITE_ERROR_SEEN.
 pub(crate) const CUBESTOR_LOCAL_FLAG_MASK: u64 = CUBESTOR_L_F_FOLLOW
     | CUBESTOR_L_F_DELTA
     | CUBESTOR_L_F_FALLBACK
@@ -1331,6 +1334,7 @@ const LOCAL_FLAG_NAMES: &[(&str, u64)] = &[
     ("fallback", CUBESTOR_L_F_FALLBACK),
     ("reclaimable", CUBESTOR_L_F_RECLAIMABLE),
     ("readonly", CUBESTOR_L_F_READONLY),
+    ("write_error_seen", CUBESTOR_L_F_WRITE_ERROR_SEEN),
 ];
 
 /// Format local-header flags as space-separated names plus hex for any unknown bits.
@@ -1654,9 +1658,11 @@ pub fn local_header_update(raw: &mut [u8; CUBESTOR_HEADER_SIZE], info: &Cubestor
     store_u32(&mut raw[CUBESTOR_LOCAL_OFF_HEADER_SIZE..], header_size);
     store_u32(&mut raw[CUBESTOR_LOCAL_OFF_SYNC_STATE..], info.sync_state);
     let flags = load_u64(&raw[CUBESTOR_LOCAL_OFF_FLAGS..]);
+    // A stale snapshot may set WRITE_ERROR_SEEN but must never clear it.
     store_u64(
         &mut raw[CUBESTOR_LOCAL_OFF_FLAGS..],
-        (flags & !CUBESTOR_LOCAL_FLAG_MASK) | (info.local_flags & CUBESTOR_LOCAL_FLAG_MASK),
+        (flags & !CUBESTOR_LOCAL_FLAG_MASK)
+            | (info.local_flags & (CUBESTOR_LOCAL_FLAG_MASK | CUBESTOR_L_F_WRITE_ERROR_SEEN)),
     );
     store_u32(
         &mut raw[CUBESTOR_LOCAL_OFF_ALLOC_LOADED..],
@@ -2564,6 +2570,34 @@ mod tests {
     }
 
     #[test]
+    fn local_header_update_latches_internal_write_error_and_preserves_unknown_flags() {
+        assert_eq!(CUBESTOR_L_F_WRITE_ERROR_SEEN, 0x20);
+        assert_eq!(
+            CUBESTOR_USER_LOCAL_FLAG_MASK & CUBESTOR_L_F_WRITE_ERROR_SEEN,
+            0
+        );
+        let mut info = CubestorInfo::new_empty(4096, "vol", "").unwrap();
+        let unknown = 1u64 << 40;
+        info.local_flags = unknown | CUBESTOR_L_F_FOLLOW;
+        let mut raw = [0; CUBESTOR_HEADER_SIZE];
+        info.store_local(&mut raw);
+
+        info.local_flags = CUBESTOR_L_F_WRITE_ERROR_SEEN;
+        local_header_update(&mut raw, &info);
+        assert_eq!(
+            load_u64(&raw[CUBESTOR_LOCAL_OFF_FLAGS..]),
+            unknown | CUBESTOR_L_F_WRITE_ERROR_SEEN
+        );
+        info.local_flags = CUBESTOR_L_F_READONLY;
+        local_header_update(&mut raw, &info);
+        apply_local_header(&mut info, &raw).unwrap();
+        assert_eq!(
+            info.local_flags,
+            unknown | CUBESTOR_L_F_WRITE_ERROR_SEEN | CUBESTOR_L_F_READONLY
+        );
+    }
+
+    #[test]
     fn larger_header_span_is_read_and_left_intact() {
         let info = CubestorInfo::new_empty(1024 * CUBESTOR_BLOCK_SIZE as u64, "vol", "").unwrap();
         let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
@@ -2785,7 +2819,8 @@ mod tests {
             | CUBESTOR_L_F_DELTA
             | CUBESTOR_L_F_FALLBACK
             | CUBESTOR_L_F_RECLAIMABLE
-            | CUBESTOR_L_F_READONLY;
+            | CUBESTOR_L_F_READONLY
+            | CUBESTOR_L_F_WRITE_ERROR_SEEN;
         info.local_header_present = true;
         info.sync_state = CUBESTOR_SYNC_SYNCED;
         info.priority = 7;
@@ -2808,11 +2843,11 @@ mod tests {
         assert_eq!(value("global_flags"), "full");
         assert_eq!(
             value("local_flags"),
-            "follow delta fallback reclaimable readonly"
+            "follow delta fallback reclaimable readonly write_error_seen"
         );
         assert_eq!(
             value("flags"),
-            "full follow delta fallback reclaimable readonly"
+            "full follow delta fallback reclaimable readonly write_error_seen"
         );
         assert_eq!(value("local_header"), "present");
         assert_eq!(value("sync_state"), "synced");

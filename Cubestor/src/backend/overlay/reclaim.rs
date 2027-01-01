@@ -80,6 +80,8 @@ impl ReclaimSettings {
         }
     }
 
+    /// Resolve daemon settings. Level 2 needs a reachable high watermark to
+    /// resume cache fills and rearm early reclaim after a low-space episode.
     pub fn resolve(&self, filesystem_total_bytes: u64) -> Result<EffectiveReclaimSettings, String> {
         if self.level > 2 {
             return Err(format!("reclaim level {} is not supported", self.level));
@@ -89,6 +91,12 @@ impl ReclaimSettings {
         }
         let (low_bytes, high_bytes) =
             resolve_watermarks(filesystem_total_bytes, self.low_bytes, self.high_bytes)?;
+        if self.level == 2 && high_bytes >= filesystem_total_bytes {
+            return Err(format!(
+                "level-2 reclaim requires reclaim-low < reclaim-high < local filesystem capacity \
+                 (bytes: low={low_bytes}, high={high_bytes}, capacity={filesystem_total_bytes})"
+            ));
+        }
         Ok(EffectiveReclaimSettings {
             level: self.level,
             low_bytes,
@@ -112,45 +120,66 @@ pub fn validate_watermark_pair(
     low_bytes: Option<u64>,
     high_bytes: Option<u64>,
 ) -> Result<(), String> {
-    if let (Some(low), Some(high)) = (low_bytes, high_bytes) {
-        if low == 0 || high <= low {
-            return Err("reclaim-high must be greater than reclaim-low".to_string());
-        }
-    }
     if low_bytes == Some(0) || high_bytes == Some(0) {
         return Err("reclaim watermarks must be greater than 0".to_string());
+    }
+    if let (Some(low), Some(high)) = (low_bytes, high_bytes) {
+        if high <= low {
+            return Err(format!(
+                "reclaim-high must be greater than reclaim-low (bytes: high={high}, low={low})"
+            ));
+        }
     }
     Ok(())
 }
 
 pub fn default_low_bytes(filesystem_total_bytes: u64) -> u64 {
-    // Keep the default 2*low high watermark at or below half the filesystem so
-    // small local volumes (< 4 GiB) can still reach high and resume cache fills.
-    let target = (filesystem_total_bytes / 10).max(GIB);
-    let max_low = (filesystem_total_bytes / 4).max(1);
-    target.min(max_low)
+    bounded_low_bytes(filesystem_total_bytes, filesystem_total_bytes / 5)
 }
 
+fn bounded_low_bytes(filesystem_total_bytes: u64, target: u64) -> u64 {
+    // Keep the default 2*low high watermark at or below half the filesystem so
+    // small local volumes (< 4 GiB) can still reach high and resume cache fills.
+    let max_low = (filesystem_total_bytes / 4).max(1);
+    target.max(GIB).min(max_low)
+}
+
+/// Fill only missing thresholds. One-shot CLI reclaim can deliberately use
+/// watermarks above capacity to process all eligible volumes.
 pub fn resolve_watermarks(
     filesystem_total_bytes: u64,
     explicit_low: Option<u64>,
     explicit_high: Option<u64>,
 ) -> Result<(u64, u64), String> {
-    validate_watermark_pair(explicit_low, explicit_high)?;
     if filesystem_total_bytes == 0 {
         return Err("could not determine the local filesystem size".to_string());
     }
 
-    let low = explicit_low.unwrap_or_else(|| default_low_bytes(filesystem_total_bytes));
+    let low = match (explicit_low, explicit_high) {
+        (Some(low), _) => low,
+        (None, Some(high)) => {
+            // Preserve the previous low watermark for high-only configurations.
+            let low = bounded_low_bytes(filesystem_total_bytes, filesystem_total_bytes / 10);
+            if low >= high {
+                high / 2
+            } else {
+                low
+            }
+        }
+        (None, None) => default_low_bytes(filesystem_total_bytes),
+    };
+
     let high = match explicit_high {
         Some(high) => high,
+        // When doubling low would require an empty disk, use the midpoint.
+        None if low < filesystem_total_bytes && low >= filesystem_total_bytes - low => {
+            low + (filesystem_total_bytes - low) / 2
+        }
         None => low
             .checked_mul(2)
             .ok_or_else(|| "reclaim-low is too large".to_string())?,
     };
-    if high <= low {
-        return Err("reclaim-high must be greater than reclaim-low".to_string());
-    }
+    validate_watermark_pair(Some(low), Some(high))?;
     Ok((low, high))
 }
 
@@ -364,6 +393,23 @@ fn event_skip(sink: &mut dyn FnMut(String), level: u8, name: &str, path: &Path, 
     ));
 }
 
+fn open_reclaim_lock(path: &Path) -> io::Result<OwnedFd> {
+    open_path(
+        path,
+        libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        0o600,
+    )
+}
+
+pub(super) fn prepare_reclaim_lock(local_dir: &Path) {
+    // Create the inode before local-dir fills up. Do not take the lock or
+    // disturb an active holder's diagnostic record.
+    let path = local_dir.join(RECLAIM_LOCK_NAME);
+    if let Err(error) = open_reclaim_lock(&path) {
+        observe::warn(format_args!("cannot prepare {}: {error}", path.display()));
+    }
+}
+
 struct ReclaimLock {
     fd: OwnedFd,
 }
@@ -378,12 +424,8 @@ impl Drop for ReclaimLock {
 impl ReclaimLock {
     fn acquire(local_dir: &Path, role: ReclaimRole, level: u8) -> ReclaimResult<Self> {
         let path = local_dir.join(RECLAIM_LOCK_NAME);
-        let fd = open_path(
-            &path,
-            libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o600,
-        )
-        .map_err(|error| ReclaimError::from_io(format!("open {}", path.display()), error))?;
+        let fd = open_reclaim_lock(&path)
+            .map_err(|error| ReclaimError::from_io(format!("open {}", path.display()), error))?;
         match lock_file_try(fd.as_raw_fd()) {
             Ok(true) => {}
             Ok(false) => {
@@ -1714,6 +1756,7 @@ fn run_reclaim_thread(
 mod tests {
     use super::super::format::{
         set_name, CUBESTOR_G_F_DATA_VERIFY, CUBESTOR_G_F_JOURNAL, CUBESTOR_ID_HASH_LEN,
+        CUBESTOR_L_F_WRITE_ERROR_SEEN, CUBESTOR_SYNC_UNSYNCED,
     };
     use super::*;
 
@@ -1721,7 +1764,9 @@ mod tests {
 
     #[test]
     fn reclaim_poll_triggers_once_until_space_recovers() {
-        let settings = ReclaimSettings::default().resolve(40 * GIB).unwrap();
+        let settings = ReclaimSettings::default().resolve(100 * GIB).unwrap();
+        assert_eq!(settings.low_bytes, 20 * GIB);
+        assert_eq!(settings.high_bytes, 40 * GIB);
         assert_eq!(WATERMARK_POLL_INTERVAL, Duration::from_secs(1));
         assert_eq!(settings.interval, Duration::from_secs(60));
         let mut poll = WatermarkPoll::default();
@@ -1770,17 +1815,18 @@ mod tests {
     }
 
     #[test]
-    fn default_watermarks_use_ten_percent_with_floor_and_small_fs_cap() {
+    fn default_watermarks_use_twenty_and_forty_percent_with_small_fs_bounds() {
         for (total, low) in [
             (256 * MIB, 64 * MIB),
             (GIB, 256 * MIB),
             (2 * GIB, 512 * MIB),
             (4 * GIB, GIB),
             (5 * GIB, GIB),
-            (10 * GIB, GIB),
-            (40 * GIB, 4 * GIB),
-            (100 * GIB, 10 * GIB),
-            (1024 * GIB, 1024 * GIB / 10),
+            (10 * GIB, 2 * GIB),
+            (40 * GIB, 8 * GIB),
+            (100 * GIB, 20 * GIB),
+            (1024 * GIB, 1024 * GIB / 5),
+            (u64::MAX, u64::MAX / 5),
         ] {
             let (got_low, got_high) = resolve_watermarks(total, None, None).unwrap();
             assert_eq!((got_low, got_high), (low, 2 * low));
@@ -1807,10 +1853,77 @@ mod tests {
     #[test]
     fn watermarks_reject_invalid_ranges_and_overflow() {
         assert!(resolve_watermarks(0, None, None).is_err());
+        assert!(resolve_watermarks(2, None, None).is_err());
         assert!(resolve_watermarks(100 * GIB, Some(0), None).is_err());
+        assert!(resolve_watermarks(100 * GIB, None, Some(0)).is_err());
         assert!(resolve_watermarks(100 * GIB, Some(GIB), Some(GIB)).is_err());
-        assert!(resolve_watermarks(100 * GIB, None, Some(GIB)).is_err());
+        assert!(resolve_watermarks(100 * GIB, Some(2 * GIB), Some(GIB)).is_err());
         assert!(resolve_watermarks(100 * GIB, Some(u64::MAX), None).is_err());
+    }
+
+    #[test]
+    fn only_daemon_level_two_requires_watermarks_below_capacity() {
+        for (low, high) in [
+            (None, Some(8 * GIB)),
+            (Some(10 * GIB), Some(100 * GIB)),
+            (Some(8 * GIB), None),
+        ] {
+            let mut settings = ReclaimSettings {
+                low_bytes: low,
+                high_bytes: high,
+                ..ReclaimSettings::default()
+            };
+            assert!(settings.resolve(8 * GIB).unwrap_err().contains("capacity"));
+            settings.level = 1;
+            assert!(settings.resolve(8 * GIB).is_ok());
+        }
+        assert_eq!(
+            resolve_watermarks(8 * GIB, Some(10 * GIB), Some(100 * GIB)).unwrap(),
+            (10 * GIB, 100 * GIB)
+        );
+    }
+
+    #[test]
+    fn watermarks_only_derive_missing_values() {
+        // Total, configured low/high, effective low/high, all in GiB.
+        for (total, low, high, expected) in [
+            (1024, None, Some(100), (50, 100)),
+            (100, None, Some(10), (5, 10)),
+            (100, None, Some(40), (10, 40)),
+            (100, Some(10), None, (10, 20)),
+            (100, Some(60), None, (60, 80)),
+            (100, Some(60), Some(95), (60, 95)),
+        ] {
+            let (actual_low, actual_high) =
+                resolve_watermarks(total * GIB, low.map(|v| v * GIB), high.map(|v| v * GIB))
+                    .unwrap();
+            assert_eq!(
+                (actual_low, actual_high),
+                (expected.0 * GIB, expected.1 * GIB),
+                "total={total} low={low:?} high={high:?}"
+            );
+        }
+        assert_eq!(
+            resolve_watermarks(u64::MAX, Some(1 << 63), None).unwrap(),
+            (1 << 63, (1 << 63) + (1 << 62) - 1)
+        );
+    }
+
+    #[test]
+    fn derived_high_resumes_cache_fills_and_rearms_early_reclaim() {
+        let settings = ReclaimSettings {
+            low_bytes: Some(50 * GIB),
+            ..ReclaimSettings::default()
+        }
+        .resolve(100 * GIB)
+        .unwrap();
+        let mut poll = WatermarkPoll::default();
+        assert!(poll.update(&settings, Some(50 * GIB - 4096)));
+        poll.observe_space(&settings, Some(75 * GIB - 4096));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        poll.observe_space(&settings, Some(75 * GIB));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(poll.update(&settings, Some(50 * GIB - 4096)));
     }
 
     struct TestDirs {
@@ -2112,6 +2225,55 @@ mod tests {
         let (report, events) = run(&dirs, 2, false, u64::MAX / 4, u64::MAX / 2);
         assert_eq!(report.deleted, 1, "{events:?}");
         assert!(!dirs.local.join("cached").exists());
+    }
+
+    #[test]
+    fn write_error_does_not_change_reclaim_eligibility() {
+        let dirs = TestDirs::new("write-error");
+        for (name, state, flags) in [
+            ("orphan", CUBESTOR_SYNC_UNSYNCED, 0),
+            ("unpublished", CUBESTOR_SYNC_UNSYNCED, 0),
+            ("synced", CUBESTOR_SYNC_SYNCED, 0),
+            (
+                "cache",
+                CUBESTOR_SYNC_UNSYNCED,
+                CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE,
+            ),
+        ] {
+            if name != "orphan" {
+                write_image(
+                    &dirs.shared,
+                    name,
+                    "",
+                    0,
+                    CUBESTOR_SYNC_SYNCED,
+                    CUBESTOR_G_F_FULL,
+                    0,
+                    false,
+                );
+            }
+            write_image(
+                &dirs.local,
+                name,
+                "",
+                0,
+                state,
+                0,
+                flags | CUBESTOR_L_F_WRITE_ERROR_SEEN,
+                true,
+            );
+        }
+        let (report, events) = run(&dirs, 1, false, GIB, 2 * GIB);
+        assert_eq!(report.deleted, 1, "{events:?}");
+        assert!(!dirs.local.join("orphan").exists());
+
+        let (report, events) = run(&dirs, 2, false, u64::MAX / 4, u64::MAX / 2);
+        assert_eq!(report.deleted, 2, "{events:?}");
+        for name in ["synced", "cache"] {
+            assert!(!dirs.local.join(name).exists());
+            assert!(dirs.shared.join(name).exists());
+        }
+        assert!(dirs.local.join("unpublished").exists());
     }
 
     #[test]
@@ -2680,6 +2842,26 @@ mod tests {
             .is_symlink());
         assert!(dirs.shared.join("linked").exists());
         assert!(dirs.local.join(".hidden").exists());
+    }
+
+    #[test]
+    fn prepare_reclaim_lock_creates_inode_and_preserves_active_holder() {
+        let dirs = TestDirs::new("prepare-lock");
+        let path = dirs.local.join(RECLAIM_LOCK_NAME);
+        prepare_reclaim_lock(&dirs.local);
+        let inode = fs::metadata(&path).unwrap().ino();
+        assert_eq!(fs::read(&path).unwrap().len(), 0);
+        let _holder = ReclaimLock::acquire(&dirs.local, ReclaimRole::Cli, 1).unwrap();
+        let record = fs::read_to_string(&path).unwrap();
+        assert!(!record.is_empty());
+
+        prepare_reclaim_lock(&dirs.local);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::read_to_string(&path).unwrap(), record);
+        assert!(matches!(
+            ReclaimLock::acquire(&dirs.local, ReclaimRole::Cli, 1),
+            Err(ReclaimError::Busy(holder)) if holder == record.trim()
+        ));
     }
 
     #[test]

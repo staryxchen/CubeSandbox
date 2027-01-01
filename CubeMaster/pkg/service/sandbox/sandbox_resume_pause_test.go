@@ -309,6 +309,79 @@ func TestResumePeerAdoptionFailureRevertsResuming(t *testing.T) {
 	require.Equal(t, pausesnap.StatusReady, rec.Status, "peer adoption failure must revert RESUMING back to READY")
 }
 
+func TestResumeCancellationAtVolumeDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		beforeSend  bool
+		failRelease bool
+		wantStatus  string
+		wantPending int64
+	}{
+		{"after marker before send", true, false, pausesnap.StatusReady, 0},
+		{"release failed", true, true, pausesnap.StatusResuming, 1},
+		{"after send", false, false, pausesnap.StatusResuming, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			db, id, _ := newGuardedCreateFixture(t, patches)
+			rec := dbmodels.PauseSnapshotRecord{
+				SandboxID: "sb", SnapshotID: "snap", Status: pausesnap.StatusReady,
+				NodeID: "n", NodeIP: "127.0.0.1", Backend: "xfs", PluginVolumeIDs: `["shared"]`,
+			}
+			require.NoError(t, db.AutoMigrate(&rec))
+			require.NoError(t, db.Create(&rec).Error)
+			pausesnap.Init(db)
+			defer pausesnap.Init(nil)
+			patches.ApplyFuncReturn(sandboxspec.Get, nil, sandboxspec.ErrSandboxSpecNotFound)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var row dbmodels.VolumeRecord
+			if tc.failRelease {
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail-release", func(tx *gorm.DB) {
+					if ctx.Err() != nil && tx.Statement.Table == row.TableName() {
+						tx.AddError(errors.New("internal database detail"))
+					}
+				}))
+			}
+			if tc.beforeSend {
+				require.NoError(t, db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register("test:cancel-after-resume", func(tx *gorm.DB) {
+					if tx.Statement.Table == rec.TableName() && tx.RowsAffected == 1 {
+						cancel()
+					}
+				}))
+			}
+			sent := false
+			patches.ApplyFunc(cubelet.CreatePrepared, func(ctx context.Context, _ string, _ *cubebox.RunCubeSandboxRequest, admit func() error) (*cubebox.RunCubeSandboxResponse, error) {
+				if err := admit(); err != nil {
+					return nil, err
+				}
+				sent = true
+				if !tc.beforeSend {
+					cancel()
+				}
+				return nil, ctx.Err()
+			})
+
+			req := &types.UpdateRequest{SandboxID: rec.SandboxID, RequestID: "client", Action: "resume", InstanceType: "cubebox"}
+			rsp := resumeFromPauseSnapshot(ctx, req, rec.NodeIP)
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			if tc.failRelease {
+				require.Equal(t, int(errorcode.ErrorCode_DBError), rsp.Ret.RetCode)
+				require.NotContains(t, rsp.Ret.RetMsg, "internal database detail")
+			} else {
+				require.Equal(t, int(errorcode.ErrorCode_ReqCubeAPIFailed), rsp.Ret.RetCode)
+			}
+			require.NoError(t, db.First(&row, id).Error)
+			require.Equal(t, tc.wantPending, row.InFlightCreates)
+			stored, err := pausesnap.GetBySandbox(t.Context(), rec.SandboxID)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatus, stored.Status)
+			require.Equal(t, !tc.beforeSend, sent)
+		})
+	}
+}
+
 func TestResumeFromPauseReservesSharedPluginVolume(t *testing.T) {
 	ctx := t.Context()
 	db, err := gorm.Open(sqlite.Open(":memory:"))
@@ -481,7 +554,7 @@ func TestFinalizePauseCubeletFailureBusyAborts(t *testing.T) {
 	})
 
 	finalizePauseCubeletFailure(context.Background(), "sb-1", "snap-1",
-		`Others("Other: update sandbox failed:sandbox pause forbidding, terminate exec tasks first")`)
+		`Others("Other: update sandbox failed:sandbox pause forbidding, terminate exec tasks first")`, false)
 	require.Equal(t, []string{"sb-1/snap-1"}, aborted)
 	require.Empty(t, failed)
 }
@@ -496,9 +569,26 @@ func TestFinalizePauseCubeletFailureOtherMarksFailed(t *testing.T) {
 		failed = append(failed, sandboxID+"/"+snapshotID)
 	})
 
-	finalizePauseCubeletFailure(context.Background(), "sb-2", "snap-2", "rootfs commit failed")
+	finalizePauseCubeletFailure(context.Background(), "sb-2", "snap-2", "rootfs commit failed", false)
 	require.Empty(t, aborted)
 	require.Equal(t, []string{"sb-2/snap-2"}, failed)
+}
+
+func TestFinalizePauseCubeletFailureRolledBackAborts(t *testing.T) {
+	var aborted, failed []string
+	patches := gomonkey.ApplyFunc(pausesnap.Abort, func(_ context.Context, sandboxID, snapshotID string) {
+		aborted = append(aborted, sandboxID+"/"+snapshotID)
+	})
+	defer patches.Reset()
+	patches.ApplyFunc(pausesnap.MarkFailed, func(_ context.Context, sandboxID, snapshotID, _ string) {
+		failed = append(failed, sandboxID+"/"+snapshotID)
+	})
+
+	finalizePauseCubeletFailure(context.Background(), "sb-3", "snap-3", "failed to create pause rootfs snapshot", true)
+	require.Equal(t, []string{"sb-3/snap-3"}, aborted)
+	require.Empty(t, failed)
+	require.True(t, isPauseRolledBack(map[string][]byte{cubebox.ExtPauseRolledBack: []byte("true")}))
+	require.False(t, isPauseRolledBack(nil))
 }
 
 func TestValidatePauseResumeVolumesEmptyOK(t *testing.T) {

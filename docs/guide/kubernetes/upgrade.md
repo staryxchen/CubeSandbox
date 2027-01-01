@@ -19,8 +19,9 @@ CubeSandbox control-plane services run as stateless Deployments and roll with st
 - If your upgrade includes database schema changes (especially upgrading PostgreSQL from `v0.8.0` or earlier), review [Database and version migration notes](#database-and-version-migration-notes) first.
 - Change only the image `tag` keys you intend to bump in `runtime-values.yaml`. See [Workload boundaries and recreate rules](#workload-boundaries-and-recreate-rules) to check which workload each image targets.
 - This release enables Cubestor by default. A cluster that had it off must set `cubeCubestor.enabled: false` to upgrade without turning it on.
-- This release emits control-plane business logs to `stdout`/`stderr` by default. Set `controlPlane.logs.console.enabled=false` to keep file logging; see [Database and version migration notes](#database-and-version-migration-notes) for upgrade details.
+- This release emits control-plane business logs to `stdout`/`stderr` by default. Set `controlPlane.logs.console.enabled=false` to keep container-local file logging (only `cubeProxy.logs.hostPath` stays on the host); see [Database and version migration notes](#database-and-version-migration-notes) for upgrade details.
 - This release defaults new sandboxes to `restartPolicy: OnFailure` and disables the implicit `envd` liveness probe by default. To keep the previous behavior, set `controlPlane.master.defaultRestartPolicy: Never` in `runtime-values.yaml` and/or `common.default_liveness_probe.enabled: true` in `Cubelet/dynamicconf/conf.yaml`.
+- This release disables host directory mounts by default on fresh installs. Existing clusters keep their current setting automatically when upgrading with this chart (set `hostMount.enabled: false` to turn it off); for offline/GitOps renders (`helm template`, Argo CD, Flux), set `hostMount.enabled` explicitly (`true` to keep host-mount enabled).
 :::
 
 **Crossing the lifecycle coordinator change is not a rolling upgrade.** Fence lifecycle writes and ingress wake requests. Drain work accepted by the old coordinator and suspend any automation that could recreate it. Then delete its Deployment using foreground propagation and wait for all of its ReplicaSets and Pods to disappear. Scaling the Deployment to zero is not enough.
@@ -79,16 +80,16 @@ Update the target image `tag` values in your local `runtime-values.yaml` (the sa
 ```yaml
 images:
   cubelet:
-    tag: v0.9.1
+    tag: v1.0.0-rc2
   cubeEgress:
-    tag: v0.9.1
+    tag: v1.0.0-rc2
   nodeInit:
-    tag: v0.9.1
+    tag: v1.0.0-rc2
   # Add control-plane or toolchain tags only if upgrading them together, e.g.:
   # master:
-  #   tag: v0.9.1
+  #   tag: v1.0.0-rc2
   # cubeShim:
-  #   tag: v0.9.1
+  #   tag: v1.0.0-rc2
 ```
 
 This release's shared-IP L3 fallback needs those three tags in the same compute-node upgrade. See the tip at the top of this page.
@@ -365,10 +366,15 @@ After the node reboots and the new PVM init confirms the live fingerprint matche
 - **PostgreSQL upgrades from `v0.8.0` or earlier**: A migration that adds a column (`ADD COLUMN`) can cause cached reads on older connections to fail with `SQLSTATE 0A000` ([Issue #2380](https://github.com/TencentCloud/CubeSandbox/issues/2380)). Drain and stop every old instance reading affected tables before starting upgraded components or running out-of-band migrations (note that CubeOps defaults to `RollingUpdate` with `maxSurge: 1`, and multi-replica CubeMaster with `RollingUpdate` can also overlap old and new Pods). Resume traffic after migrations complete and fresh connections are established.
 :::
 
+::: warning Private sandboxes updated before GHSA-hrph-w9wm-p3hg
+- On affected versions, a network update that omitted `allowPublicTraffic` cleared it from the stored create spec while the running sandbox stayed private. This fix makes inbound settings create-only and keeps their create-time values, but **does not backfill** specs that were already cleared.
+- After upgrading, recreate any private sandbox that received such an update before forking or cloning it. Sending `"allowPublicTraffic": false` in a later update no longer repairs the spec — the field is ignored. Until the sandbox is recreated, treat a fork response with no `trafficAccessToken` as a public sandbox.
+:::
+
 ::: info Control-plane console logging (default on)
 - **Rollout and mixed versions**: The first upgrade rolls all five control-plane Deployments. During a mixed-version rollout, keep `controlPlane.logs.console.enabled=false` until all control-plane images are updated.
 - **Local retention**: Container logs follow kubelet CRI rotation and are lost when a Pod is recreated. For durable retention, enable centralized component log collection (see [Observability](../observability.md)).
-- **External CubeProxy log shippers**: In console mode, CubeProxy writes access and error logs to `stdout`/`stderr` instead of `cubeProxy.logs.hostPath`. Update external log agents to collect container logs and clean up old host-path files, or set `controlPlane.logs.console.enabled=false` to keep file collection.
+- **External CubeProxy log shippers**: In console mode, CubeProxy writes access and error logs to `stdout`/`stderr` instead of `cubeProxy.logs.hostPath`. Update external log agents to collect container logs from `/var/log/pods` and clean up old host-path files, or set `controlPlane.logs.console.enabled=false` to keep CubeProxy host-path file collection (other control-plane components write container-local files in that mode; `cubeProxy.logs.hostPath` is retained for backward compatibility).
 - **Access control**: CubeProxy access logs (including request paths and query parameters) are visible through `kubectl logs`; review namespace Pod-log RBAC in shared clusters.
 :::
 
