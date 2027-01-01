@@ -404,7 +404,6 @@ fn accept_loop(
     shared: Arc<ServerShared>,
 ) {
     let mut accept_errors = 0u64;
-    let mut last_stats_refresh = Instant::now();
     let mut pfds = [
         libc::pollfd {
             fd: listener.as_raw_fd(),
@@ -417,25 +416,16 @@ fn accept_loop(
             revents: 0,
         },
     ];
-    while !shared.stop.load(Ordering::Acquire) {
+    loop {
         pfds[0].revents = 0;
         pfds[1].revents = 0;
-        let timeout_ms = observe::poll_stats_timeout_ms(&mut last_stats_refresh);
         // SAFETY: `pfds` contains 2 valid `pollfd` entries.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break;
-        }
-        if rc == 0 {
-            if shared.stop.load(Ordering::Acquire) {
-                break;
-            }
-            observe::refresh_stats();
-            last_stats_refresh = Instant::now();
-            continue;
         }
         if shared.stop.load(Ordering::Acquire) || (pfds[1].revents & libc::POLLIN) != 0 {
             break;
@@ -2040,130 +2030,5 @@ mod tests {
             let _ = h.join();
         }
         shared.pool.shutdown();
-    }
-
-    #[test]
-    fn ublk_accept_loop_refreshes_stats_file_idle_and_under_load() {
-        const CHILD: &str = "CUBESTOR_TEST_UBLK_STATS_CHILD";
-        const TEST_NAME: &str =
-            "frontend::ublk::server::tests::ublk_accept_loop_refreshes_stats_file_idle_and_under_load";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST_NAME, "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "child failed:\nstdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-
-        // Unconfigured stats_file must keep poll timeout at -1 (0 Hz idle wakeups).
-        assert_eq!(observe::stats_poll_timeout_ms(), -1);
-
-        let dir = std::env::temp_dir().join(format!(
-            "cubestor-ublk-stats-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let stats_path = dir.join("ublk.stats.txt");
-
-        observe::set_stats_poll_timeout_ms_for_test(50);
-        observe::set_stats_path(stats_path.clone());
-        assert_eq!(observe::stats_poll_timeout_ms(), 50);
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let bound = listener.local_addr().unwrap();
-        let pool = WorkerPool::start(1).unwrap();
-        let shared = Arc::new(ServerShared {
-            backend: Arc::new(DummyBackend),
-            pool,
-            table: Mutex::new(DeviceTable::default()),
-            bound,
-            readonly: false,
-            default_io_queues: 1,
-            default_queue_depth: 64,
-            max_io_bytes_cap: MAX_IO_BYTES_CAP,
-            bind_dir: dir.clone(),
-            bindings_dir: dir.clone(),
-            control_endpoint: Mutex::new(String::new()),
-            dev_flags: 0,
-            online_cpus: 1,
-            stop: AtomicBool::new(false),
-            clients: AtomicUsize::new(0),
-        });
-
-        let mut fds = [-1 as RawFd; 2];
-        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
-        assert_eq!(
-            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
-            0
-        );
-        // SAFETY: `pipe2` returned two newly opened fds owned here.
-        let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        let queue = Arc::new(BoundedQueue::new(16));
-        let q_worker = Arc::clone(&queue);
-        let s_worker = Arc::clone(&shared);
-        let worker_thread = thread::spawn(move || control_worker(q_worker, s_worker));
-        let q_accept = Arc::clone(&queue);
-        let s_accept = Arc::clone(&shared);
-        let accept_thread =
-            thread::spawn(move || accept_loop(listener, wake_read, q_accept, s_accept));
-
-        // 1. Idle periodic refresh writes Prometheus snapshot.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let content = loop {
-            if let Ok(text) = std::fs::read_to_string(&stats_path) {
-                if text.contains("cubestor_backend_ops_total") {
-                    break text;
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for idle ublk stats-file refresh"
-            );
-            thread::sleep(Duration::from_millis(10));
-        };
-        assert!(content.contains("cubestor_backend_ops_total"), "{content}");
-
-        // 2. Continuous control connections faster than the poll interval must not starve refresh.
-        std::fs::remove_file(&stats_path).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let _ = TcpStream::connect(bound);
-            if let Ok(text) = std::fs::read_to_string(&stats_path) {
-                if text.contains("cubestor_backend_ops_total") {
-                    break;
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for ublk stats-file refresh under continuous connections"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-
-        shared.stop.store(true, Ordering::Release);
-        let one = 1u8;
-        // SAFETY: `wake_write` is a valid open pipe fd and `&one` points to 1 byte.
-        unsafe {
-            libc::write(wake_write.as_raw_fd(), (&one as *const u8).cast(), 1);
-        }
-        drop(wake_write);
-        let _ = accept_thread.join();
-        queue.close();
-        let _ = worker_thread.join();
-        shared.pool.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
