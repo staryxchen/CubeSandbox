@@ -835,9 +835,15 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		}
 	}
 	if err != nil || cubeRsp == nil {
-		if marker != "" && cleanedUp {
-			if revErr := pausesnap.RevertResume(ctx, req.SandboxID, snapID, marker); revErr != nil {
-				log.G(ctx).Warnf("resume %s: revert RESUMING after cleanup failed: %v", req.SandboxID, revErr)
+		if marker != "" && (cleanedUp || result.releasedBeforeDispatch) {
+			revertCtx := ctx
+			if result.releasedBeforeDispatch {
+				var cancel context.CancelFunc
+				revertCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				defer cancel()
+			}
+			if revErr := pausesnap.RevertResume(revertCtx, req.SandboxID, snapID, marker); revErr != nil {
+				log.G(ctx).Warnf("resume %s: failed to revert RESUMING to READY: %v", req.SandboxID, revErr)
 			}
 		}
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
@@ -1215,6 +1221,11 @@ func refreshProxyMapAfterResume(ctx context.Context, sandboxID, hostID, hostIP s
 		if strings.TrimSpace(prev.SandboxPort) != "" {
 			proxy.SandboxPort = prev.SandboxPort
 		}
+	} else {
+		// Pause keeps AllowPublicTraffic and TrafficAccessToken on the route.
+		// A missing or unreadable previous route cannot prove the sandbox was
+		// public, so refuse to rewrite it with the public default.
+		return fmt.Errorf("cannot resume: proxy route unavailable for sandbox %s", sandboxID)
 	}
 	if proxy.SandboxIP == "" {
 		return fmt.Errorf("cubelet create response missing SandboxIP")
@@ -1306,15 +1317,6 @@ func validateDistributionScope(scope []string) error {
 	return nil
 }
 
-// originMatchesScope checks whether the origin node satisfies scope using the
-// live identity from localcache (falling back to the persisted pause record
-// identifiers when the node is absent from cache). Checking only the resolved
-// identity avoids falsely matching a stale IP that may have been reassigned.
-func originMatchesScope(nodeID, nodeIP string, scope []string) bool {
-	resolvedID, resolvedIP := localcache.ResolveNodeIdentity(nodeID, nodeIP)
-	return restoreplace.ScopeAllows(resolvedID, resolvedIP, scope)
-}
-
 // resumePlacement returns where Resume should Create. Same-node cases
 // (XFS, remote backend not remote-ready, host-mount) use the pause row's node
 // and never require the in-memory heartbeat cache to be populated, unless
@@ -1322,7 +1324,7 @@ func originMatchesScope(nodeID, nodeIP string, scope []string) bool {
 // shared backends may leave the origin via restoreplace.Decide.
 func resumePlacement(ctx context.Context, in restoreplace.Input) (*restoreplace.Placement, error) {
 	if reason := restoreplace.CrossNodeBlockedReason(in); reason != "" {
-		if len(in.RequestedScope) > 0 && !originMatchesScope(in.OriginNodeID, in.OriginNodeIP, in.RequestedScope) {
+		if len(in.RequestedScope) > 0 && !restoreplace.OriginMatchesScope(in.OriginNodeID, in.OriginNodeIP, in.RequestedScope) {
 			originDesc := strings.TrimSpace(in.OriginNodeID)
 			if originDesc == "" {
 				originDesc = strings.TrimSpace(in.OriginNodeIP)
