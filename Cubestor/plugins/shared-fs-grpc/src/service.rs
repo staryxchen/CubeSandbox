@@ -838,4 +838,151 @@ mod tests {
         assert_eq!(again.errno, 0, "{}", again.message);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn external_flock_contention_and_concurrent_reopen_through_grpc_service() {
+        use std::time::Duration;
+
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        let dir = temp_dir("flock-contend");
+        let path = dir.join("vol");
+        std::fs::write(&path, b"grpc-flock!").unwrap();
+        let svc = FsService::open(&dir).unwrap();
+
+        let opened = SharedFs::open_volume(
+            &svc,
+            Request::new(OpenVolumeRequest {
+                name: "vol".to_string(),
+                writable: true,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(opened.errno, 0, "{}", opened.message);
+
+        let locked = SharedFs::lock_volume(
+            &svc,
+            Request::new(LockVolumeRequest {
+                volume: opened.volume,
+                nonblock: true,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(locked.errno, 0, "{}", locked.message);
+
+        // Simulate FUSE restart where the old open file description lost its lock and
+        // an external holder now owns `LOCK_EX`.
+        svc.volumes
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&opened.volume)
+            .unwrap()
+            .poison()
+            .unwrap();
+        let external = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        // SAFETY: `external` is a valid open descriptor owned by this test.
+        assert_eq!(
+            unsafe { libc::flock(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+
+        let (read_res, size_res) = tokio::time::timeout(TIMEOUT, async {
+            tokio::join!(
+                SharedFs::read_at(
+                    &svc,
+                    Request::new(ReadAtRequest {
+                        volume: opened.volume,
+                        offset: 0,
+                        length: 11,
+                    }),
+                ),
+                SharedFs::get_size(
+                    &svc,
+                    Request::new(GetSizeRequest {
+                        volume: opened.volume,
+                    }),
+                ),
+            )
+        })
+        .await
+        .expect("gRPC read_at/get_size blocked on external flock during reopen");
+
+        let read = read_res.unwrap().into_inner();
+        assert_eq!(
+            read.errno,
+            libc::EAGAIN,
+            "unexpected read: {}",
+            read.message
+        );
+        let size = size_res.unwrap().into_inner();
+        assert_eq!(size.errno, 0, "{}", size.message);
+        assert_eq!(size.size_bytes, 11);
+
+        // Once external lock is released, read_at reopens and restores LOCK_EX.
+        // SAFETY: `external` is a valid open descriptor owned by this test.
+        assert_eq!(
+            unsafe { libc::flock(external.as_raw_fd(), libc::LOCK_UN) },
+            0
+        );
+        let read = SharedFs::read_at(
+            &svc,
+            Request::new(ReadAtRequest {
+                volume: opened.volume,
+                offset: 0,
+                length: 11,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(read.errno, 0, "{}", read.message);
+        assert_eq!(read.data, b"grpc-flock!");
+
+        // Confirm exclusive lock was restored on the reopened descriptor.
+        // SAFETY: `external` is a valid open descriptor owned by this test.
+        assert_eq!(
+            unsafe { libc::flock(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::EAGAIN)
+        );
+
+        let unlocked = SharedFs::unlock_volume(
+            &svc,
+            Request::new(VolumeRequest {
+                volume: opened.volume,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(unlocked.errno, 0, "{}", unlocked.message);
+
+        // SAFETY: `external` is a valid open descriptor owned by this test.
+        assert_eq!(
+            unsafe { libc::flock(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let closed = SharedFs::close_volume(
+            &svc,
+            Request::new(VolumeRequest {
+                volume: opened.volume,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(closed.errno, 0, "{}", closed.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

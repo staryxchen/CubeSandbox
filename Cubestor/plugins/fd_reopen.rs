@@ -540,6 +540,12 @@ impl StableFd {
             Arc::clone(&slot.fd)
         };
 
+        if let Some(dir) = &self.dir {
+            if dir.current_mount_gen() != vol_mount_gen {
+                return Err(io::Error::from_raw_os_error(libc::ESTALE));
+            }
+        }
+
         #[cfg(test)]
         self.reopen_attempts.fetch_add(1, Ordering::Relaxed);
 
@@ -1238,6 +1244,197 @@ mod tests {
         // Unlocking `io` releases the lock on the reopened fd cleanly.
         io.unlock().unwrap();
         flock_raw(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopt_in_dir_concurrent_invalidation_wave_reopens_once() {
+        use std::sync::{mpsc, Barrier};
+
+        const WORKERS: usize = 8;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        let dir = temp_dir("adopt-dir-wave");
+        std::fs::write(dir.join("vol"), b"dir-wave!").unwrap();
+        let stable_dir = Arc::new(StableDir::open(dir.clone()).unwrap());
+        let flags = libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NOFOLLOW;
+        let (fd, gen) = stable_dir
+            .with_fd_verify_enoent(|dirfd| open_at(dirfd, "vol", flags, 0))
+            .unwrap();
+        let file = Arc::new(
+            StableFd::adopt_in_dir(fd, Arc::clone(&stable_dir), "vol".into(), flags, gen).unwrap(),
+        );
+
+        // Poison both the parent `StableDir` and the adopted `StableFd` to exercise
+        // `StableDir::refresh` + `open_at` under a concurrent invalidation wave.
+        stable_dir.poison().unwrap();
+        file.poison().unwrap();
+
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        let (tx, rx) = mpsc::channel();
+        let mut threads = Vec::with_capacity(WORKERS);
+        for _ in 0..WORKERS {
+            let file = Arc::clone(&file);
+            let barrier = Arc::clone(&barrier);
+            let tx = tx.clone();
+            threads.push(thread::spawn(move || {
+                let mut synced = false;
+                let mut buf = [0u8; 9];
+                let res = file.with_fd(|fd| {
+                    if !synced {
+                        synced = true;
+                        barrier.wait();
+                    }
+                    pread_full(fd, &mut buf, 0)
+                });
+                tx.send(res.map(|()| buf)).unwrap();
+            }));
+        }
+        drop(tx);
+
+        for _ in 0..WORKERS {
+            let buf = rx
+                .recv_timeout(TIMEOUT)
+                .expect("worker timed out in adopt_in_dir invalidation wave")
+                .expect("worker read failed after adopt_in_dir reopen");
+            assert_eq!(&buf, b"dir-wave!");
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(
+            file.reopen_attempts(),
+            1,
+            "adopt_in_dir invalidation wave must deduplicate to one reopen"
+        );
+        assert_eq!(stable_dir.current_mount_gen(), 1);
+
+        // Second wave triggers exactly one additional reopen.
+        file.poison().unwrap();
+        let mut buf = [0u8; 9];
+        file.with_fd(|fd| pread_full(fd, &mut buf, 0)).unwrap();
+        assert_eq!(&buf, b"dir-wave!");
+        assert_eq!(file.reopen_attempts(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopt_in_dir_remount_estale_and_unmounted_enotconn_under_contention() {
+        use std::sync::{mpsc, Barrier};
+
+        const WORKERS: usize = 8;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        let dir = temp_dir("adopt-dir-remount");
+        std::fs::write(dir.join("vol"), b"remount").unwrap();
+        let stable_dir = Arc::new(StableDir::open(dir.clone()).unwrap());
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NOFOLLOW;
+        let (fd, gen) = stable_dir
+            .with_fd_verify_enoent(|dirfd| open_at(dirfd, "vol", flags, 0))
+            .unwrap();
+        let file = Arc::new(
+            StableFd::adopt_in_dir(fd, Arc::clone(&stable_dir), "vol".into(), flags, gen).unwrap(),
+        );
+
+        // Phase 1: unmounted directory under concurrent stale reads returns ENOTCONN
+        // without sleeping or advancing mount_gen.
+        stable_dir.set_test_unmounted(true);
+        file.poison().unwrap();
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        let (tx, rx) = mpsc::channel();
+        let mut threads = Vec::with_capacity(WORKERS);
+        for _ in 0..WORKERS {
+            let file = Arc::clone(&file);
+            let barrier = Arc::clone(&barrier);
+            let tx = tx.clone();
+            threads.push(thread::spawn(move || {
+                let mut synced = false;
+                let mut buf = [0u8; 7];
+                let res = file.with_fd(|fd| {
+                    if !synced {
+                        synced = true;
+                        barrier.wait();
+                    }
+                    pread_full(fd, &mut buf, 0)
+                });
+                tx.send(res).unwrap();
+            }));
+        }
+        drop(tx);
+
+        for _ in 0..WORKERS {
+            let err = rx
+                .recv_timeout(TIMEOUT)
+                .expect("worker timed out on unmounted adopt_in_dir")
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(stable_dir.current_mount_gen(), 1);
+
+        // Phase 2: remounted directory under concurrent stale reads returns ESTALE to
+        // all workers and advances mount_gen exactly once (1 -> 2), deduplicating
+        // redundant dir refreshes across the wave.
+        let attempts_before_remount = file.reopen_attempts();
+        stable_dir.set_test_remount(999_101, 777_101);
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        let (tx, rx) = mpsc::channel();
+        let mut threads = Vec::with_capacity(WORKERS);
+        for _ in 0..WORKERS {
+            let file = Arc::clone(&file);
+            let barrier = Arc::clone(&barrier);
+            let tx = tx.clone();
+            threads.push(thread::spawn(move || {
+                let mut synced = false;
+                let mut buf = [0u8; 7];
+                let res = file.with_fd(|fd| {
+                    if !synced {
+                        synced = true;
+                        barrier.wait();
+                    }
+                    pread_full(fd, &mut buf, 0)
+                });
+                tx.send(res).unwrap();
+            }));
+        }
+        drop(tx);
+
+        for _ in 0..WORKERS {
+            let err = rx
+                .recv_timeout(TIMEOUT)
+                .expect("worker timed out on remounted adopt_in_dir")
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::ESTALE));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(stable_dir.current_mount_gen(), 2);
+        assert_eq!(
+            file.reopen_attempts(),
+            attempts_before_remount + 1,
+            "remount contention wave must detect mount_gen bump once and fail fast for queued callers"
+        );
+
+        // Subsequent calls on the stale handle fail fast with ESTALE before touching reopen.
+        let mut buf = [0u8; 7];
+        let err = file.with_fd(|fd| pread_full(fd, &mut buf, 0)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ESTALE));
+        assert_eq!(file.reopen_attempts(), attempts_before_remount + 1);
+
+        // Freshly opening on the refreshed StableDir succeeds at mount_gen == 2.
+        let (fd2, gen2) = stable_dir
+            .with_fd_verify_enoent(|dirfd| open_at(dirfd, "vol", flags, 0))
+            .unwrap();
+        assert_eq!(gen2, 2);
+        let file2 = StableFd::adopt_in_dir(fd2, Arc::clone(&stable_dir), "vol".into(), flags, gen2)
+            .unwrap();
+        file2.with_fd(|fd| pread_full(fd, &mut buf, 0)).unwrap();
+        assert_eq!(&buf, b"remount");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
