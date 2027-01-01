@@ -606,9 +606,11 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		}
 		if src != nil && src.Mode.IsFsOnly() {
 			// The package holds the rootfs only, so the template's recorded
-			// external mounts cannot be honoured. Drop them; the caller's own
-			// declarations are mounted on the guest by Cubelet.
+			// external mounts and source kernel pin cannot be honoured. Drop
+			// them; the caller's mounts and target host's active kernel apply.
 			stripSnapshotExternalMounts(templateReq)
+			delete(templateReq.Annotations, constants.CubeAnnotationComponentCubeKernelVersion)
+			delete(reqInOut.Annotations, constants.CubeAnnotationComponentCubeKernelVersion)
 		} else if err := reconcileSnapshotPluginVolumes(templateID, reqInOut, templateReq); err != nil {
 			return err
 		}
@@ -1002,6 +1004,11 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 		if home.NodeID == "" && home.NodeIP == "" {
 			return nil, fmt.Errorf("snapshot %s: origin node unknown and snapshot cannot restore cross-node", snapshotID)
 		}
+		if reqInOut != nil && len(reqInOut.DistributionScope) > 0 &&
+			!restoreplace.OriginMatchesScope(src.OriginNodeID, src.OriginNodeIP, reqInOut.DistributionScope) {
+			return nil, fmt.Errorf("%w: snapshot %s is pinned to origin node %s (backend=%s remote_status=%s) and cannot restore in requested distribution_scope %v",
+				restoreplace.ErrScopeUnsatisfiable, snapshotID, firstNonEmptyTrimmed(home.NodeID, home.NodeIP), src.Backend, src.RemoteStatus, reqInOut.DistributionScope)
+		}
 		return home, nil
 	}
 	requestedScope := []string(nil)
@@ -1094,6 +1101,11 @@ func bindSnapshotCreateReplicaWithPlacement(ctx context.Context, snapshotID stri
 	if resolved := templateResolveResultFromContext(ctx); resolved != nil {
 		resolved.ChosenReplica = replica
 		resolved.HasChosenReplica = true
+	}
+	if src.Mode.IsFsOnly() {
+		// Filesystem-only cold boot uses the target host's active kernel,
+		// not the origin snapshot's kernel pin.
+		replica.KernelVersion = ""
 	}
 	injectReplicaComponentVersionAnnotations(reqInOut.Annotations, replica)
 	return nil

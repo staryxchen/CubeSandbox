@@ -63,6 +63,7 @@ Because a single Linux `errno` can arise from distinct failure causes (for examp
 | `VOLUME_MAPPED` | `EBUSY` | Target volume is currently mapped to a block device; detach it first. |
 | `VOLUME_ALREADY_SYNCED` | `EALREADY` | Local overlay volume is already synced/published and the shared layer is `FULL`. |
 | `VOLUME_CORRUPT` | `EIO` | On-disk image header or block map is malformed or not a valid Cubestor image. |
+| `VOLUME_WRITE_ERROR_SEEN` | `EIO` | The operation was rejected because the volume has a recorded write or writeback failure. If the current I/O operation fails, it retains its own code, such as `NO_SPACE` or `IO_ERROR`. |
 | `METADATA_MISMATCH` | `EIO` | Overlay local and shared layers have incompatible metadata, layouts, or sync state (for example, local is marked synced while shared is not `FULL`). |
 | `DEVICE_NOT_ATTACHED` | `ENOENT` | `detach` found no attached device for the requested export. |
 | `DAEMON_UNAVAILABLE` | `ENOENT` / `ECONNREFUSED` / `ETIMEDOUT` | Failed to connect to or reach `cubestord` control/frontend endpoint. |
@@ -217,7 +218,7 @@ Existing chunk capacities and data offsets stay unchanged. When the new virtual 
 
 `cubestorcli sync --name NAME [--iops N] [--bandwidth RATE]`
 
-On `overlay`, publishes local modifications to the shared baseline. `sync` never promotes local cache overrides into the template. `--name` may be repeated. On `local`, rate-limit options are accepted as no-ops without copying.
+On `overlay`, publishes local modifications to the shared baseline. `sync` never promotes local cache overrides into the template. `--name` may be repeated. On `local`, rate-limit options are accepted as no-ops without copying. Both backends reject `sync` and cloning from a local volume marked [`write_error_seen`](#info). Retrying after freeing space does not clear the marker.
 
 `--iops` and `--bandwidth` override `[cli] sync-iops` and `sync-bandwidth` (`0` = unlimited). One coalesced range counts as one I/O.
 
@@ -278,11 +279,15 @@ On `overlay`, creates a local layer from the shared baseline header without copy
 
 ### info
 
-`cubestorcli info --name NAME [--size]`
+`cubestorcli info --name NAME [--dir DIR] [--size]`
+
+**Check a volume for write errors** with `cubestorcli info --name NAME`. Look for `write_error_seen` in `local_flags`, for example `local_flags delta write_error_seen`. Older CLIs display the same bit as `write_error`. On overlay inspect `layer local`, not `layer shared`. On local there is just one image. Use `cubestorcli info --dir /path/to/local --name NAME` to inspect only the local copy. `--size` omits flags.
+
+`info` reads the file, not the daemon's in-memory state. If the daemon logs `setting WRITE_ERROR_SEEN`, also check for `cannot persist WRITE_ERROR_SEEN`. If writing the marker failed, the daemon still rejects managed light flushes for that open volume, but `info` may not show the marker. Its absence does not prove a snapshot is valid. See [protection limits and recovery](../design/constraints.md#emergency).
 
 Full `info` shows the template (`global_cache_policy`, `global_cache_writebehind_threshold`) and the local copy's raw settings (`local_cache_policy`, `local_cache_writebehind_threshold`). Policies appear by name and thresholds in decimal bytes (`1M` appears as `1048576`). `info` does not resolve `inherit` or `0` to daemon defaults.
 
-Prints header fields and map counts. On `overlay`, prints both local and shared; `--dir` inspects only that single directory. `--size` prints only a single virtual-size line (preferring local on overlay, falling back to shared). Full `info` scans every chunk map — use `--size` on multi-TiB volumes.
+Full `info` scans every chunk map; avoid polling large volumes frequently. For capacity alone, `--size` prints a single virtual-size line (preferring local on overlay, falling back to shared).
 
 ### diff
 
@@ -336,9 +341,11 @@ NBD options:
 | `--device` | kernel-chosen free `/dev/nbdN` | Explicit NBD device |
 | `--timeout` | kernel default | Kernel timeout in seconds |
 | `--blocksize` | volume block size | Kernel logical block size |
-| `--readonly` | writable | Attach read-only |
+| `--readonly` | writable | Request read-only access for this NBD attachment via `NBD_FLAG_READ_ONLY`. Omitting it does not override a read-only export. |
 | `--reclaimable` | false | Mark the attached overlay volume `READONLY \| RECLAIMABLE` via the daemon control socket while the daemon holds the file lock (requires `--readonly`) |
 | `--io-queues` | configured `io-queues` (default 4) | Number of NBD connections per device (`1..=128`, capped at runtime to `min(online CPUs, threads)`); `--nr-io-queues` is an alias |
+
+Older clients may have left a separate block-device read-only flag on a reused `/dev/nbdN`. Upgrading the CLI does not clear that flag. If a writable attachment still rejects writes, check `blockdev --getro /dev/nbdN` and confirm the device policy before changing it.
 
 NVMe options:
 
@@ -391,7 +398,11 @@ Takes no arguments. Lists `/dev/nbdN` devices bound to this daemon, attached Cub
 
 `cubestorcli flush --device PATH [--light]`
 
-Flushes a block device under `/dev` (NBD, ublk, or NVMe). With `--device`, `--light` writes dirty pages back with `sync_file_range` instead of `fsync`, avoiding a backend cache flush.
+Flushes a block device under `/dev` (NBD, ublk, or NVMe). Quiesce writers before taking a snapshot. `--light` waits for device page writeback using `sync_file_range`. For a recognized Cubestor attachment it then asks the owning daemon to check `WRITE_ERROR_SEEN` via `CHECK_WRITE` on its Unix control socket. A changed binding, failed check or write error fails the command.
+
+Upgrade the daemon before the CLI. Both must support `VOLUME_WRITE_ERROR_SEEN` to distinguish the marker from a current I/O failure. With mixed versions the marker may produce only `IO_ERROR`, and a CLI that expects the old success reply may return `EPROTO` in Emergency.
+
+Normally the CLI checks once and success does not guarantee durability: delayed backend errors can still surface later. If Emergency is active at the first check, the CLI calls `fsync` once on the original block device descriptor to flush through the data plane. On success it verifies the binding again and rechecks `WRITE_ERROR_SEEN` with the same daemon. Remaining in Emergency does not trigger another flush. Unmanaged devices get device writeback only. `detach --light` is unchanged.
 
 Without `--device`, socket flush (`--listen` + `--name`) is only available with the NBD frontend (`NBD_CMD_FLUSH`).
 
@@ -401,7 +412,13 @@ Without `--device`, socket flush (`--listen` + `--name`) is only available with 
 
 Reads image files directly and writes `DEST` without connecting to NBD/NVMe/ublk or reading `/dev`.
 
-On `overlay`, reads follow the local map first, then the shared baseline, and the immutable local parent when follow is enabled and the block is unchanged.
+On `overlay`, reads follow the local map first, then the shared baseline, and the immutable local parent when follow is enabled and the block is unchanged. If the parent is already marked `WRITE_ERROR_SEEN` when opened, both formats use the child's own copy instead.
+
+Before copying, `--format cubestor` checks local device mappings and returns `EBUSY` (`VOLUME_MAPPED`) if it finds a writable NBD, NVMe/TCP or ublk device for the volume. Detach all writable devices first. Read-only devices may stay attached. This check does not prevent new attachments; keep writers stopped throughout the export.
+
+For `--format cubestor`, the CLI checks `local_flags` before loading each source map and again before writing the destination header. A persisted [`WRITE_ERROR_SEEN`](#info) on the local or shared layer returns `EIO` (`VOLUME_WRITE_ERROR_SEEN`). The same applies if the selected parent acquires the marker during export, since some data may already have been read from it. File checks cannot detect errors recorded only in daemon memory.
+
+The default `raw` format remains available for recovery. Raw files carry no volume flags and a successful export does not establish data integrity.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -420,6 +437,12 @@ For the `local` backend, use `local export` (or `export` when configured as `loc
 `cubestorcli stats {--unix PATH | --listen ADDR:PORT}`
 
 Queries the control channel (`control-socket`), not the data-plane listener. Uses the configured `control-socket` or the frontend default `/run/cubestor/control/<ip>-<port>.ctl` when omitted. I/O counters are zero when `metrics` is disabled, while accept-queue rejection counters (`control_rejected`, `ublk_control_rejected`, `handshake_rejected`, `nvme_handshake_rejected`) still increment.
+
+`cubestorcli stats --source backend` (without `--export`) reports backend space pressure, not an individual volume's write error. Use [`info`](#info) for that.
+
+- `local_space_emergency_active`: `1` while in Emergency. `local_space_emergency_threshold_bytes` is the effective threshold; `0` disables monitoring.
+- `local_total_bytes` and `local_available_bytes`: capacity and available space from the last successful sample. A failed probe leaves the previous values visible. Both fields are omitted when monitoring is disabled.
+- `local_prealloc_paused` and `local_cache_fill_paused`: `1` means preallocation or new cache fills, respectively, are paused. The latter matters for overlay and may stay `1` after Emergency ends because of level-2 reclaim.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

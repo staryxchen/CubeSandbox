@@ -141,7 +141,11 @@ running sandbox (`network_dynamic_update`, CubeSandbox only):
 - **the updated policy surviving pause/resume**, since pause packages the sandbox
   from Cubelet's own store rather than from the network runtime state file;
 - converging under repeated updates, guarding the incremental map diff against
-  leaked or double-freed entries.
+  leaked or double-freed entries;
+- **an egress update leaving a private sandbox private**, including a fork of
+  that sandbox: inbound access is create-only, so sending
+  `allow_public_traffic=True` on the update must not drop the traffic token
+  requirement (`network_public_access` + `fork`).
 
 The established-connection cases use the guest-side holder in
 `framework/network_probe.py`, which keeps poking the peer on purpose: a revoked
@@ -309,9 +313,22 @@ cross-sandbox sharing. `test_snapshot_clone_rollback.py` additionally verifies:
   the writable raw host mount and preserving the read-only mount.
 
 These cases require both the CubeSandbox-only `host_mount` and
-`rollback_clone` capabilities. They mount the configured allowed-prefix root
-read-write and a provisioned child read-only, then isolate payloads in
-UUID-named directories so parallel runs do not collide.
+`rollback_clone` capabilities, and skip unless CubeMaster enables
+`extra_conf.enable_host_mount` (empty-list and disabled-switch checks still run
+when off). They mount the configured allowed-prefix root read-write and a
+provisioned child read-only, then isolate payloads in UUID-named directories so
+parallel runs do not collide.
+
+`test_boundary.py` also covers symlink escapes. A symlink planted under the
+allowed prefix (or a nested prefix directory replaced by a symlink) must be
+rejected by Cubelet with a "without symlinks" error instead of exposing the
+link target. The overlapping-prefix cases require
+`SDK_E2E_HOST_MOUNT_NESTED_PREFIX` to name a prefix nested below
+`SDK_E2E_HOST_MOUNT_PREFIX`; they skip when it is unset. They also assert that
+Cubelet anchors the error at the broadest matching prefix. In
+`cases/lifecycle/test_cold_start_mounts.py`, `test_restart_rejects_symlinked_host_mount_source`
+replaces the host source with a symlink while the sandbox runs and asserts the
+cold restart fails instead of re-binding the link target.
 
 ## 3. Coverage Boundaries
 
