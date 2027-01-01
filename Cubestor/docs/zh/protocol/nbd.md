@@ -22,7 +22,10 @@ NBD 前端使用 Fixed Newstyle，默认监听 `127.0.0.1:10809`。
 | 单个选项载荷长度 | 最大 16 KiB |
 | 选项里的字符串 | 最长 4096 字节 |
 | 单次请求载荷 | 最大 64 MiB |
-| 传输阶段超时 | 进入传输后清掉握手超时 |
+| 传输阶段超时 | 进入传输后清掉握手套接字超时，空闲连接无空闲超时；进行中的半包帧（半截请求头或部分写载荷）以及未刷出的发送队列适用 30 秒传输停滞超时（`DEFAULT_STALL_TIMEOUT`，通过 `TimerWheel` 强制执行） |
+| 单连接发送队列上限 | 64 MiB + 64 KiB（`DEFAULT_MAX_SEND_QUEUE_BYTES = MAX_REQUEST_SIZE + 64 KiB`），每连接有界 FIFO `EPOLLOUT` 队列 |
+
+握手完成后，服务端会清掉握手套接字超时并将连接切换为 `O_NONBLOCK`，在传输阶段使用增量请求读取器和每连接有界 FIFO `EPOLLOUT` 发送队列（上限为 `DEFAULT_MAX_SEND_QUEUE_BYTES = MAX_REQUEST_SIZE + 64 KiB`）。空闲的传输连接不会触发超时；但若半包帧或未刷出的发送队列超过 30 秒传输停滞超时，或发送队列溢出上限，服务端会干净地关闭该连接。
 
 ## 支持的选项
 
