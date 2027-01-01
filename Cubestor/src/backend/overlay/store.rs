@@ -1933,29 +1933,33 @@ impl Image {
             .min(base + bitmap_bytes(self.nentries) as usize);
         if byte_start < byte_end {
             if !self.block_remap && self.has_shared() {
-                if let Some(sb) = shared_bytes {
-                    let len = byte_end - byte_start;
-                    let mut merged_buf = vec![0u8; len];
-                    let mut changed = false;
-                    for (i, dst) in merged_buf.iter_mut().enumerate() {
-                        let base_val =
-                            self.alloc[byte_start + i] | local_bytes.get(i).copied().unwrap_or(0);
-                        let merged = base_val | sb.get(i).copied().unwrap_or(0);
-                        changed |= merged != base_val;
-                        *dst = merged;
-                    }
-                    if changed {
-                        let off = chunk_alloc_bitmap_begin(
-                            self.chunk_meta_at(chunk),
-                            self.chunk_blocks,
-                            self.block_size,
-                        ) + (byte_start - base) as u64;
-                        self.mirror_bytes(off, &merged_buf)?;
-                        self.alloc_dirty[page / 8] |= 1u8 << (page % 8);
-                        self.any_alloc_dirty = true;
-                    }
-                    self.alloc[byte_start..byte_end].copy_from_slice(&merged_buf);
+                let sb = shared_bytes.ok_or_else(|| {
+                    Error::einval(format!(
+                        "{}: missing shared allocation bitmap bytes for chunk {} page {}",
+                        self.name, chunk, local_page
+                    ))
+                })?;
+                let len = byte_end - byte_start;
+                let mut merged_buf = vec![0u8; len];
+                let mut changed = false;
+                for (i, dst) in merged_buf.iter_mut().enumerate() {
+                    let base_val =
+                        self.alloc[byte_start + i] | local_bytes.get(i).copied().unwrap_or(0);
+                    let merged = base_val | sb.get(i).copied().unwrap_or(0);
+                    changed |= merged != base_val;
+                    *dst = merged;
                 }
+                if changed {
+                    let off = chunk_alloc_bitmap_begin(
+                        self.chunk_meta_at(chunk),
+                        self.chunk_blocks,
+                        self.block_size,
+                    ) + (byte_start - base) as u64;
+                    self.mirror_bytes(off, &merged_buf)?;
+                    self.alloc_dirty[page / 8] |= 1u8 << (page % 8);
+                    self.any_alloc_dirty = true;
+                }
+                self.alloc[byte_start..byte_end].copy_from_slice(&merged_buf);
             } else {
                 for (dst, &src) in self.alloc[byte_start..byte_end]
                     .iter_mut()
@@ -10822,6 +10826,22 @@ mod tests {
                     assert_eq!(buf, [expected; BS]);
                 }
             }
+        }
+
+        #[test]
+        fn apply_loaded_alloc_page_requires_shared_bytes_for_non_remap_shared() {
+            let tmp = TempDir::new("missing-shared-alloc-bytes");
+            let s = session(&tmp, false);
+            let mut img = write_unpoison(&s.img.inner);
+            assert!(!img.block_remap && img.has_shared());
+            assert!(!page_bit_test(&img.alloc_resident, 0));
+            let alloc_before = img.alloc.clone();
+            let err = img
+                .apply_loaded_alloc_page_no_advance(0, 0, &[0xFF; BS], None)
+                .unwrap_err();
+            assert_eq!(err.errno, libc::EINVAL);
+            assert!(!page_bit_test(&img.alloc_resident, 0));
+            assert_eq!(img.alloc, alloc_before);
         }
     }
 
