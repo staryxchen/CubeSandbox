@@ -193,10 +193,15 @@ type ExtraConf struct {
 	FsQosMap   map[string]string `yaml:"fs_qos_map"`
 	NetQosList string            `yaml:"net_qos_list"`
 
+	// EnableHostMount controls host directory mounts (defaults to false when unset or null).
+	EnableHostMount bool `yaml:"enable_host_mount"`
+
 	// AllowedHostMountPrefixes restricts which host directories can be
 	// bind-mounted into sandboxes. Each entry must be an absolute path
 	// (trailing "/" is optional and will be appended automatically).
 	// A hostPath is allowed if it is under at least one prefix.
+	// Each prefix and its ancestors must be operator controlled; Cubelet
+	// rejects symlinks below the prefix but trusts the prefix path itself.
 	// Default (when empty): ["/data/shared/"].
 	AllowedHostMountPrefixes []string `yaml:"allowed_host_mount_prefixes"`
 }
@@ -1551,6 +1556,13 @@ func (c *Config) TemplateCenterAddr() string {
 		return strings.TrimRight(strings.TrimSpace(c.Common.TemplateCenterAddrValue), "/")
 	}
 	return ""
+}
+
+// HostMountEnabled reports whether host-mount requests are allowed.
+// Unset or null keys default to false.
+func HostMountEnabled() bool {
+	c := cfg
+	return c != nil && c.ExtraConf != nil && c.ExtraConf.EnableHostMount
 }
 
 var defaultAllowedHostMountPrefixes = []string{"/data/shared/"}
