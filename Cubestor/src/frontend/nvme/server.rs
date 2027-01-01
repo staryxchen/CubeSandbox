@@ -24,6 +24,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use super::controller::Target;
 use super::pool::{HandshakeError, PoolShared, WorkerPool};
@@ -203,6 +204,7 @@ fn accept_loop(
     stop: Arc<AtomicBool>,
 ) {
     let mut accept_errors = 0u64;
+    let mut last_stats_refresh = Instant::now();
     let mut pfds = [
         libc::pollfd {
             fd: listener.as_raw_fd(),
@@ -218,13 +220,22 @@ fn accept_loop(
     while !stop.load(Ordering::Acquire) {
         pfds[0].revents = 0;
         pfds[1].revents = 0;
+        let timeout_ms = observe::poll_stats_timeout_ms(&mut last_stats_refresh);
         // SAFETY: `pfds` contains 2 valid `pollfd` structs.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
                 continue;
             }
             break;
+        }
+        if rc == 0 {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            observe::refresh_stats();
+            last_stats_refresh = Instant::now();
+            continue;
         }
         if pfds[1].revents != 0 || stop.load(Ordering::Acquire) {
             break;
@@ -280,7 +291,7 @@ mod tests {
     use crate::core::Session;
     use std::io::Write;
     use std::net::TcpStream;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     struct DummyBackend;
 
@@ -377,5 +388,94 @@ mod tests {
         .unwrap();
         server.shutdown();
         assert!(saw_begin.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn nvme_accept_loop_refreshes_stats_file_idle_and_under_load() {
+        const CHILD: &str = "CUBESTOR_TEST_NVME_STATS_CHILD";
+        const TEST_NAME: &str =
+            "frontend::nvme::server::tests::nvme_accept_loop_refreshes_stats_file_idle_and_under_load";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // Unconfigured stats_file must keep poll timeout at -1 (0 Hz idle wakeups).
+        assert_eq!(observe::stats_poll_timeout_ms(), -1);
+
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-nvme-stats-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stats_path = dir.join("nvme.stats.txt");
+
+        observe::set_stats_poll_timeout_ms_for_test(50);
+        observe::set_stats_path(stats_path.clone());
+        assert_eq!(observe::stats_poll_timeout_ms(), 50);
+
+        let server = NvmeServer::start(
+            NvmeConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                threads: Some(1),
+                conn_batch: 4,
+                readonly: false,
+                io_queues: 1,
+                max_io_size: None,
+            },
+            Arc::new(DummyBackend),
+        )
+        .unwrap();
+        let addr = server.bound_addr();
+
+        // 1. Idle periodic refresh writes Prometheus snapshot.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let content = loop {
+            if let Ok(text) = std::fs::read_to_string(&stats_path) {
+                if text.contains("cubestor_backend_ops_total") {
+                    break text;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for idle nvme stats-file refresh"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(content.contains("cubestor_backend_ops_total"), "{content}");
+
+        // 2. Continuous connections faster than the poll interval must not starve refresh.
+        std::fs::remove_file(&stats_path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let _ = TcpStream::connect(addr);
+            if let Ok(text) = std::fs::read_to_string(&stats_path) {
+                if text.contains("cubestor_backend_ops_total") {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for nvme stats-file refresh under continuous connections"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
