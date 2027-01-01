@@ -35,7 +35,7 @@ Omitting `type` selects `nvme` with listen `127.0.0.1:4420`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `type` | `nvme` | `nvme`, `nbd`, or `ublk` |
-| `listen` | `127.0.0.1:4420` for NVMe; `127.0.0.1:10809` for NBD; `127.0.0.1:10810` for ublk | Loopback TCP listener (data plane for NBD/NVMe; control endpoint for ublk) |
+| `listen` | `127.0.0.1:4420` for NVMe; `127.0.0.1:10809` for NBD; `127.0.0.1:10810` for ublk | Loopback TCP listener (non-loopback addresses are rejected): data plane for NBD/NVMe; read-only control endpoint for ublk (`LIST`/`LOOKUP`/`LOOKUP_DEV`, e.g. `cubestorcli devices`; mutating `ATTACH`/`DETACH` over loopback TCP are rejected with `EACCES`). Mutating ublk commands (`attach`/`detach`) route by default over the daemon's mode-`0600` Unix control socket (`<control-dir>/ublk-<ip>-<port>.sock`, or `ublk_unix_socket` under `cubestord --run`), authenticated via `SO_PEERCRED` (`peer_uid == daemon_euid || peer_uid == 0`). |
 | `io-queues` | 4 | Default per-volume I/O queues (NVMe/ublk) or connections (NBD), static range `1..=128`; overridable via `cubestorcli attach --io-queues` and capped at runtime to `min(online CPUs, threads)` |
 | `queue-depth` | 16 for ublk | Default queue depth per hardware queue (`1..=1024`); ublk only |
 | `max-io-size` | protocol default (`128K` NVMe, `512K` ublk, `64M` NBD) | Optional maximum single I/O transfer size shared across all frontends (CLI flag: `--max-io-size`, power of two in `64K..=1M`, e.g. `256K`, `512K`, `1M`). Sets NVMe `MDTS`/`MAXH2CDATA`, ublk `max_io_buf_bytes`/`max_sectors`, and NBD `NBD_INFO_BLOCK_SIZE` max block size |
