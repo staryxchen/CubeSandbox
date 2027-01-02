@@ -592,6 +592,24 @@ type ListCubeSandboxReq struct {
 	Filter       *CubeSandboxFilter `json:"filter,omitempty"`
 	InstanceType string             `json:"instance_type,omitempty"`
 
+	// ClusterScan requests a single cluster-level aggregated scan using bounded
+	// concurrent node windows, a single pausesnap.List lookup, and post-filter
+	// batch enrichment instead of a single node-window page.
+	ClusterScan bool `json:"cluster_scan,omitempty"`
+	// MaxNodes caps the number of healthy nodes a ClusterScan is willing to walk.
+	// When exceeded, the response sets NodesExceeded=true without fanning out.
+	MaxNodes int `json:"max_nodes,omitempty"`
+	// StateFilter optionally narrows results to canonical states
+	// ("running", "paused", "pausing", "unknown") before enrichment.
+	StateFilter []string `json:"state_filter,omitempty"`
+	// SnapshotID identifies a short-lived server-side pagination snapshot.
+	SnapshotID string `json:"snapshot_id,omitempty"`
+	// AfterID is the keyed cursor (last seen sandbox_id) for server-side slicing.
+	AfterID string `json:"after_id,omitempty"`
+	// PageLimit requests server-side sandbox pagination of at most PageLimit items
+	// after AfterID, backed by a short-TTL snapshot cache.
+	PageLimit int `json:"page_limit,omitempty"`
+
 	// SkipPauseBindings leaves out Master pause-binding rows synthesized on
 	// top of the Cubelet scan (used by the node deletion live inventory check).
 	SkipPauseBindings bool `json:"-"`
@@ -604,6 +622,18 @@ type ListCubeSandboxRes struct {
 	Size      int                 `json:"size,omitempty"`
 	Total     int                 `json:"total,omitempty"`
 	Data      []*SandboxBriefData `json:"data,omitempty"`
+
+	// SnapshotID is the server-side pagination snapshot identifier for subsequent pages.
+	SnapshotID string `json:"snapshot_id,omitempty"`
+	// HasMore reports whether more matching sandboxes exist after this page.
+	HasMore *bool `json:"has_more,omitempty"`
+	// ScanComplete indicates CubeMaster completed the full cluster scan (or served
+	// from a complete snapshot), so the caller does not need to walk further node windows.
+	ScanComplete bool `json:"scan_complete,omitempty"`
+	// NodesExceeded indicates the cluster node count exceeded req.MaxNodes.
+	NodesExceeded bool `json:"nodes_exceeded,omitempty"`
+	// SnapshotHit reports whether the response was served from the pagination snapshot cache.
+	SnapshotHit bool `json:"snapshot_hit,omitempty"`
 }
 
 // SandboxBriefData is the list view of one sandbox. CreateAt and PauseAt are

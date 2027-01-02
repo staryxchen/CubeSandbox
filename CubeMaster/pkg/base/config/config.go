@@ -152,6 +152,22 @@ type CommonConf struct {
 
 	// MaxProcs optionally lowers GOMAXPROCS; 0 keeps the runtime default.
 	MaxProcs int `yaml:"max_procs"`
+
+	// SandboxListWindowConcurrency bounds the number of node windows scanned in
+	// parallel during a cluster-level sandbox list. Default 6, clamped to [1, 16].
+	SandboxListWindowConcurrency int `yaml:"sandbox_list_window_concurrency"`
+	// SandboxListNodeConcurrency bounds the total concurrent Cubelet List RPCs
+	// across all windows in a single cluster-level sandbox list. Default 128, clamped to [1, 512].
+	SandboxListNodeConcurrency int `yaml:"sandbox_list_node_concurrency"`
+	// SandboxListSnapshotTTL bounds how long a pagination snapshot stays valid.
+	// Default 45s.
+	SandboxListSnapshotTTL time.Duration `yaml:"sandbox_list_snapshot_ttl"`
+	// SandboxListSnapshotMaxEntries caps the number of in-memory pagination
+	// snapshots retained simultaneously. Default 256.
+	SandboxListSnapshotMaxEntries int `yaml:"sandbox_list_snapshot_max_entries"`
+	// SandboxListSnapshotMaxBytes caps total estimated memory held by in-memory
+	// pagination snapshots. Default 64 MiB.
+	SandboxListSnapshotMaxBytes int64 `yaml:"sandbox_list_snapshot_max_bytes"`
 }
 
 type AuthConf struct {

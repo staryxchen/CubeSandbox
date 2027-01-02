@@ -72,6 +72,11 @@ func listSandbox(ctx context.Context, req *types.ListCubeSandboxReq, failOnCubel
 		rsp.Data = []*types.SandboxBriefData{}
 	}
 
+	if req.ClusterScan {
+		listSandboxCluster(ctx, req, rsp, failOnCubeletError)
+		return
+	}
+
 	var nodeList []*node.Node
 	if req.HostID != "" {
 		tmpNode, ok := localcache.GetNode(req.HostID)
