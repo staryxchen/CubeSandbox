@@ -162,20 +162,34 @@ impl QueueDrainSignal {
         }
     }
 
-    fn wait(&self, timeout: Duration) -> bool {
+    fn wait(&self, timeout: Duration, stop: Option<&AtomicBool>) -> bool {
+        const STOP_SLICE: Duration = Duration::from_millis(50);
         let deadline = Instant::now() + timeout;
         let mut guard = lock_unpoison(&self.done_mu);
         while self.active_queues.load(Ordering::Acquire) > 0 {
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return false;
+            }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
+            let wait_dur = if stop.is_some() {
+                rem.min(STOP_SLICE)
+            } else {
+                rem
+            };
             let (g, _) = self
                 .done_cv
-                .wait_timeout(guard, rem)
+                .wait_timeout(guard, wait_dur)
                 .unwrap_or_else(|e| e.into_inner());
             guard = g;
         }
         true
+    }
+
+    fn notify_all(&self) {
+        let _g = lock_unpoison(&self.done_mu);
+        self.done_cv.notify_all();
     }
 }
 
@@ -223,8 +237,14 @@ impl UblkDeviceRuntime {
 
     /// Block until every worker serving this device has unmapped its descriptor
     /// ring, dropped its `Arc<UblkDeviceRuntime>` reference, and retired its slot.
-    pub fn wait_queues_drained(&self, timeout: Duration) -> bool {
-        self.drain.wait(timeout)
+    /// When `stop` is `Some`, aborts promptly once it becomes `true`.
+    pub fn wait_queues_drained(&self, timeout: Duration, stop: Option<&AtomicBool>) -> bool {
+        self.drain.wait(timeout, stop)
+    }
+
+    /// Wake any threads waiting in `wait_queues_drained`.
+    pub(crate) fn notify_drain_waiters(&self) {
+        self.drain.notify_all();
     }
 }
 
@@ -1528,11 +1548,41 @@ mod unit_tests {
             drain.queue_exited();
         });
 
-        assert!(signal.wait(Duration::from_secs(2)));
+        assert!(signal.wait(Duration::from_secs(2), None));
         assert!(
             resource_dropped.load(Ordering::Acquire),
             "wait_drained returned before worker-held resources were dropped"
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn drain_signal_wait_aborts_promptly_on_stop() {
+        use std::sync::Barrier;
+
+        let signal = Arc::new(QueueDrainSignal::new(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Barrier::new(2));
+
+        let wait_signal = Arc::clone(&signal);
+        let wait_stop = Arc::clone(&stop);
+        let wait_entered = Arc::clone(&entered);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+
+        let waiter = thread::spawn(move || {
+            wait_entered.wait();
+            let drained = wait_signal.wait(Duration::from_secs(30), Some(&wait_stop));
+            let _ = done_tx.send(drained);
+        });
+
+        entered.wait();
+        stop.store(true, Ordering::Release);
+        signal.notify_all();
+
+        let drained = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wait must abort promptly when stop is set");
+        assert!(!drained);
+        waiter.join().unwrap();
     }
 }
