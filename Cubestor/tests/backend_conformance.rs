@@ -28,7 +28,7 @@ use std::sync::Arc;
 use cubestor::backend::local::{self, LocalBackend};
 use cubestor::backend::overlay::format::{CubestorInfo, CUBESTOR_HEADER_SIZE};
 use cubestor::backend::overlay::{LocalCacheOptions, LocalCachePolicy, OverlayBackend};
-use cubestor::core::{Backend, Extent, IoFlags};
+use cubestor::core::{Backend, Extent, IoFlags, MAX_EXTENTS_PER_CALL};
 use cubestor::io_util::{fsync_fd, lock_file_try, open_path, pwrite_full, read_header};
 
 static SEQ: AtomicU32 = AtomicU32::new(1);
@@ -162,13 +162,31 @@ fn run_conformance_suite(
         "[{label}] zeroed pages must read zero"
     );
 
-    // 5. Extents enumeration covers requested length completely
+    // 5. Extents enumeration covers requested length completely when looping over
+    // contiguous prefixes returned by Session::extents
     let mut exts: Vec<Extent> = Vec::new();
-    s1.extents(0, expect_size as u32, IoFlags::default(), &mut exts)
-        .expect("extents full");
-    let sum_len: u64 = exts.iter().map(|e| e.length as u64).sum();
+    let mut cur = 0u64;
+    while cur < expect_size {
+        let rem = (expect_size - cur).min(u32::MAX as u64) as u32;
+        s1.extents(cur, rem, IoFlags::default(), &mut exts)
+            .expect("extents prefix");
+        assert!(
+            !exts.is_empty(),
+            "[{label}] extents must return at least one descriptor for non-empty range"
+        );
+        assert!(
+            exts.len() <= MAX_EXTENTS_PER_CALL,
+            "[{label}] extents descriptor count must not exceed MAX_EXTENTS_PER_CALL"
+        );
+        let step: u64 = exts.iter().map(|e| e.length as u64).sum();
+        assert!(
+            step > 0 && step <= rem as u64,
+            "[{label}] extents prefix length {step} out of range (rem={rem})"
+        );
+        cur += step;
+    }
     assert_eq!(
-        sum_len, expect_size,
+        cur, expect_size,
         "[{label}] extents sum must equal requested range"
     );
 

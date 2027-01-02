@@ -22,7 +22,7 @@ Limits:
 | Option payload length | max 16 KiB |
 | Option string length | max 4096 bytes |
 | Max request payload | 64 MiB |
-| `NBD_CMD_BLOCK_STATUS` scan window | max 64 MiB (or `max_io_size` when configured smaller) |
+| `NBD_CMD_BLOCK_STATUS` scan window | max 64 MiB |
 | `NBD_CMD_BLOCK_STATUS` descriptors per reply | max 4096 |
 | Transmission-phase timeout | cleared once transmission begins |
 

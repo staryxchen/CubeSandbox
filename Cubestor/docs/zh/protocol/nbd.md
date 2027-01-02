@@ -22,7 +22,7 @@ NBD 前端使用 Fixed Newstyle，默认监听 `127.0.0.1:10809`。
 | 单个选项载荷长度 | 最大 16 KiB |
 | 选项里的字符串 | 最长 4096 字节 |
 | 单次请求载荷 | 最大 64 MiB |
-| `NBD_CMD_BLOCK_STATUS` 单次扫描窗口 | 最大 64 MiB（若配置了更小的 `max_io_size`，按其进一步截断） |
+| `NBD_CMD_BLOCK_STATUS` 单次扫描窗口 | 最大 64 MiB |
 | `NBD_CMD_BLOCK_STATUS` 单次返回描述符数 | 最多 4096 个 |
 | 传输阶段超时 | 进入传输后清掉握手超时 |
 

@@ -41,6 +41,10 @@ impl IoFlags {
     }
 }
 
+/// Maximum number of extent descriptors returned by a single [`Session::extents`]
+/// call (32 KiB at 8 bytes per [`Extent`]).
+pub const MAX_EXTENTS_PER_CALL: usize = 4096;
+
 /// One contiguous block-status run. `flags` uses the NBD base:allocation bits.
 #[derive(Copy, Clone, Debug)]
 pub struct Extent {
@@ -113,6 +117,16 @@ pub trait Session: Send + Sync + 'static {
     /// Copy dirty metadata into the local file page cache. Does not `fdatasync`.
     fn flush_cache(&self) -> Result<()>;
     fn write_zeroes(&self, offset: u64, len: u32, flags: IoFlags) -> Result<()>;
+    /// Clears and populates `out` with a non-empty contiguous prefix of extent
+    /// descriptors starting at `offset` (for `len > 0`).
+    ///
+    /// When [`IoFlags::REQ_ONE`] is set, returns a single descriptor covering
+    /// `offset`. When [`IoFlags::REQ_ONE`] is unset, implementations may return
+    /// a contiguous prefix shorter than `len` (for example, capped at
+    /// [`MAX_EXTENTS_PER_CALL`] descriptors) while guaranteeing at least one
+    /// non-zero-length descriptor covering `offset`; callers enumerating a full
+    /// range must advance `offset` by the returned lengths and loop until `len`
+    /// bytes are covered.
     fn extents(&self, offset: u64, len: u32, flags: IoFlags, out: &mut Vec<Extent>) -> Result<()>;
 }
 

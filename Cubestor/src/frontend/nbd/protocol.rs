@@ -1174,12 +1174,7 @@ pub fn finish_request<W: Write>(
                 NBD_CMD_WRITE_ZEROES => state.session.write_zeroes(req.offset, req.count, flags),
                 NBD_CMD_BLOCK_STATUS => {
                     extents_buf.clear();
-                    let mut effective_count = req.count.min(MAX_BLOCK_STATUS_LEN);
-                    if let Some(limit) = state.max_io_size {
-                        if limit > 0 {
-                            effective_count = effective_count.min(limit);
-                        }
-                    }
+                    let effective_count = req.count.min(MAX_BLOCK_STATUS_LEN);
                     state
                         .session
                         .extents(req.offset, effective_count, flags, extents_buf)
@@ -1836,7 +1831,7 @@ mod tests {
     }
 
     #[test]
-    fn block_status_truncates_scan_window_to_max_len_and_max_io_size() {
+    fn block_status_truncates_scan_window_to_max_len_ignoring_max_io_size() {
         let size = 5u64 * 1024 * 1024 * 1024;
         let session = Arc::new(RecordingExtentsSession::new(size));
         let state = TransmissionState::new(NegotiatedExport {
@@ -1878,7 +1873,8 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].length, MAX_BLOCK_STATUS_LEN);
 
-        // Configured max_io_size further clamps the scan window.
+        // Configured max_io_size governs payload-bearing data transfers and must
+        // not shrink the BLOCK_STATUS scan window.
         let clamped_state = TransmissionState::new(NegotiatedExport {
             name: "big".into(),
             session: session.clone(),
@@ -1886,7 +1882,7 @@ mod tests {
             eflags: NBD_FLAG_HAS_FLAGS,
             structured_replies: true,
             meta_context_base_allocation: true,
-            max_io_size: Some(256 * 1024),
+            max_io_size: Some(64 * 1024),
         });
         out.clear();
         assert!(matches!(
@@ -1902,11 +1898,11 @@ mod tests {
         ));
         assert_eq!(
             *session.last_call.lock().unwrap(),
-            Some((4096, 256 * 1024, IoFlags::default()))
+            Some((4096, MAX_BLOCK_STATUS_LEN, IoFlags::default()))
         );
         let parsed = parse_block_status_reply(&out, cookie);
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].length, 256 * 1024);
+        assert_eq!(parsed[0].length, MAX_BLOCK_STATUS_LEN);
 
         // REQ_ONE still returns a single extent covering offset.
         let req_one = ParsedRequest {

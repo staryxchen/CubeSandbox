@@ -26,7 +26,7 @@ use super::protocol::{
     finish_request, read_request_into, FinishStatus, NegotiatedExport, ParsedRequest,
     ReadRequestOutcome, TransmissionState, NBD_CMD_READ, NBD_CMD_WRITE,
 };
-use crate::core::Extent;
+use crate::core::{Extent, MAX_EXTENTS_PER_CALL};
 use crate::frontend::defer::TimerWheel;
 use crate::io_util::{lock_unpoison, read_unpoison, write_unpoison, AlignedBuf};
 use crate::observe;
@@ -36,8 +36,7 @@ const POOL_WAKE_ID: u64 = u64::MAX;
 const TIMER_ID: u64 = u64::MAX - 1;
 const SCRATCH_INITIAL_CAP: usize = 128 * 1024;
 const SCRATCH_SHRINK_THRESHOLD: usize = 4 * 1024 * 1024;
-const EXTENTS_INITIAL_CAP: usize = 64;
-const EXTENTS_SHRINK_THRESHOLD: usize = 256;
+const EXTENTS_SHRINK_THRESHOLD: usize = MAX_EXTENTS_PER_CALL;
 pub const DEFAULT_CONN_BATCH: usize = 8;
 
 /// Low 32 bits are the slot index. High 32 bits are the slot generation.
@@ -506,7 +505,7 @@ impl Scratch {
 fn trim_extents_buf(extents_buf: &mut Vec<Extent>) {
     extents_buf.clear();
     if extents_buf.capacity() > EXTENTS_SHRINK_THRESHOLD {
-        *extents_buf = Vec::with_capacity(EXTENTS_INITIAL_CAP);
+        *extents_buf = Vec::new();
     }
 }
 
@@ -726,7 +725,7 @@ fn run_deferred(
 fn pool_worker(worker_id: usize, shared: Arc<PoolShared>) {
     let _perf_worker = crate::perf::register_worker(format!("nbd-w{worker_id}"));
     let mut scratch = Scratch(AlignedBuf::empty());
-    let mut extents_buf = Vec::with_capacity(EXTENTS_INITIAL_CAP);
+    let mut extents_buf = Vec::new();
     let mut event = libc::epoll_event { events: 0, u64: 0 };
 
     loop {
@@ -806,11 +805,20 @@ mod tests {
 
     #[test]
     fn extents_buf_grows_reuses_and_releases_oversized_batches() {
-        let mut extents_buf = Vec::with_capacity(EXTENTS_INITIAL_CAP);
-        let initial_ptr = extents_buf.as_ptr();
+        let mut extents_buf = Vec::new();
 
-        // Staying within EXTENTS_INITIAL_CAP reuses the initial allocation.
-        for i in 0..EXTENTS_INITIAL_CAP {
+        // Idle READ/WRITE-only workers keep a zero-capacity Vec without allocating.
+        trim_extents_buf(&mut extents_buf);
+        assert!(extents_buf.is_empty());
+        assert_eq!(extents_buf.capacity(), 0);
+
+        // Growing up to EXTENTS_SHRINK_THRESHOLD (MAX_EXTENTS_PER_CALL) is
+        // retained across batches without per-batch heap churn.
+        extents_buf.reserve_exact(EXTENTS_SHRINK_THRESHOLD);
+        let grown_cap = extents_buf.capacity();
+        assert_eq!(grown_cap, EXTENTS_SHRINK_THRESHOLD);
+        let grown_ptr = extents_buf.as_ptr();
+        for i in 0..EXTENTS_SHRINK_THRESHOLD {
             extents_buf.push(Extent {
                 length: 4096,
                 flags: (i % 2) as u32,
@@ -818,26 +826,10 @@ mod tests {
         }
         trim_extents_buf(&mut extents_buf);
         assert!(extents_buf.is_empty());
-        assert_eq!(extents_buf.capacity(), EXTENTS_INITIAL_CAP);
-        assert_eq!(extents_buf.as_ptr(), initial_ptr);
-
-        // Growing up to EXTENTS_SHRINK_THRESHOLD is retained across batches.
-        extents_buf.reserve_exact(EXTENTS_SHRINK_THRESHOLD - extents_buf.len());
-        let grown_cap = extents_buf.capacity();
-        assert!(grown_cap <= EXTENTS_SHRINK_THRESHOLD);
-        let grown_ptr = extents_buf.as_ptr();
-        for _ in 0..EXTENTS_SHRINK_THRESHOLD {
-            extents_buf.push(Extent {
-                length: 4096,
-                flags: 0,
-            });
-        }
-        trim_extents_buf(&mut extents_buf);
-        assert!(extents_buf.is_empty());
         assert_eq!(extents_buf.capacity(), grown_cap);
         assert_eq!(extents_buf.as_ptr(), grown_ptr);
 
-        // Exceeding EXTENTS_SHRINK_THRESHOLD releases the oversized buffer back to steady state.
+        // Exceeding EXTENTS_SHRINK_THRESHOLD releases the oversized buffer back to Vec::new().
         for _ in 0..(EXTENTS_SHRINK_THRESHOLD + 1) {
             extents_buf.push(Extent {
                 length: 4096,
@@ -847,7 +839,7 @@ mod tests {
         assert!(extents_buf.capacity() > EXTENTS_SHRINK_THRESHOLD);
         trim_extents_buf(&mut extents_buf);
         assert!(extents_buf.is_empty());
-        assert_eq!(extents_buf.capacity(), EXTENTS_INITIAL_CAP);
+        assert_eq!(extents_buf.capacity(), 0);
     }
 
     #[test]
