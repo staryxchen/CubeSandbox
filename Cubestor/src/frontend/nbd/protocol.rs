@@ -28,6 +28,7 @@ use crate::observe;
 pub const NBD_MAX_STRING: usize = 4096;
 pub const MAX_OPTION_LEN: usize = 16 * 1024;
 pub const MAX_REQUEST_SIZE: usize = 64 * 1024 * 1024;
+pub const MAX_BLOCK_STATUS_LEN: u32 = MAX_REQUEST_SIZE as u32;
 const MAX_NR_OPTIONS: usize = 32;
 const MAX_OPTIONS_PER_LISTED_EXPORT: usize = 4;
 pub const BASE_ALLOCATION_ID: u32 = 1;
@@ -1095,18 +1096,14 @@ fn send_structured_block_status<W: Write>(
     if descriptors.is_empty() {
         return send_structured_error(state, writer, req, libc::EIO);
     }
-    let body_len = 4 + descriptors.len() * 8;
-    let mut payload = Vec::with_capacity(20 + body_len);
-    payload.extend_from_slice(&NBD_STRUCTURED_REPLY_MAGIC.to_be_bytes());
-    payload.extend_from_slice(&NBD_REPLY_FLAG_DONE.to_be_bytes());
-    payload.extend_from_slice(&NBD_REPLY_TYPE_BLOCK_STATUS.to_be_bytes());
-    payload.extend_from_slice(&req.cookie);
-    payload.extend_from_slice(&(body_len as u32).to_be_bytes());
-    payload.extend_from_slice(&BASE_ALLOCATION_ID.to_be_bytes());
-    for ext in descriptors {
-        payload.extend_from_slice(&ext.length.to_be_bytes());
-        payload.extend_from_slice(&ext.flags.to_be_bytes());
-    }
+    let Some(body_len) = descriptors
+        .len()
+        .checked_mul(8)
+        .and_then(|n| n.checked_add(4))
+        .and_then(|n| u32::try_from(n).ok())
+    else {
+        return send_structured_error(state, writer, req, libc::EOVERFLOW);
+    };
 
     let Some(_guard) = lock_conn(&state.write_lock, state) else {
         return true;
@@ -1114,7 +1111,29 @@ fn send_structured_block_status<W: Write>(
     if state.is_dead() {
         return true;
     }
-    if write_all_intr(writer, &payload).is_err() {
+
+    let mut buf = [0u8; 4096];
+    buf[0..4].copy_from_slice(&NBD_STRUCTURED_REPLY_MAGIC.to_be_bytes());
+    buf[4..6].copy_from_slice(&NBD_REPLY_FLAG_DONE.to_be_bytes());
+    buf[6..8].copy_from_slice(&NBD_REPLY_TYPE_BLOCK_STATUS.to_be_bytes());
+    buf[8..16].copy_from_slice(&req.cookie);
+    buf[16..20].copy_from_slice(&body_len.to_be_bytes());
+    buf[20..24].copy_from_slice(&BASE_ALLOCATION_ID.to_be_bytes());
+    let mut pos = 24usize;
+
+    for ext in descriptors {
+        if pos + 8 > buf.len() {
+            if write_all_intr(writer, &buf[..pos]).is_err() {
+                state.mark_dead();
+                return true;
+            }
+            pos = 0;
+        }
+        buf[pos..pos + 4].copy_from_slice(&ext.length.to_be_bytes());
+        buf[pos + 4..pos + 8].copy_from_slice(&ext.flags.to_be_bytes());
+        pos += 8;
+    }
+    if pos > 0 && write_all_intr(writer, &buf[..pos]).is_err() {
         state.mark_dead();
         return true;
     }
@@ -1155,9 +1174,15 @@ pub fn finish_request<W: Write>(
                 NBD_CMD_WRITE_ZEROES => state.session.write_zeroes(req.offset, req.count, flags),
                 NBD_CMD_BLOCK_STATUS => {
                     extents_buf.clear();
+                    let mut effective_count = req.count.min(MAX_BLOCK_STATUS_LEN);
+                    if let Some(limit) = state.max_io_size {
+                        if limit > 0 {
+                            effective_count = effective_count.min(limit);
+                        }
+                    }
                     state
                         .session
-                        .extents(req.offset, req.count, flags, extents_buf)
+                        .extents(req.offset, effective_count, flags, extents_buf)
                 }
                 _ => Err(crate::core::Error::einval("unsupported command")),
             };
@@ -1691,5 +1716,297 @@ mod tests {
         assert_eq!(neg.max_io_size, Some(256 * 1024));
         assert_eq!(backend.list_calls.load(Ordering::Relaxed), 1);
         assert_eq!(backend.open_calls.load(Ordering::Relaxed), 2);
+    }
+
+    struct RecordingExtentsSession {
+        stats: Arc<crate::stats::VolumeStats>,
+        size: u64,
+        last_call: Mutex<Option<(u64, u32, IoFlags)>>,
+    }
+
+    impl RecordingExtentsSession {
+        fn new(size: u64) -> Self {
+            Self {
+                stats: crate::stats::volume_stats("rec-extents"),
+                size,
+                last_call: Mutex::new(None),
+            }
+        }
+    }
+
+    impl Session for RecordingExtentsSession {
+        fn info(&self) -> SessionInfo {
+            SessionInfo {
+                virtual_size: self.size,
+                min_block: 512,
+                preferred_block: 4096,
+                max_block: u32::MAX,
+                writable: true,
+                can_flush: true,
+                can_fua: true,
+                can_zero: true,
+                can_fast_zero: false,
+                can_extents: true,
+                can_multi_conn: true,
+            }
+        }
+
+        fn volume_stats(&self) -> &crate::stats::VolumeStats {
+            &self.stats
+        }
+
+        fn pread(&self, _buf: &mut [u8], _offset: u64, _flags: IoFlags) -> crate::core::Result<()> {
+            Ok(())
+        }
+
+        fn pwrite(&self, _buf: &[u8], _offset: u64, _flags: IoFlags) -> crate::core::Result<()> {
+            Ok(())
+        }
+
+        fn flush(&self) -> crate::core::Result<()> {
+            Ok(())
+        }
+
+        fn flush_cache(&self) -> crate::core::Result<()> {
+            Ok(())
+        }
+
+        fn write_zeroes(
+            &self,
+            _offset: u64,
+            _len: u32,
+            _flags: IoFlags,
+        ) -> crate::core::Result<()> {
+            Ok(())
+        }
+
+        fn extents(
+            &self,
+            offset: u64,
+            len: u32,
+            flags: IoFlags,
+            out: &mut Vec<Extent>,
+        ) -> crate::core::Result<()> {
+            *self.last_call.lock().unwrap() = Some((offset, len, flags));
+            out.clear();
+            if flags.contains(IoFlags::REQ_ONE) {
+                out.push(Extent {
+                    length: len.min(4096),
+                    flags: 0,
+                });
+            } else {
+                out.push(Extent {
+                    length: len,
+                    flags: 0,
+                });
+            }
+            Ok(())
+        }
+    }
+
+    fn parse_block_status_reply(raw: &[u8], expected_cookie: [u8; 8]) -> Vec<Extent> {
+        assert!(raw.len() >= 24);
+        assert_eq!(
+            u32::from_be_bytes(raw[0..4].try_into().unwrap()),
+            NBD_STRUCTURED_REPLY_MAGIC
+        );
+        assert_eq!(
+            u16::from_be_bytes(raw[4..6].try_into().unwrap()),
+            NBD_REPLY_FLAG_DONE
+        );
+        assert_eq!(
+            u16::from_be_bytes(raw[6..8].try_into().unwrap()),
+            NBD_REPLY_TYPE_BLOCK_STATUS
+        );
+        assert_eq!(&raw[8..16], &expected_cookie);
+        let body_len = u32::from_be_bytes(raw[16..20].try_into().unwrap()) as usize;
+        assert_eq!(raw.len(), 20 + body_len);
+        assert_eq!(
+            u32::from_be_bytes(raw[20..24].try_into().unwrap()),
+            BASE_ALLOCATION_ID
+        );
+        assert_eq!((body_len - 4) % 8, 0);
+        raw[24..]
+            .chunks_exact(8)
+            .map(|c| Extent {
+                length: u32::from_be_bytes(c[0..4].try_into().unwrap()),
+                flags: u32::from_be_bytes(c[4..8].try_into().unwrap()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn block_status_truncates_scan_window_to_max_len_and_max_io_size() {
+        let size = 5u64 * 1024 * 1024 * 1024;
+        let session = Arc::new(RecordingExtentsSession::new(size));
+        let state = TransmissionState::new(NegotiatedExport {
+            name: "big".into(),
+            session: session.clone(),
+            size,
+            eflags: NBD_FLAG_HAS_FLAGS,
+            structured_replies: true,
+            meta_context_base_allocation: true,
+            max_io_size: None,
+        });
+
+        // Requests larger than MAX_BLOCK_STATUS_LEN remain valid in validate_request.
+        assert_eq!(
+            state.validate_request(NBD_CMD_BLOCK_STATUS, 0, 0, u32::MAX),
+            0
+        );
+
+        let cookie = *b"BSWIN001";
+        let req = ParsedRequest {
+            cookie,
+            cmd: NBD_CMD_BLOCK_STATUS,
+            flags: 0,
+            offset: 4096,
+            count: u32::MAX,
+            pre_error: 0,
+        };
+        let mut out = Vec::new();
+        let mut extents_buf = Vec::new();
+        assert!(matches!(
+            finish_request(&state, &mut out, &req, &mut [], &mut extents_buf, false),
+            FinishStatus::Done(false)
+        ));
+        assert_eq!(
+            *session.last_call.lock().unwrap(),
+            Some((4096, MAX_BLOCK_STATUS_LEN, IoFlags::default()))
+        );
+        let parsed = parse_block_status_reply(&out, cookie);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].length, MAX_BLOCK_STATUS_LEN);
+
+        // Configured max_io_size further clamps the scan window.
+        let clamped_state = TransmissionState::new(NegotiatedExport {
+            name: "big".into(),
+            session: session.clone(),
+            size,
+            eflags: NBD_FLAG_HAS_FLAGS,
+            structured_replies: true,
+            meta_context_base_allocation: true,
+            max_io_size: Some(256 * 1024),
+        });
+        out.clear();
+        assert!(matches!(
+            finish_request(
+                &clamped_state,
+                &mut out,
+                &req,
+                &mut [],
+                &mut extents_buf,
+                false
+            ),
+            FinishStatus::Done(false)
+        ));
+        assert_eq!(
+            *session.last_call.lock().unwrap(),
+            Some((4096, 256 * 1024, IoFlags::default()))
+        );
+        let parsed = parse_block_status_reply(&out, cookie);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].length, 256 * 1024);
+
+        // REQ_ONE still returns a single extent covering offset.
+        let req_one = ParsedRequest {
+            cookie: *b"BSONE002",
+            cmd: NBD_CMD_BLOCK_STATUS,
+            flags: NBD_CMD_FLAG_REQ_ONE,
+            offset: 8192,
+            count: u32::MAX,
+            pre_error: 0,
+        };
+        out.clear();
+        assert!(matches!(
+            finish_request(&state, &mut out, &req_one, &mut [], &mut extents_buf, false),
+            FinishStatus::Done(false)
+        ));
+        assert_eq!(
+            *session.last_call.lock().unwrap(),
+            Some((8192, MAX_BLOCK_STATUS_LEN, IoFlags(IoFlags::REQ_ONE)))
+        );
+        let parsed = parse_block_status_reply(&out, *b"BSONE002");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].length, 4096);
+
+        // Unaligned tail request still returns a valid non-empty extent.
+        let tail_req = ParsedRequest {
+            cookie: *b"BSTAIL03",
+            cmd: NBD_CMD_BLOCK_STATUS,
+            flags: 0,
+            offset: size - 777,
+            count: 777,
+            pre_error: 0,
+        };
+        out.clear();
+        assert!(matches!(
+            finish_request(
+                &state,
+                &mut out,
+                &tail_req,
+                &mut [],
+                &mut extents_buf,
+                false
+            ),
+            FinishStatus::Done(false)
+        ));
+        let parsed = parse_block_status_reply(&out, *b"BSTAIL03");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].length, 777);
+    }
+
+    #[test]
+    fn send_structured_block_status_matches_wire_format_across_stack_chunks() {
+        let session = Arc::new(RecordingExtentsSession::new(64 * 1024 * 1024));
+        let state = TransmissionState::new(NegotiatedExport {
+            name: "chunked".into(),
+            session,
+            size: 64 * 1024 * 1024,
+            eflags: NBD_FLAG_HAS_FLAGS,
+            structured_replies: true,
+            meta_context_base_allocation: true,
+            max_io_size: None,
+        });
+        let cookie = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let req = ParsedRequest {
+            cookie,
+            cmd: NBD_CMD_BLOCK_STATUS,
+            flags: 0,
+            offset: 0,
+            count: 64 * 1024 * 1024,
+            pre_error: 0,
+        };
+
+        // 509 descriptors fill exactly 4096 bytes (24 header + 509 * 8);
+        // 510, 1024, and 4096 exercise multi-chunk stack-buffered writes.
+        for count in [1usize, 509, 510, 1024, 4096] {
+            let descriptors: Vec<Extent> = (0..count)
+                .map(|i| Extent {
+                    length: ((i as u32) + 1) * 4096,
+                    flags: (i % 4) as u32,
+                })
+                .collect();
+
+            let mut expected = Vec::with_capacity(24 + count * 8);
+            expected.extend_from_slice(&NBD_STRUCTURED_REPLY_MAGIC.to_be_bytes());
+            expected.extend_from_slice(&NBD_REPLY_FLAG_DONE.to_be_bytes());
+            expected.extend_from_slice(&NBD_REPLY_TYPE_BLOCK_STATUS.to_be_bytes());
+            expected.extend_from_slice(&cookie);
+            expected.extend_from_slice(&((4 + count * 8) as u32).to_be_bytes());
+            expected.extend_from_slice(&BASE_ALLOCATION_ID.to_be_bytes());
+            for ext in &descriptors {
+                expected.extend_from_slice(&ext.length.to_be_bytes());
+                expected.extend_from_slice(&ext.flags.to_be_bytes());
+            }
+
+            let mut actual = Vec::new();
+            let dead = send_structured_block_status(&state, &mut actual, &req, &descriptors);
+            assert!(
+                !dead,
+                "send_structured_block_status failed for count={count}"
+            );
+            assert_eq!(actual, expected, "wire mismatch for count={count}");
+        }
     }
 }

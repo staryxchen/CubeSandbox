@@ -22,6 +22,8 @@ NBD 前端使用 Fixed Newstyle，默认监听 `127.0.0.1:10809`。
 | 单个选项载荷长度 | 最大 16 KiB |
 | 选项里的字符串 | 最长 4096 字节 |
 | 单次请求载荷 | 最大 64 MiB |
+| `NBD_CMD_BLOCK_STATUS` 单次扫描窗口 | 最大 64 MiB（若配置了更小的 `max_io_size`，按其进一步截断） |
+| `NBD_CMD_BLOCK_STATUS` 单次返回描述符数 | 最多 4096 个 |
 | 传输阶段超时 | 进入传输后清掉握手超时 |
 
 ## 支持的选项
@@ -64,7 +66,7 @@ NBD 前端使用 Fixed Newstyle，默认监听 `127.0.0.1:10809`。
 | `NBD_CMD_DISC` | 断开，无回复 |
 | `NBD_CMD_FLUSH` | 偏移和长度都必须是 0。可写卷才通告 flush |
 | `NBD_CMD_WRITE_ZEROES` | 可带 `FUA`、`NO_HOLE`、`FAST_ZERO`。`FAST_ZERO` 不对齐块大小时返回不支持 |
-| `NBD_CMD_BLOCK_STATUS` | 只在选定 `base:allocation` 之后有效。`REQ_ONE` 只返回一个 extent |
+| `NBD_CMD_BLOCK_STATUS` | 只在选定 `base:allocation` 之后有效。`REQ_ONE` 只返回一个 extent；未设置 `REQ_ONE` 时服务端可能按 64 MiB 扫描窗口与 4096 个描述符上限截断响应，但保证至少返回覆盖起始偏移的连续前缀 |
 
 `base:allocation` 把已分配的数据和读出来是零的范围分开。显式零和还没分配的空洞在这条查询里都报告为读出来是零。
 

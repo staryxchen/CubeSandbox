@@ -57,6 +57,9 @@ const PAGE_LOCKS: usize = 1024;
 /// Maximum aligned pages coalesced under one page-lock batch during writes and
 /// shared-to-local cache fills (`1 MiB` at 4 KiB blocks; must stay `< PAGE_LOCKS`).
 const MAX_BATCH_PAGES: usize = 256;
+/// Maximum number of extent descriptors returned by a single `extents` /
+/// `collect_extents` call (32 KiB at 8 bytes per `Extent`).
+const MAX_EXTENTS_PER_CALL: usize = 4096;
 const FENCE_VERIFY: u8 = 1 << 0;
 const FENCE_META: u8 = 1 << 1;
 
@@ -6602,7 +6605,7 @@ impl ExportSession {
             }
             let len = (run - offset) as u32;
             out.push((len, kind));
-            if req_one {
+            if req_one || out.len() >= MAX_EXTENTS_PER_CALL {
                 break;
             }
             count -= len;
@@ -6789,7 +6792,7 @@ impl Session for ExportSession {
                     length: chunk,
                     flags: kind,
                 });
-                if req_one {
+                if req_one || out.len() >= MAX_EXTENTS_PER_CALL {
                     break;
                 }
                 rem -= chunk;
@@ -8101,6 +8104,146 @@ mod tests {
         .unwrap();
         assert_eq!(trait_extents.len(), 1);
         assert_eq!(trait_extents[0].length, block_size);
+    }
+
+    #[test]
+    fn extents_caps_fragmented_volume_at_max_extents_per_call() {
+        let tmp = TempDir::new("extents-max-cap");
+        let local_dir = tmp.path().join("local");
+        let shared_dir = tmp.path().join("shared");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        // 4 KiB blocks, 8192 pages (32 MiB) with alternating data and hole pages
+        // produces 8192 distinct extent runs (> MAX_EXTENTS_PER_CALL = 4096).
+        let block_size = 4096u32;
+        let total_pages = (MAX_EXTENTS_PER_CALL * 2) as u64;
+        let virtual_size = total_pages * block_size as u64;
+        let mut info = CubestorInfo::with_block_size(virtual_size, "frag", "", block_size).unwrap();
+        info.uuid = [0x88; CUBESTOR_ID_HASH_LEN];
+        set_name(&mut info.name, "frag");
+        let total_len = volume_image_len(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            info.chunk_count,
+        );
+
+        let mut chunk_map = vec![CUBESTOR_ABSENT; info.chunk_blocks as usize];
+        for i in (0..chunk_map.len()).step_by(2) {
+            chunk_map[i] = 1;
+        }
+        let mut raw_map = vec![0u8; chunk_map.len() * 4];
+        encode_u32s(&mut raw_map, &chunk_map);
+
+        for (dir, with_local) in [(&shared_dir, false), (&local_dir, true)] {
+            let path = dir.join("frag");
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let fd = file.as_raw_fd();
+            ftruncate_fd(fd, total_len).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &info);
+            pwrite_full(fd, &raw, 0).unwrap();
+            if with_local {
+                let mut local_info = info.clone();
+                local_info.local_header_present = true;
+                let mut raw_local = [0u8; CUBESTOR_HEADER_SIZE];
+                local_header_store(&mut raw_local, &local_info);
+                pwrite_full(fd, &raw_local, info.local_header_begin).unwrap();
+                for c in 0..info.chunk_count {
+                    let off = info.chunk_meta_offset + (c as u64) * info.chunk_meta_bytes;
+                    pwrite_full(fd, &raw_map, off).unwrap();
+                }
+            }
+        }
+
+        let ldfd = crate::io_util::open_path(
+            &local_dir,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared_dir).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local_dir.to_string_lossy().into_owned(),
+                shared_dir.to_string_lossy().into_owned(),
+                false,
+                ldfd,
+                shared_store,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+        let session = state.open_session("frag", false).unwrap();
+
+        let start_offset = block_size as u64; // odd page -> starts with hole
+        let req_len = (virtual_size - start_offset) as u32;
+
+        let mut raw_extents = Vec::new();
+        session
+            .collect_extents(req_len, start_offset, false, &mut raw_extents)
+            .unwrap();
+        assert_eq!(raw_extents.len(), MAX_EXTENTS_PER_CALL);
+        let raw_covered: u64 = raw_extents.iter().map(|(len, _)| *len as u64).sum();
+        assert_eq!(raw_covered, MAX_EXTENTS_PER_CALL as u64 * block_size as u64);
+        for (i, &(len, flags)) in raw_extents.iter().enumerate() {
+            assert_eq!(len, block_size);
+            let expected_flags = if i % 2 == 0 {
+                EXTENT_HOLE | EXTENT_ZERO
+            } else {
+                0
+            };
+            assert_eq!(flags, expected_flags);
+        }
+
+        let mut trait_extents = Vec::new();
+        Session::extents(
+            &session,
+            start_offset,
+            req_len,
+            IoFlags::default(),
+            &mut trait_extents,
+        )
+        .unwrap();
+        assert_eq!(trait_extents.len(), MAX_EXTENTS_PER_CALL);
+        let trait_covered: u64 = trait_extents.iter().map(|e| e.length as u64).sum();
+        assert_eq!(
+            trait_covered,
+            MAX_EXTENTS_PER_CALL as u64 * block_size as u64
+        );
+        for (i, ext) in trait_extents.iter().enumerate() {
+            assert_eq!(ext.length, block_size);
+            let expected_flags = if i % 2 == 0 {
+                EXTENT_HOLE | EXTENT_ZERO
+            } else {
+                0
+            };
+            assert_eq!(ext.flags, expected_flags);
+        }
+
+        // REQ_ONE still returns a single descriptor covering start_offset.
+        Session::extents(
+            &session,
+            start_offset,
+            req_len,
+            IoFlags(IoFlags::REQ_ONE),
+            &mut trait_extents,
+        )
+        .unwrap();
+        assert_eq!(trait_extents.len(), 1);
+        assert_eq!(trait_extents[0].length, block_size);
+        assert_eq!(trait_extents[0].flags, EXTENT_HOLE | EXTENT_ZERO);
     }
 
     #[test]
