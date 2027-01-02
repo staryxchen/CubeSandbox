@@ -24,7 +24,10 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::core::{Error, Extent, IoFlags, ReadCache, Result, Session, SessionInfo, WriteCheck};
+use crate::core::{
+    Error, Extent, IoFlags, ReadCache, Result, Session, SessionInfo, WriteCheck,
+    MAX_EXTENTS_PER_CALL,
+};
 use crate::ratelimit::{NoDeferGuard, RequestBudget, RwLimit, StorageRateLimit};
 
 use super::emergency::Emergency;
@@ -6571,28 +6574,32 @@ impl ExportSession {
         self.commit_zeroed_owned_blocks(&owned)
     }
 
-    /// Appends `(length, status_flags)` descriptors directly into `out` under `RwLock::read()`.
-    pub fn collect_extents(
+    /// Clears and populates `out` with a non-empty contiguous prefix of extent
+    /// descriptors starting at `offset`, capped at [`MAX_EXTENTS_PER_CALL`]
+    /// descriptors (or 1 descriptor when `req_one` is set).
+    fn scan_extents(
         &self,
-        mut count: u32,
-        mut offset: u64,
+        offset: u64,
+        len: u32,
         req_one: bool,
-        out: &mut Vec<(u32, u32)>,
+        out: &mut Vec<Extent>,
     ) -> Result<()> {
         let mut img = read_unpoison(&self.img.inner);
         img.check_reads_allowed()?;
-        img.check_range(offset, count)?;
+        img.check_range(offset, len)?;
         out.clear();
         let blk = img.block_size as u64;
         let total_pages = img.virtual_size / blk;
         let max_chunk = (!0xffffu32) as u64;
+        let mut rem = len;
+        let mut cur = offset;
 
-        while count > 0 {
-            let page = offset / blk;
+        while rem > 0 {
+            let page = cur / blk;
             let (reacquired, kind_raw) = self.page_kind_unlocked(img, page)?;
             img = reacquired;
             let kind = kind_raw & 3;
-            let end = offset + (count as u64);
+            let end = cur + (rem as u64);
             let mut run = ((page + 1) * blk).min(end);
             let mut next = page.checked_add(1);
             while !req_one && run < end {
@@ -6608,20 +6615,38 @@ impl ExportSession {
                     break;
                 }
                 run = ((next_page + 1) * blk).min(end);
-                if run - offset >= max_chunk {
-                    run = offset + max_chunk;
+                if run - cur >= max_chunk {
+                    run = cur + max_chunk;
                     break;
                 }
                 next = next_page.checked_add(1);
             }
-            let len = (run - offset) as u32;
-            out.push((len, kind));
-            if req_one {
+            let chunk = (run - cur) as u32;
+            out.push(Extent {
+                length: chunk,
+                flags: kind,
+            });
+            if req_one || out.len() >= MAX_EXTENTS_PER_CALL {
                 break;
             }
-            count -= len;
-            offset = run;
+            rem -= chunk;
+            cur = run;
         }
+        Ok(())
+    }
+
+    /// Appends `(length, status_flags)` descriptors directly into `out` under `RwLock::read()`.
+    pub fn collect_extents(
+        &self,
+        count: u32,
+        offset: u64,
+        req_one: bool,
+        out: &mut Vec<(u32, u32)>,
+    ) -> Result<()> {
+        let mut exts = Vec::new();
+        self.scan_extents(offset, count, req_one, &mut exts)?;
+        out.clear();
+        out.extend(exts.into_iter().map(|e| (e.length, e.flags)));
         Ok(())
     }
 }
@@ -6760,56 +6785,7 @@ impl Session for ExportSession {
     fn extents(&self, offset: u64, len: u32, flags: IoFlags, out: &mut Vec<Extent>) -> Result<()> {
         self.measured(observe::BackendOp::Extents, offset, len as u64, || {
             let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
-            let mut img = read_unpoison(&self.img.inner);
-            img.check_reads_allowed()?;
-            img.check_range(offset, len)?;
-            out.clear();
-            let blk = img.block_size as u64;
-            let total_pages = img.virtual_size / blk;
-            let max_chunk = (!0xffffu32) as u64;
-            let req_one = flags.contains(IoFlags::REQ_ONE);
-            let mut rem = len;
-            let mut cur = offset;
-
-            while rem > 0 {
-                let page = cur / blk;
-                let (reacquired, kind_raw) = self.page_kind_unlocked(img, page)?;
-                img = reacquired;
-                let kind = kind_raw & 3;
-                let end = cur + (rem as u64);
-                let mut run = ((page + 1) * blk).min(end);
-                let mut next = page.checked_add(1);
-                while !req_one && run < end {
-                    let Some(next_page) = next else {
-                        break;
-                    };
-                    if next_page >= total_pages {
-                        break;
-                    }
-                    let (reacquired, next_kind_raw) = self.page_kind_unlocked(img, next_page)?;
-                    img = reacquired;
-                    if (next_kind_raw & 3) != kind {
-                        break;
-                    }
-                    run = ((next_page + 1) * blk).min(end);
-                    if run - cur >= max_chunk {
-                        run = cur + max_chunk;
-                        break;
-                    }
-                    next = next_page.checked_add(1);
-                }
-                let chunk = (run - cur) as u32;
-                out.push(Extent {
-                    length: chunk,
-                    flags: kind,
-                });
-                if req_one {
-                    break;
-                }
-                rem -= chunk;
-                cur = run;
-            }
-            Ok(())
+            self.scan_extents(offset, len, flags.contains(IoFlags::REQ_ONE), out)
         })
     }
 }
@@ -8115,6 +8091,175 @@ mod tests {
         .unwrap();
         assert_eq!(trait_extents.len(), 1);
         assert_eq!(trait_extents[0].length, block_size);
+    }
+
+    #[test]
+    fn extents_caps_fragmented_volume_at_max_extents_per_call() {
+        let tmp = TempDir::new("extents-max-cap");
+        let local_dir = tmp.path().join("local");
+        let shared_dir = tmp.path().join("shared");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        // 4 KiB blocks, 8192 pages (32 MiB) with alternating data and hole pages
+        // produces 8192 distinct extent runs (> MAX_EXTENTS_PER_CALL = 4096).
+        let block_size = 4096u32;
+        let total_pages = (MAX_EXTENTS_PER_CALL * 2) as u64;
+        let virtual_size = total_pages * block_size as u64;
+        let mut info = CubestorInfo::with_block_size(virtual_size, "frag", "", block_size).unwrap();
+        info.uuid = [0x88; CUBESTOR_ID_HASH_LEN];
+        set_name(&mut info.name, "frag");
+        let total_len = volume_image_len(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            info.chunk_count,
+        );
+
+        let mut chunk_map = vec![CUBESTOR_ABSENT; info.chunk_blocks as usize];
+        for i in (0..chunk_map.len()).step_by(2) {
+            chunk_map[i] = 1;
+        }
+        let mut raw_map = vec![0u8; chunk_map.len() * 4];
+        encode_u32s(&mut raw_map, &chunk_map);
+
+        for (dir, with_local) in [(&shared_dir, false), (&local_dir, true)] {
+            let path = dir.join("frag");
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let fd = file.as_raw_fd();
+            ftruncate_fd(fd, total_len).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &info);
+            pwrite_full(fd, &raw, 0).unwrap();
+            if with_local {
+                let mut local_info = info.clone();
+                local_info.local_header_present = true;
+                let mut raw_local = [0u8; CUBESTOR_HEADER_SIZE];
+                local_header_store(&mut raw_local, &local_info);
+                pwrite_full(fd, &raw_local, info.local_header_begin).unwrap();
+                for c in 0..info.chunk_count {
+                    let off = info.chunk_meta_offset + (c as u64) * info.chunk_meta_bytes;
+                    pwrite_full(fd, &raw_map, off).unwrap();
+                }
+            }
+        }
+
+        let ldfd = crate::io_util::open_path(
+            &local_dir,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared_dir).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local_dir.to_string_lossy().into_owned(),
+                shared_dir.to_string_lossy().into_owned(),
+                false,
+                ldfd,
+                shared_store,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+        let session = state.open_session("frag", false).unwrap();
+
+        let start_offset = block_size as u64; // odd page -> starts with hole
+        let req_len = (virtual_size - start_offset) as u32;
+
+        let mut raw_extents = Vec::new();
+        session
+            .collect_extents(req_len, start_offset, false, &mut raw_extents)
+            .unwrap();
+        assert_eq!(raw_extents.len(), MAX_EXTENTS_PER_CALL);
+        let raw_covered: u64 = raw_extents.iter().map(|(len, _)| *len as u64).sum();
+        assert_eq!(raw_covered, MAX_EXTENTS_PER_CALL as u64 * block_size as u64);
+        for (i, &(len, flags)) in raw_extents.iter().enumerate() {
+            assert_eq!(len, block_size);
+            let expected_flags = if i % 2 == 0 {
+                EXTENT_HOLE | EXTENT_ZERO
+            } else {
+                0
+            };
+            assert_eq!(flags, expected_flags);
+        }
+
+        let mut trait_extents = Vec::new();
+        Session::extents(
+            &session,
+            start_offset,
+            req_len,
+            IoFlags::default(),
+            &mut trait_extents,
+        )
+        .unwrap();
+        assert_eq!(trait_extents.len(), MAX_EXTENTS_PER_CALL);
+        let trait_covered: u64 = trait_extents.iter().map(|e| e.length as u64).sum();
+        assert_eq!(
+            trait_covered,
+            MAX_EXTENTS_PER_CALL as u64 * block_size as u64
+        );
+        for (i, ext) in trait_extents.iter().enumerate() {
+            assert_eq!(ext.length, block_size);
+            let expected_flags = if i % 2 == 0 {
+                EXTENT_HOLE | EXTENT_ZERO
+            } else {
+                0
+            };
+            assert_eq!(ext.flags, expected_flags);
+        }
+
+        // Continuation call past the MAX_EXTENTS_PER_CALL cap stitches
+        // [start_offset, virtual_size) cleanly without gaps or overlaps.
+        let next_offset = start_offset + trait_covered;
+        let rem_len = (virtual_size - next_offset) as u32;
+        let mut tail_extents = Vec::new();
+        Session::extents(
+            &session,
+            next_offset,
+            rem_len,
+            IoFlags::default(),
+            &mut tail_extents,
+        )
+        .unwrap();
+        let expected_remaining = (total_pages as usize) - 1 - MAX_EXTENTS_PER_CALL;
+        assert_eq!(tail_extents.len(), expected_remaining);
+        let tail_covered: u64 = tail_extents.iter().map(|e| e.length as u64).sum();
+        assert_eq!(tail_covered, rem_len as u64);
+        assert_eq!(start_offset + trait_covered + tail_covered, virtual_size);
+        for (i, ext) in tail_extents.iter().enumerate() {
+            assert_eq!(ext.length, block_size);
+            let page_idx = 1 + MAX_EXTENTS_PER_CALL + i;
+            let expected_flags = if page_idx % 2 == 1 {
+                EXTENT_HOLE | EXTENT_ZERO
+            } else {
+                0
+            };
+            assert_eq!(ext.flags, expected_flags);
+        }
+
+        // REQ_ONE still returns a single descriptor covering start_offset.
+        Session::extents(
+            &session,
+            start_offset,
+            req_len,
+            IoFlags(IoFlags::REQ_ONE),
+            &mut trait_extents,
+        )
+        .unwrap();
+        assert_eq!(trait_extents.len(), 1);
+        assert_eq!(trait_extents[0].length, block_size);
+        assert_eq!(trait_extents[0].flags, EXTENT_HOLE | EXTENT_ZERO);
     }
 
     #[test]

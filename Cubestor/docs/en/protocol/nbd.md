@@ -22,6 +22,8 @@ Limits:
 | Option payload length | max 16 KiB |
 | Option string length | max 4096 bytes |
 | Max request payload | 64 MiB |
+| `NBD_CMD_BLOCK_STATUS` scan window | max 64 MiB |
+| `NBD_CMD_BLOCK_STATUS` descriptors per reply | max 4096 |
 | Transmission-phase timeout | cleared once transmission begins |
 
 ## Supported options
@@ -64,7 +66,7 @@ Read-only volumes set `NBD_FLAG_READ_ONLY`. Writable volumes advertise capabilit
 | `NBD_CMD_DISC` | Disconnect with no reply |
 | `NBD_CMD_FLUSH` | Offset and length must both be `0`; advertised on writable exports only |
 | `NBD_CMD_WRITE_ZEROES` | Supports `FUA`, `NO_HOLE`, `FAST_ZERO`. Unaligned `FAST_ZERO` returns unsupported |
-| `NBD_CMD_BLOCK_STATUS` | Valid only after `base:allocation` is selected; `REQ_ONE` returns a single extent |
+| `NBD_CMD_BLOCK_STATUS` | Valid only after `base:allocation` is selected; `REQ_ONE` returns a single extent. Without `REQ_ONE`, the server may truncate the reply to a contiguous prefix starting at `offset` (at most 64 MiB and 4096 descriptors) while guaranteeing at least one descriptor covering `offset` |
 
 `base:allocation` distinguishes allocated data from ranges that read as zero (both explicit zeroes and unallocated holes report zero).
 

@@ -19,6 +19,7 @@ mod frontend;
 
 pub use backend::{
     unsupported, Backend, Extent, IoFlags, ReadCache, Session, SessionInfo, WriteCheck,
+    MAX_EXTENTS_PER_CALL,
 };
 pub use error::{Error, ErrorCode, Result};
 pub use frontend::Frontend;
