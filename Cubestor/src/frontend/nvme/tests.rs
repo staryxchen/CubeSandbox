@@ -1270,3 +1270,542 @@ fn nvme_set_queues_caps_to_min_online_cpus_and_worker_threads() {
     drop(server);
     let _ = fs::remove_dir_all(&root);
 }
+
+fn set_rcvbuf(stream: &TcpStream, bytes: libc::c_int) {
+    // SAFETY: `stream` is an open socket fd and `&bytes` is a valid `c_int`.
+    unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&bytes as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+fn write_fragmented(stream: &mut TcpStream, bytes: &[u8], chunk_sizes: &[usize]) {
+    use std::io::Write;
+    let mut pos = 0usize;
+    let mut idx = 0usize;
+    while pos < bytes.len() {
+        let step = chunk_sizes[idx % chunk_sizes.len()].min(bytes.len() - pos);
+        stream.write_all(&bytes[pos..pos + step]).unwrap();
+        pos += step;
+        idx += 1;
+    }
+}
+
+#[test]
+fn stalled_partial_pdu_clients_do_not_block_healthy_io() {
+    use std::io::Write;
+    use std::sync::{mpsc, Arc, Barrier};
+
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-stalled-iso-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk", 4 * 1024 * 1024, 0, 4096).unwrap();
+    let threads = 2usize;
+    let stalled_count = threads * 2;
+    for i in 0..stalled_count {
+        local::create(&root, &format!("stalled_{i}"), 1024 * 1024, 0, 4096).unwrap();
+    }
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(threads),
+            conn_batch: 4,
+            readonly: false,
+            io_queues: 2,
+            max_io_size: None,
+        },
+        Arc::new(backend),
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    // Open 4 (> I/O worker threads) stalled clients that establish I/O queues
+    // and then stall mid-header (both < 8B common header and mid-72B capsule header).
+    let start_barrier = Arc::new(Barrier::new(stalled_count + 1));
+    let (stalled_tx, stalled_rx) = mpsc::channel();
+    let mut stalled_handles = Vec::with_capacity(stalled_count);
+    for i in 0..stalled_count {
+        let barrier = Arc::clone(&start_barrier);
+        let tx = stalled_tx.clone();
+        let stalled_nqn = nqn_for_export(&format!("stalled_{i}")).unwrap();
+        stalled_handles.push(thread::spawn(move || {
+            let admin = TcpStream::connect(addr).unwrap();
+            arm(&admin);
+            let cntlid = connect_queue(&admin, &stalled_nqn, 0, 0xffff, 1);
+            enable(&admin, 2);
+            let mut io = TcpStream::connect(addr).unwrap();
+            arm(&io);
+            let _ = io.set_nodelay(true);
+            connect_queue(&io, &stalled_nqn, 1, cntlid, 3);
+            if i % 2 == 0 {
+                // Partial 8-byte common header (4 bytes).
+                io.write_all(&[wire::CAPSULE_CMD, 0, 72, 0]).unwrap();
+            } else {
+                // Full 8-byte common header + partial 72-byte capsule header (32 bytes total).
+                let mut partial = [0u8; 32];
+                partial[0] = wire::CAPSULE_CMD;
+                partial[2] = 72;
+                partial[4..8].copy_from_slice(&72u32.to_le_bytes());
+                io.write_all(&partial).unwrap();
+            }
+            tx.send(()).unwrap();
+            barrier.wait();
+            (admin, io)
+        }));
+    }
+    drop(stalled_tx);
+    for _ in 0..stalled_count {
+        stalled_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("stalled client setup timed out");
+    }
+
+    // Run a healthy client concurrently and require completion within explicit timeout.
+    let (done_tx, done_rx) = mpsc::channel();
+    let nqn_h = nqn.clone();
+    let healthy_handle = thread::spawn(move || {
+        let admin = TcpStream::connect(addr).unwrap();
+        arm(&admin);
+        let cntlid = connect_queue(&admin, &nqn_h, 0, 0xffff, 1);
+        enable(&admin, 2);
+        let io = TcpStream::connect(addr).unwrap();
+        arm(&io);
+        connect_queue(&io, &nqn_h, 1, cntlid, 3);
+        for blk in 0..16u64 {
+            let pattern: Vec<u8> = (0..4096)
+                .map(|j| ((blk as u8).wrapping_mul(29)).wrapping_add((j & 0xff) as u8))
+                .collect();
+            if blk % 2 == 0 {
+                write_inline(&io, (10 + blk) as u16, blk * 8, &pattern);
+            } else {
+                write_r2t(&io, (10 + blk) as u16, blk * 8, &pattern);
+            }
+            let got = read_lba(&io, (100 + blk) as u16, blk * 8, 4096);
+            assert_eq!(got, pattern, "mismatch on block {blk}");
+        }
+        done_tx.send(()).unwrap();
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("healthy NVMe/TCP I/O must not be blocked by stalled partial-PDU clients");
+    healthy_handle.join().unwrap();
+
+    start_barrier.wait();
+    let stalled_socks: Vec<(TcpStream, TcpStream)> = stalled_handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect();
+    drop(stalled_socks);
+
+    server.shutdown();
+    local::delete(&root, "disk").expect("volume lock must be released after shutdown");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fragmented_pdu_reads_and_partial_writes_preserve_data_integrity() {
+    use std::sync::{mpsc, Arc};
+
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-frag-partial-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk", 4 * 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(2),
+            conn_batch: 4,
+            readonly: false,
+            io_queues: 2,
+            max_io_size: Some(64 * 1024),
+        },
+        Arc::new(backend),
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let admin = TcpStream::connect(addr).unwrap();
+        arm(&admin);
+        let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+        enable(&admin, 2);
+
+        let mut io = TcpStream::connect(addr).unwrap();
+        arm(&io);
+        let _ = io.set_nodelay(true);
+        // Small receive buffer to force kernel backpressure and EPOLLOUT queueing
+        // while staying above tiny-window delayed-ACK throttling on loopback.
+        set_rcvbuf(&io, 32 * 1024);
+        connect_queue(&io, &nqn, 1, cntlid, 3);
+
+        // 1. Fragmented inline write (8 KiB) sent across tiny uneven fragments.
+        let inline_data: Vec<u8> = (0..8192)
+            .map(|i| ((i / 17) as u8).wrapping_mul(13).wrapping_add(5))
+            .collect();
+        let mut sqe = [0u8; 64];
+        sqe[0] = 0x01;
+        sqe[1] = 0x40;
+        sqe[2..4].copy_from_slice(&10u16.to_le_bytes());
+        sqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+        sqe[32..36].copy_from_slice(&(inline_data.len() as u32).to_le_bytes());
+        sqe[39] = wire::SGL_IN_CAPSULE;
+        sqe[48..52].copy_from_slice(&((inline_data.len() as u32 / 512) - 1).to_le_bytes());
+        let frame_len = (72 + inline_data.len()) as u32;
+        let mut frame = vec![0u8; frame_len as usize];
+        frame[0] = wire::CAPSULE_CMD;
+        frame[2] = 72;
+        frame[3] = 72;
+        frame[4..8].copy_from_slice(&frame_len.to_le_bytes());
+        frame[8..72].copy_from_slice(&sqe);
+        frame[72..].copy_from_slice(&inline_data);
+        write_fragmented(&mut io, &frame, &[3, 5, 11, 29, 24, 113, 509]);
+        let wreply = recv(&io);
+        assert_eq!(wreply.status, 0);
+
+        // 2. Fragmented R2T + H2C_DATA write (64 KiB at LBA 16).
+        let r2t_data: Vec<u8> = (0..64 * 1024)
+            .map(|i| ((i / 31) as u8).wrapping_mul(19).wrapping_add(11))
+            .collect();
+        let mut r2t_sqe = [0u8; 64];
+        r2t_sqe[0] = 0x01;
+        r2t_sqe[1] = 0x40;
+        r2t_sqe[2..4].copy_from_slice(&11u16.to_le_bytes());
+        r2t_sqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+        r2t_sqe[32..36].copy_from_slice(&(r2t_data.len() as u32).to_le_bytes());
+        r2t_sqe[39] = wire::SGL_TRANSPORT;
+        r2t_sqe[40..44].copy_from_slice(&16u32.to_le_bytes());
+        r2t_sqe[48..52].copy_from_slice(&((r2t_data.len() as u32 / 512) - 1).to_le_bytes());
+        wire::send_capsule_cmd(io.as_raw_fd(), &r2t_sqe, &[]).unwrap();
+        let ttag = match wire::read_pdu(io.as_raw_fd()).unwrap() {
+            Pdu::R2t { cid: 11, ttag, .. } => ttag,
+            other => panic!("expected R2T, got {other:?}"),
+        };
+        let h2c_len = (24 + r2t_data.len()) as u32;
+        let mut h2c_frame = vec![0u8; h2c_len as usize];
+        h2c_frame[0] = wire::H2C_DATA;
+        h2c_frame[1] = wire::DATA_LAST;
+        h2c_frame[2] = 24;
+        h2c_frame[3] = 24;
+        h2c_frame[4..8].copy_from_slice(&h2c_len.to_le_bytes());
+        h2c_frame[8..10].copy_from_slice(&11u16.to_le_bytes());
+        h2c_frame[10..12].copy_from_slice(&ttag.to_le_bytes());
+        h2c_frame[16..20].copy_from_slice(&(r2t_data.len() as u32).to_le_bytes());
+        h2c_frame[24..].copy_from_slice(&r2t_data);
+        write_fragmented(&mut io, &h2c_frame, &[4, 7, 13, 257, 1021]);
+        let r2t_reply = recv(&io);
+        assert_eq!(r2t_reply.status, 0);
+
+        // 3. Pipeline 16 x 64 KiB reads (1 MiB total >> small SO_RCVBUF) before reading
+        // any response to force partial writes and EPOLLOUT send-queue flushing.
+        let pipelined = 16usize;
+        for i in 0..pipelined {
+            let mut rsqe = [0u8; 64];
+            rsqe[0] = 0x02;
+            rsqe[1] = 0x40;
+            rsqe[2..4].copy_from_slice(&((200 + i) as u16).to_le_bytes());
+            rsqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+            rsqe[32..36].copy_from_slice(&(r2t_data.len() as u32).to_le_bytes());
+            rsqe[39] = wire::SGL_TRANSPORT;
+            rsqe[40..44].copy_from_slice(&16u32.to_le_bytes());
+            rsqe[48..52].copy_from_slice(&((r2t_data.len() as u32 / 512) - 1).to_le_bytes());
+            wire::send_capsule_cmd(io.as_raw_fd(), &rsqe, &[]).unwrap();
+        }
+        for i in 0..pipelined {
+            let reply = recv(&io);
+            assert_eq!(reply.status, 0, "pipelined read {i} status");
+            assert_eq!(reply.data, r2t_data, "pipelined read {i} payload mismatch");
+        }
+
+        // Also verify the fragmented inline write data.
+        let got_inline = read_lba(&io, 300, 0, inline_data.len());
+        assert_eq!(got_inline, inline_data);
+
+        drop(io);
+        drop(admin);
+        done_tx.send(()).unwrap();
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fragmented PDU / partial-write test timed out");
+    handle.join().unwrap();
+
+    server.shutdown();
+    local::delete(&root, "disk").expect("volume lock must be released after shutdown");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stall_timeout_closes_partial_pdu_and_unflushed_send_queue_without_fd_leaks() {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-stall-timeout-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk_read", 1024 * 1024, 0, 4096).unwrap();
+    local::create(&root, "disk_write", 1024 * 1024, 0, 4096).unwrap();
+    local::create(&root, "disk_repeat", 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let server = NvmeServer::start_with_limits(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(2),
+            conn_batch: 4,
+            readonly: false,
+            io_queues: 2,
+            max_io_size: None,
+        },
+        Arc::new(backend),
+        Duration::from_millis(120),
+        8 * 1024 * 1024,
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn_read = nqn_for_export("disk_read").unwrap();
+    let nqn_write = nqn_for_export("disk_write").unwrap();
+    let nqn_repeat = nqn_for_export("disk_repeat").unwrap();
+
+    // Part A: Partial-PDU stall on I/O queue must be closed by TimerWheel and free its slot.
+    let admin_read = TcpStream::connect(addr).unwrap();
+    arm(&admin_read);
+    let cntlid_read = connect_queue(&admin_read, &nqn_read, 0, 0xffff, 1);
+    enable(&admin_read, 2);
+    let mut stalled_read = TcpStream::connect(addr).unwrap();
+    arm(&stalled_read);
+    connect_queue(&stalled_read, &nqn_read, 1, cntlid_read, 3);
+    stalled_read
+        .write_all(&[wire::CAPSULE_CMD, 0, 72, 0])
+        .unwrap();
+    stalled_read
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut probe = [0u8; 8];
+    match stalled_read.read(&mut probe) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("expected stalled partial-PDU I/O connection to close, got {other:?}"),
+    }
+    drop(stalled_read);
+    drop(admin_read);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while local::delete(&root, "disk_read").is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "disk_read volume lock not released after partial-PDU stall timeout"
+        );
+        thread::yield_now();
+    }
+
+    // Part B: Unflushed send-queue stall on I/O queue (client stops reading responses)
+    // must be closed by TimerWheel and free its slot.
+    let admin_write = TcpStream::connect(addr).unwrap();
+    arm(&admin_write);
+    let cntlid_write = connect_queue(&admin_write, &nqn_write, 0, 0xffff, 1);
+    enable(&admin_write, 2);
+    let stalled_write = TcpStream::connect(addr).unwrap();
+    arm(&stalled_write);
+    set_rcvbuf(&stalled_write, 4096);
+    connect_queue(&stalled_write, &nqn_write, 1, cntlid_write, 3);
+    // Queue enough 4 KiB Read responses (~6 MiB) to exceed Linux loopback TCP
+    // socket buffers without reading, while staying below the 8 MiB send-queue cap
+    // so the 120ms write-stall timeout closes the I/O connection.
+    let mut sqe = [0u8; 64];
+    sqe[0] = 0x02; // NVMe Read
+    sqe[1] = 0x40;
+    sqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+    sqe[32..36].copy_from_slice(&4096u32.to_le_bytes());
+    sqe[39] = wire::SGL_TRANSPORT;
+    sqe[48..52].copy_from_slice(&7u32.to_le_bytes()); // 8 LBAs = 4 KiB
+    for cid in 10..1500u16 {
+        sqe[2..4].copy_from_slice(&cid.to_le_bytes());
+        if wire::send_capsule_cmd(stalled_write.as_raw_fd(), &sqe, &[]).is_err() {
+            break;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while server.live_slots() > 1 {
+        assert!(
+            Instant::now() < deadline,
+            "stalled I/O send-queue slot not closed after stall timeout: live_slots={}",
+            server.live_slots()
+        );
+        thread::yield_now();
+    }
+    drop(stalled_write);
+    drop(admin_write);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while local::delete(&root, "disk_write").is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "disk_write volume lock not released after send-queue stall timeout"
+        );
+        thread::yield_now();
+    }
+
+    // Part C: Repeat stalled partial-PDU I/O connections and verify all server slots/FDs are freed.
+    let admin_rep = TcpStream::connect(addr).unwrap();
+    arm(&admin_rep);
+    let cntlid_rep = connect_queue(&admin_rep, &nqn_repeat, 0, 0xffff, 1);
+    enable(&admin_rep, 2);
+    for i in 0..8u16 {
+        let mut s = TcpStream::connect(addr).unwrap();
+        arm(&s);
+        connect_queue(&s, &nqn_repeat, 1, cntlid_rep, 10 + i);
+        s.write_all(&[wire::CAPSULE_CMD, 0, 72, 0]).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut b = [0u8; 4];
+        match s.read(&mut b) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("repeat {i}: expected stalled I/O close, got {other:?}"),
+        }
+        drop(s);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.live_slots() > 1 {
+            assert!(Instant::now() < deadline, "repeat {i}: I/O slot not freed");
+            thread::yield_now();
+        }
+    }
+    drop(admin_rep);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while server.live_slots() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "slot/FD leak detected after stall timeouts: live_slots={}",
+            server.live_slots()
+        );
+        thread::yield_now();
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while local::delete(&root, "disk_repeat").is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "disk_repeat volume lock not released after stall timeouts"
+        );
+        thread::yield_now();
+    }
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn send_queue_overflow_closes_connection_without_fd_or_lock_leaks() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-queue-overflow-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk_ovf", 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    // Long stall timeout (30s) + small send-queue cap (64 KiB) ensures overflow
+    // triggers closure immediately rather than waiting for stall timeout.
+    let server = NvmeServer::start_with_limits(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(2),
+            conn_batch: 8,
+            readonly: false,
+            io_queues: 2,
+            max_io_size: None,
+        },
+        Arc::new(backend),
+        Duration::from_secs(30),
+        64 * 1024,
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk_ovf").unwrap();
+
+    let admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 2);
+
+    let io = TcpStream::connect(addr).unwrap();
+    arm(&io);
+    set_rcvbuf(&io, 4096);
+    connect_queue(&io, &nqn, 1, cntlid, 3);
+
+    // Blast NVMe Read commands (4 KiB response each) without reading responses until
+    // the server's 64 KiB send queue overflows and closes the I/O connection.
+    let mut sqe = [0u8; 64];
+    sqe[0] = 0x02; // NVMe Read
+    sqe[1] = 0x40;
+    sqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+    sqe[32..36].copy_from_slice(&4096u32.to_le_bytes());
+    sqe[39] = wire::SGL_TRANSPORT;
+    sqe[48..52].copy_from_slice(&7u32.to_le_bytes()); // 8 LBAs = 4 KiB
+    let mut send_failed = false;
+    for cid in 10..2000u16 {
+        sqe[2..4].copy_from_slice(&cid.to_le_bytes());
+        if wire::send_capsule_cmd(io.as_raw_fd(), &sqe, &[]).is_err() {
+            send_failed = true;
+            break;
+        }
+    }
+    // The overflowed I/O queue must close immediately (leaving only the Admin slot).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while server.live_slots() > 1 {
+        assert!(
+            Instant::now() < deadline,
+            "I/O queue slot not closed on send-queue overflow (send_failed={send_failed}, live_slots={})",
+            server.live_slots()
+        );
+        thread::yield_now();
+    }
+    drop(io);
+    drop(admin);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while local::delete(&root, "disk_ovf").is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "volume lock not released after send-queue overflow"
+        );
+        thread::yield_now();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while server.live_slots() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "slot/FD leak after send-queue overflow: live_slots={}",
+            server.live_slots()
+        );
+        thread::yield_now();
+    }
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}

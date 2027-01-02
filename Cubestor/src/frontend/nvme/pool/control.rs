@@ -314,9 +314,6 @@ impl Handshake {
             }
             if let Phase::Reply(queue) = &mut self.phase {
                 watch(pool.control.as_raw_fd(), libc::EPOLL_CTL_DEL, fd, 0, 0)?;
-                if queue.as_ref().is_some_and(|q| q.qid != 0) {
-                    self.stream.set_nonblocking(false)?;
-                }
                 return Poll::Ready(Ok(queue.take()));
             }
             let Some(pdu) = self.frames.receive(fd, Incoming::Handshake)? else {

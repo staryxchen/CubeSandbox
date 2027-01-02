@@ -31,6 +31,8 @@ Control workers use nonblocking socket I/O for handshakes and Admin messages. At
 
 A one-second timer schedules both handshake and Keep Alive timeout checks. If all control workers are blocked opening volumes, both checks and the release of unrelated controllers' volume locks can be delayed.
 
+After handshake completion, I/O queue sockets remain in nonblocking (`O_NONBLOCK`) mode and use an incremental PDU reader so clients sending partial or stalled PDUs cannot block I/O worker threads. Outbound responses (R2T, C2H data, and `CapsuleResp`) use a bounded per-connection FIFO `EPOLLOUT` send queue (default cap `4 MiB`); if a slow reader causes the queue to overflow, the server closes the connection cleanly to bound memory and avoid stalling workers. A 30-second transport stall timeout (enforced via `TimerWheel`) applies to in-progress partial PDUs and unflushed send queues, closing stalled connections while leaving idle connections governed by NVMe `KATO`.
+
 ## Supported Admin commands
 
 | Opcode | Command | Behavior |
