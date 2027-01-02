@@ -16,10 +16,12 @@
 //! Loads one shared-fs-so plugin. The exported symbol is
 //! `cubestor_shared_plugin_v1`. A process holds one plugin at a time.
 
+use std::any::Any;
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::raw::{c_char, c_int, c_void};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -382,22 +384,64 @@ fn rename_component(name: &str) -> Result<CString> {
     CString::new(name).map_err(|_| Error::einval("invalid shared volume name"))
 }
 
+fn panic_payload_message(payload: &(dyn Any + Send)) -> &str {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        msg
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.as_str()
+    } else {
+        "unknown panic payload"
+    }
+}
+
+fn log_ffi_panic(op: &str, msg: &str) {
+    let mut stderr = io::stderr().lock();
+    let _ = stderr.write_all(b"cubestor: panic in FFI callback ");
+    let _ = stderr.write_all(op.as_bytes());
+    if !msg.is_empty() {
+        let _ = stderr.write_all(b": ");
+        let _ = stderr.write_all(msg.as_bytes());
+    }
+    let _ = stderr.write_all(b"\n");
+}
+
+fn ffi_catch_errno(op: &str, f: impl FnOnce() -> c_int) -> c_int {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            log_ffi_panic(op, panic_payload_message(payload.as_ref()));
+            libc::EIO
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static INJECT_COLLECT_VOLUME_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// # Safety
 /// `name` must be a valid NUL-terminated C string when non-null, and
 /// `user_data` must be a valid `*mut Vec<String>` passed by `PluginStore::list_volumes`.
 unsafe extern "C" fn collect_volume_name(name: *const c_char, user_data: *mut c_void) -> c_int {
-    if name.is_null() || user_data.is_null() {
-        return libc::EINVAL;
-    }
-    let Ok(name) = CStr::from_ptr(name).to_str() else {
-        return 0;
-    };
-    if !valid_export_name(name) {
-        return 0;
-    }
-    let names = &mut *(user_data as *mut Vec<String>);
-    names.push(name.to_string());
-    0
+    ffi_catch_errno("collect_volume_name", || {
+        #[cfg(test)]
+        if INJECT_COLLECT_VOLUME_PANIC.with(|flag| flag.get()) {
+            panic!("injected collect_volume_name panic");
+        }
+        if name.is_null() || user_data.is_null() {
+            return libc::EINVAL;
+        }
+        let Ok(name) = CStr::from_ptr(name).to_str() else {
+            return 0;
+        };
+        if !valid_export_name(name) {
+            return 0;
+        }
+        let names = &mut *(user_data as *mut Vec<String>);
+        names.push(name.to_string());
+        0
+    })
 }
 
 impl Drop for PluginLifetime {
@@ -1127,5 +1171,45 @@ mod tests {
             Err(error) => format!("errno {}", error.errno),
         };
         (problems, backslash)
+    }
+
+    #[test]
+    fn ffi_catch_errno_isolates_panics_and_returns_eio() {
+        assert_eq!(ffi_catch_errno("ok_op", || 0), 0);
+        assert_eq!(ffi_catch_errno("err_op", || libc::EINVAL), libc::EINVAL);
+        assert_eq!(
+            ffi_catch_errno("str_panic", || panic!("boom str")),
+            libc::EIO
+        );
+        assert_eq!(
+            ffi_catch_errno("string_panic", || panic!("{}", "boom string")),
+            libc::EIO
+        );
+        assert_eq!(
+            ffi_catch_errno("non_string_panic", || std::panic::panic_any(42usize)),
+            libc::EIO
+        );
+    }
+
+    #[test]
+    fn collect_volume_name_catches_panic_and_returns_eio() {
+        struct ResetPanicFlag;
+        impl Drop for ResetPanicFlag {
+            fn drop(&mut self) {
+                INJECT_COLLECT_VOLUME_PANIC.with(|flag| flag.set(false));
+            }
+        }
+
+        let mut names = Vec::<String>::new();
+        let name = CString::new("vol").unwrap();
+        let _reset = ResetPanicFlag;
+        INJECT_COLLECT_VOLUME_PANIC.with(|flag| flag.set(true));
+
+        // SAFETY: `name` is a valid NUL-terminated C string and `names` is a valid Vec<String>.
+        let rc = unsafe {
+            collect_volume_name(name.as_ptr(), &mut names as *mut Vec<String> as *mut c_void)
+        };
+        assert_eq!(rc, libc::EIO);
+        assert!(names.is_empty());
     }
 }

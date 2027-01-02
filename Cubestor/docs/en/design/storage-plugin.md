@@ -102,3 +102,12 @@ Volume growth builds on `set_size` by appending chunks per [volume-format.md](vo
 The v1 data vtable remains stable; future capabilities belong in optional control ops or unused capability bits. Incomplete vtables and unrecognized versions are rejected at load time.
 
 All three implementations enforce identical error semantics: missing volume -> `ENOENT`, empty or slash-containing name -> `EINVAL`, symlink open -> `ELOOP`, duplicate create -> `EEXIST`, removing a missing volume -> `removed = false`, contended non-blocking lock -> `EAGAIN`, `zero_range` reads back zeroes, and `get_size` returns physical backend length rather than virtual volume size.
+
+## C ABI boundary and panic isolation
+
+An in-process `.so` plugin shares the host address space. All entry points crossing the C ABI boundary — exported `cubestor_shared_plugin_*` symbols, vtable callback implementations, and host callbacks such as the `list_volumes` callback — **must never unwind across the C ABI boundary** (Rust panics or C++ exceptions):
+
+- Rust implementations must wrap every `extern "C"` entry point with `std::panic::catch_unwind` so panics cannot unwind across FFI frames and abort the multi-volume `cubestord` daemon.
+- Entry points returning `int` (errno) must log diagnostics and return an errno code (typically `EIO`) when a panic is caught; when `err`/`err_len` is present (`err != NULL && err_len > 0`), they must write a concise NUL-terminated message truncated to `err_len - 1` bytes.
+- `void`-returning entry points (`shutdown`, `close_volume`) must log diagnostics and return safely; panic-handling branches must not panic themselves.
+- In-process boundary guards cannot isolate memory-safety faults or native crashes in external closed-source or C/C++ plugins; use `shared-plugin-grpc` when strong process isolation is required.

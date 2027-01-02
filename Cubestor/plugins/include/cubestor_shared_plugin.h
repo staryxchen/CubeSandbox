@@ -24,6 +24,17 @@
  * cubestor_shared_plugin_control_v1. A plugin that omits it can still serve
  * reads and writes. Create, remove, resize, lock, zero-range, and namespace
  * sync then fail with ENOTSUP.
+ *
+ * Unwinding / panic boundary contract:
+ * Neither plugins nor host callbacks (such as the list_volumes callback) may
+ * unwind language exceptions or Rust panics across this C ABI boundary.
+ * Implementations in Rust/C++ must catch panics/exceptions at every extern "C"
+ * entry point:
+ *   - Functions returning int must return an errno (typically EIO) and, when
+ *     an err/err_len buffer is provided (err != NULL && err_len > 0), write a
+ *     concise NUL-terminated diagnostic truncated to err_len - 1 bytes.
+ *   - Functions returning void (shutdown, close_volume) must log and return
+ *     without unwinding.
  */
 
 #ifndef CUBESTOR_SHARED_PLUGIN_H
