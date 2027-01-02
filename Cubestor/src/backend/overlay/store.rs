@@ -4775,18 +4775,18 @@ impl CubestorState {
                 let mut raw = [0u8; 8];
                 pread_full(wfd.as_raw_fd(), &mut raw, flags_off)
                     .map_err(|e| Error::from_io(&format!("read local flags {}", img.name), e))?;
-                let mut flags = u64::from_le_bytes(raw);
+                let mut flags = u64::from_ne_bytes(raw);
                 if want_ro {
                     flags |= CUBESTOR_L_F_READONLY;
                 }
                 if want_reclaim {
                     flags |= CUBESTOR_L_F_RECLAIMABLE;
                 }
-                pwrite_full(wfd.as_raw_fd(), &flags.to_le_bytes(), flags_off)
+                pwrite_full(wfd.as_raw_fd(), &flags.to_ne_bytes(), flags_off)
                     .map_err(|e| Error::from_io(&format!("write local flags {}", img.name), e))?;
                 if now != 0 {
                     let ts_off = img.local_header_begin + CUBESTOR_LOCAL_OFF_META_WRITE_TIME as u64;
-                    pwrite_full(wfd.as_raw_fd(), &now.to_le_bytes(), ts_off)
+                    pwrite_full(wfd.as_raw_fd(), &now.to_ne_bytes(), ts_off)
                         .map_err(|e| Error::from_io(&format!("write metadata {}", img.name), e))?;
                 }
             }
@@ -6808,7 +6808,8 @@ impl Session for ExportSession {
 mod tests {
     use super::*;
     use crate::backend::overlay::format::{
-        alloc_set, chunk_data_bytes, encode_u32s, header_store, local_header_store, set_name,
+        alloc_set, chunk_data_bytes, encode_u32s, header_store, local_header_store,
+        local_header_update, set_name,
     };
     use crate::core::Backend;
     use crate::io_util::{pwrite_block, range_is_private_written, store_map_at};
@@ -12099,84 +12100,103 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        // 1) Concurrent write-error persistence (WRITE_ERROR_SEEN) while a read-only
-        //    session updates READONLY | RECLAIMABLE.
-        let dir = TempDir::new("set-local-flags-ro-lock");
-        let (local, shared) = make_overlay_pair_for_test(dir.path(), "vol-we", 4 << 20, 4096);
-        mark_prepared_delta_pair(&local, &shared, "vol-we");
-        let local_fd = crate::io_util::open_path(
-            &local,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            0,
-        )
-        .unwrap();
-        let shared_store =
-            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
-        let state = Arc::new(
-            CubestorState::new(
-                local.to_string_lossy().into_owned(),
-                shared.to_string_lossy().into_owned(),
-                false,
-                local_fd,
-                shared_store,
-                false,
-                false,
+        fn run_case(
+            dir: &Path,
+            name: &str,
+            set_flags: u64,
+            prepare: impl FnOnce(&Path, &Path),
+            on_locked: impl FnOnce(&OwnedFd, CubestorInfo),
+        ) -> CubestorInfo {
+            let (local, shared) = make_overlay_pair_for_test(dir, name, 4 << 20, 4096);
+            prepare(&local, &shared);
+            let local_fd = crate::io_util::open_path(
+                &local,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
                 0,
             )
-            .unwrap(),
-        );
-
-        {
-            let ro = state.open_session("vol-we", true).unwrap();
-            let ext_fd =
-                crate::io_util::open_path(&local.join("vol-we"), libc::O_RDWR | libc::O_CLOEXEC, 0)
-                    .unwrap();
-            let hdr = read_header(ext_fd.as_raw_fd()).unwrap();
-            let flags_lock =
-                super::super::LocalFlagsLock::acquire(&ext_fd, hdr.local_header_begin).unwrap();
-
-            let (started_tx, started_rx) = mpsc::channel();
-            let (done_tx, done_rx) = mpsc::channel();
-            let state_bg = Arc::clone(&state);
-            let worker = std::thread::spawn(move || {
-                started_tx.send(()).unwrap();
-                let res = state_bg
-                    .set_local_flags("vol-we", CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE);
-                done_tx.send(res).unwrap();
-            });
-
-            started_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("worker thread did not start");
-            assert!(
-                matches!(
-                    done_rx.recv_timeout(Duration::from_millis(150)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ),
-                "read-only set_local_flags must block while LocalFlagsLock is held"
+            .unwrap();
+            let shared_store =
+                Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
+            let state = Arc::new(
+                CubestorState::new(
+                    local.to_string_lossy().into_owned(),
+                    shared.to_string_lossy().into_owned(),
+                    false,
+                    local_fd,
+                    shared_store,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap(),
             );
 
-            // Simulate persist_write_error setting WRITE_ERROR_SEEN under LocalFlagsLock.
-            let flags_off = hdr.local_header_begin + CUBESTOR_LOCAL_OFF_FLAGS as u64;
-            let mut raw = [0u8; 8];
-            pread_full(ext_fd.as_raw_fd(), &mut raw, flags_off).unwrap();
-            let updated = u64::from_le_bytes(raw) | CUBESTOR_L_F_WRITE_ERROR_SEEN;
-            pwrite_full(ext_fd.as_raw_fd(), &updated.to_le_bytes(), flags_off).unwrap();
-            drop(flags_lock);
+            {
+                let ro = state.open_session(name, true).unwrap();
+                let ext_fd =
+                    crate::io_util::open_path(&local.join(name), libc::O_RDWR | libc::O_CLOEXEC, 0)
+                        .unwrap();
+                let hdr = read_header(ext_fd.as_raw_fd()).unwrap();
+                let flags_lock =
+                    super::super::LocalFlagsLock::acquire(&ext_fd, hdr.local_header_begin).unwrap();
 
-            done_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("set_local_flags did not finish after LocalFlagsLock release")
+                let (started_tx, started_rx) = mpsc::channel();
+                let (done_tx, done_rx) = mpsc::channel();
+                let state_bg = Arc::clone(&state);
+                let vol_name = name.to_string();
+                let worker = std::thread::spawn(move || {
+                    started_tx.send(()).unwrap();
+                    let res = state_bg.set_local_flags(&vol_name, set_flags);
+                    done_tx.send(res).unwrap();
+                });
+
+                started_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("worker thread did not start");
+                assert!(
+                    matches!(
+                        done_rx.recv_timeout(Duration::from_millis(150)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ),
+                    "read-only set_local_flags must block while LocalFlagsLock is held"
+                );
+
+                on_locked(&ext_fd, hdr);
+                drop(flags_lock);
+
+                done_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("set_local_flags did not finish after LocalFlagsLock release")
+                    .unwrap();
+                worker.join().unwrap();
+                drop(ro);
+            }
+
+            let f = OpenOptions::new()
+                .read(true)
+                .open(local.join(name))
                 .unwrap();
-            worker.join().unwrap();
-            drop(ro);
+            read_header(f.as_raw_fd()).unwrap()
         }
 
-        let f = OpenOptions::new()
-            .read(true)
-            .open(local.join("vol-we"))
-            .unwrap();
-        let hdr = read_header(f.as_raw_fd()).unwrap();
+        let dir = TempDir::new("set-local-flags-ro-lock");
+
+        // 1) Concurrent write-error persistence (WRITE_ERROR_SEEN) while a read-only
+        //    session updates READONLY | RECLAIMABLE.
+        let hdr = run_case(
+            dir.path(),
+            "vol-we",
+            CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE,
+            |local, shared| mark_prepared_delta_pair(local, shared, "vol-we"),
+            |ext_fd, hdr| {
+                // Simulate persist_write_error setting WRITE_ERROR_SEEN under LocalFlagsLock.
+                let flags_off = hdr.local_header_begin + CUBESTOR_LOCAL_OFF_FLAGS as u64;
+                let mut raw = [0u8; 8];
+                pread_full(ext_fd.as_raw_fd(), &mut raw, flags_off).unwrap();
+                let updated = u64::from_ne_bytes(raw) | CUBESTOR_L_F_WRITE_ERROR_SEEN;
+                pwrite_full(ext_fd.as_raw_fd(), &updated.to_ne_bytes(), flags_off).unwrap();
+            },
+        );
         assert_eq!(
             hdr.local_flags
                 & (CUBESTOR_L_F_WRITE_ERROR_SEEN
@@ -12188,97 +12208,35 @@ mod tests {
         // 2) Concurrent live sync_images updating the 4 KiB local header to
         //    SYNCED | RECLAIMABLE | READONLY and clearing FALLBACK while a
         //    read-only session calls set_local_flags with only READONLY.
-        let (local2, shared2) = make_overlay_pair_for_test(dir.path(), "vol-sync", 4 << 20, 4096);
-        {
-            let lf = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(local2.join("vol-sync"))
-                .unwrap();
-            let mut linfo = read_header(lf.as_raw_fd()).unwrap();
-            linfo.local_flags |= CUBESTOR_L_F_FALLBACK;
-            let mut lh = [0u8; CUBESTOR_HEADER_SIZE];
-            local_header_store(&mut lh, &linfo);
-            pwrite_full(lf.as_raw_fd(), &lh, linfo.local_header_begin).unwrap();
-        }
-        let local2_fd = crate::io_util::open_path(
-            &local2,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            0,
-        )
-        .unwrap();
-        let shared2_store =
-            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared2).unwrap());
-        let state2 = Arc::new(
-            CubestorState::new(
-                local2.to_string_lossy().into_owned(),
-                shared2.to_string_lossy().into_owned(),
-                false,
-                local2_fd,
-                shared2_store,
-                false,
-                false,
-                0,
-            )
-            .unwrap(),
+        let final_hdr = run_case(
+            dir.path(),
+            "vol-sync",
+            CUBESTOR_L_F_READONLY,
+            |local, _shared| {
+                let lf = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(local.join("vol-sync"))
+                    .unwrap();
+                let mut linfo = read_header(lf.as_raw_fd()).unwrap();
+                linfo.local_flags |= CUBESTOR_L_F_FALLBACK;
+                let mut lh = [0u8; CUBESTOR_HEADER_SIZE];
+                pread_full(lf.as_raw_fd(), &mut lh, linfo.local_header_begin).unwrap();
+                local_header_update(&mut lh, &linfo);
+                pwrite_full(lf.as_raw_fd(), &lh, linfo.local_header_begin).unwrap();
+            },
+            |ext_fd, mut hdr| {
+                assert_ne!(hdr.local_flags & CUBESTOR_L_F_FALLBACK, 0);
+                // Simulate sync_images rewriting the 4 KiB local header under LocalFlagsLock.
+                let mut lh = [0u8; CUBESTOR_HEADER_SIZE];
+                pread_full(ext_fd.as_raw_fd(), &mut lh, hdr.local_header_begin).unwrap();
+                hdr.sync_state = CUBESTOR_SYNC_SYNCED;
+                hdr.local_flags &= !CUBESTOR_L_F_FALLBACK;
+                hdr.local_flags |= CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
+                local_header_update(&mut lh, &hdr);
+                pwrite_full(ext_fd.as_raw_fd(), &lh, hdr.local_header_begin).unwrap();
+            },
         );
-
-        {
-            let ro = state2.open_session("vol-sync", true).unwrap();
-            let ext_fd = crate::io_util::open_path(
-                &local2.join("vol-sync"),
-                libc::O_RDWR | libc::O_CLOEXEC,
-                0,
-            )
-            .unwrap();
-            let mut hdr2 = read_header(ext_fd.as_raw_fd()).unwrap();
-            assert_ne!(hdr2.local_flags & CUBESTOR_L_F_FALLBACK, 0);
-            let flags_lock =
-                super::super::LocalFlagsLock::acquire(&ext_fd, hdr2.local_header_begin).unwrap();
-
-            let (started_tx, started_rx) = mpsc::channel();
-            let (done_tx, done_rx) = mpsc::channel();
-            let state2_bg = Arc::clone(&state2);
-            let worker = std::thread::spawn(move || {
-                started_tx.send(()).unwrap();
-                let res = state2_bg.set_local_flags("vol-sync", CUBESTOR_L_F_READONLY);
-                done_tx.send(res).unwrap();
-            });
-
-            started_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("worker thread did not start");
-            assert!(
-                matches!(
-                    done_rx.recv_timeout(Duration::from_millis(150)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ),
-                "read-only set_local_flags must block while sync_images holds LocalFlagsLock"
-            );
-
-            // Simulate sync_images rewriting the 4 KiB local header under LocalFlagsLock.
-            let mut lh = [0u8; CUBESTOR_HEADER_SIZE];
-            pread_full(ext_fd.as_raw_fd(), &mut lh, hdr2.local_header_begin).unwrap();
-            hdr2.sync_state = CUBESTOR_SYNC_SYNCED;
-            hdr2.local_flags &= !CUBESTOR_L_F_FALLBACK;
-            hdr2.local_flags |= CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
-            local_header_store(&mut lh, &hdr2);
-            pwrite_full(ext_fd.as_raw_fd(), &lh, hdr2.local_header_begin).unwrap();
-            drop(flags_lock);
-
-            done_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("set_local_flags did not finish after LocalFlagsLock release")
-                .unwrap();
-            worker.join().unwrap();
-            drop(ro);
-        }
-
-        let f2 = OpenOptions::new()
-            .read(true)
-            .open(local2.join("vol-sync"))
-            .unwrap();
-        let final_hdr = read_header(f2.as_raw_fd()).unwrap();
         assert_eq!(final_hdr.sync_state, CUBESTOR_SYNC_SYNCED);
         assert_eq!(
             final_hdr.local_flags & (CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE),
