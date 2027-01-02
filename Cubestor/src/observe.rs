@@ -21,13 +21,16 @@
 
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::io_util::{classify_accept_error, should_log_rate_limited, AcceptErrorAction};
 use crate::stats::{self, VolumeStats};
 
 const SLOW: Duration = Duration::from_millis(100);
@@ -1148,68 +1151,372 @@ fn latency(out: &mut String, name: &str, buckets: &[AtomicU64; 5]) {
     out.push('\n');
 }
 
+const METRICS_MAX_CONNS: usize = 32;
+const METRICS_MAX_ACCEPTS_PER_TICK: usize = METRICS_MAX_CONNS * 2;
+const METRICS_MAX_REQ_BYTES: usize = 4096;
+const METRICS_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const METRICS_ACCEPT_BACKOFF: Duration = Duration::from_millis(25);
+
+const NOT_FOUND_RESPONSE: &[u8] =
+    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const BAD_REQUEST_RESPONSE: &[u8] =
+    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const SERVICE_UNAVAILABLE_RESPONSE: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+enum MetricsConnState {
+    Reading { buf: Vec<u8> },
+    Writing { buf: Vec<u8>, offset: usize },
+}
+
+enum ConnAction {
+    Keep,
+    Close,
+}
+
+struct MetricsConn {
+    stream: TcpStream,
+    state: MetricsConnState,
+    deadline: Instant,
+}
+
+impl MetricsConn {
+    fn new(stream: TcpStream, deadline: Instant) -> Self {
+        Self {
+            stream,
+            state: MetricsConnState::Reading { buf: Vec::new() },
+            deadline,
+        }
+    }
+
+    fn poll_events(&self) -> libc::c_short {
+        match self.state {
+            MetricsConnState::Reading { .. } => libc::POLLIN,
+            MetricsConnState::Writing { .. } => libc::POLLOUT,
+        }
+    }
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+fn build_metrics_response(request_line: &[u8]) -> Vec<u8> {
+    let Ok(first_line) = std::str::from_utf8(request_line) else {
+        return BAD_REQUEST_RESPONSE.to_vec();
+    };
+    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+    if path == "/metrics" || path.starts_with("/metrics?") {
+        let body = render();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let mut resp = Vec::with_capacity(header.len() + body.len());
+        resp.extend_from_slice(header.as_bytes());
+        resp.extend_from_slice(body.as_bytes());
+        resp
+    } else {
+        NOT_FOUND_RESPONSE.to_vec()
+    }
+}
+
+fn drain_nonblocking(fd: libc::c_int) {
+    let mut drain = [0u8; 4096];
+    for _ in 0..16 {
+        // SAFETY: `fd` is a valid open socket descriptor and `drain` is a valid mutable buffer.
+        let rc = unsafe {
+            libc::recv(
+                fd,
+                drain.as_mut_ptr().cast(),
+                drain.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if rc <= 0 {
+            break;
+        }
+    }
+}
+
+fn close_metrics_conn(conn: MetricsConn) {
+    let fd = conn.stream.as_raw_fd();
+    let _ = conn.stream.shutdown(Shutdown::Write);
+    drain_nonblocking(fd);
+    drop(conn);
+}
+
+fn reject_service_unavailable(stream: TcpStream) {
+    let fd = stream.as_raw_fd();
+    drain_nonblocking(fd);
+    // SAFETY: `fd` is a valid open socket descriptor and `SERVICE_UNAVAILABLE_RESPONSE` is a valid buffer.
+    unsafe {
+        let _ = libc::send(
+            fd,
+            SERVICE_UNAVAILABLE_RESPONSE.as_ptr().cast(),
+            SERVICE_UNAVAILABLE_RESPONSE.len(),
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        );
+    }
+    let _ = stream.shutdown(Shutdown::Write);
+    drain_nonblocking(fd);
+    drop(stream);
+}
+
+fn drive_write(conn: &mut MetricsConn) -> ConnAction {
+    let MetricsConnState::Writing { buf, offset } = &mut conn.state else {
+        return ConnAction::Keep;
+    };
+    let fd = conn.stream.as_raw_fd();
+    while *offset < buf.len() {
+        let rem = &buf[*offset..];
+        // SAFETY: `fd` is a valid open socket descriptor and `rem` is a valid byte slice.
+        let rc = unsafe {
+            libc::send(
+                fd,
+                rem.as_ptr().cast(),
+                rem.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if rc > 0 {
+            *offset += rc as usize;
+            continue;
+        }
+        if rc == 0 {
+            return ConnAction::Close;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return ConnAction::Keep;
+        }
+        return ConnAction::Close;
+    }
+    ConnAction::Close
+}
+
+fn drive_read(conn: &mut MetricsConn, now: Instant) -> ConnAction {
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = match conn.stream.read(&mut tmp) {
+            Ok(0) => return ConnAction::Close,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return ConnAction::Keep,
+            Err(_) => return ConnAction::Close,
+        };
+        let MetricsConnState::Reading { buf } = &mut conn.state else {
+            return ConnAction::Close;
+        };
+        let remaining = METRICS_MAX_REQ_BYTES.saturating_sub(buf.len());
+        let take = n.min(remaining);
+        buf.extend_from_slice(&tmp[..take]);
+        if let Some(crlf) = find_crlf(buf) {
+            let response = build_metrics_response(&buf[..crlf]);
+            conn.state = MetricsConnState::Writing {
+                buf: response,
+                offset: 0,
+            };
+            conn.deadline = now + METRICS_IO_TIMEOUT;
+            return drive_write(conn);
+        }
+        if buf.len() >= METRICS_MAX_REQ_BYTES {
+            conn.state = MetricsConnState::Writing {
+                buf: BAD_REQUEST_RESPONSE.to_vec(),
+                offset: 0,
+            };
+            conn.deadline = now + METRICS_IO_TIMEOUT;
+            return drive_write(conn);
+        }
+    }
+}
+
+fn compute_poll_timeout(
+    conns: &[MetricsConn],
+    accept_backoff_until: Option<Instant>,
+    now: Instant,
+) -> libc::c_int {
+    let mut next_deadline = accept_backoff_until;
+    for conn in conns {
+        next_deadline = Some(match next_deadline {
+            Some(cur) => cur.min(conn.deadline),
+            None => conn.deadline,
+        });
+    }
+    let Some(deadline) = next_deadline else {
+        return -1;
+    };
+    let rem = deadline.saturating_duration_since(now);
+    if rem.is_zero() {
+        0
+    } else {
+        rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+    }
+}
+
+fn metrics_event_loop(listener: TcpListener, wake_fd: Arc<OwnedFd>, stop: Arc<AtomicBool>) {
+    let mut conns: Vec<MetricsConn> = Vec::new();
+    let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(METRICS_MAX_CONNS + 2);
+    let mut accept_backoff_until: Option<Instant> = None;
+    let mut accept_errors = 0u64;
+
+    while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if let Some(until) = accept_backoff_until {
+            if now >= until {
+                accept_backoff_until = None;
+            }
+        }
+
+        pfds.clear();
+        pfds.push(libc::pollfd {
+            fd: wake_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        pfds.push(libc::pollfd {
+            fd: if accept_backoff_until.is_some() {
+                -1
+            } else {
+                listener.as_raw_fd()
+            },
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for conn in &conns {
+            pfds.push(libc::pollfd {
+                fd: conn.stream.as_raw_fd(),
+                events: conn.poll_events(),
+                revents: 0,
+            });
+        }
+
+        let timeout_ms = compute_poll_timeout(&conns, accept_backoff_until, now);
+        // SAFETY: `pfds` points to `pfds.len()` valid `libc::pollfd` structs.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            warn(format_args!("metrics poll failed: {err}"));
+            break;
+        }
+        if stop.load(Ordering::Acquire) || (pfds[0].revents & libc::POLLIN) != 0 {
+            break;
+        }
+
+        let now = Instant::now();
+        let mut idx = conns.len();
+        while idx > 0 {
+            idx -= 1;
+            let revents = pfds[2 + idx].revents;
+            let action = match conns[idx].state {
+                MetricsConnState::Reading { .. } => {
+                    if (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                        drive_read(&mut conns[idx], now)
+                    } else if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                        ConnAction::Close
+                    } else {
+                        ConnAction::Keep
+                    }
+                }
+                MetricsConnState::Writing { .. } => {
+                    if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        ConnAction::Close
+                    } else if (revents & libc::POLLOUT) != 0 {
+                        drive_write(&mut conns[idx])
+                    } else {
+                        ConnAction::Keep
+                    }
+                }
+            };
+            if matches!(action, ConnAction::Close) || now >= conns[idx].deadline {
+                let conn = conns.swap_remove(idx);
+                close_metrics_conn(conn);
+            }
+        }
+
+        if (pfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+            for _ in 0..METRICS_MAX_ACCEPTS_PER_TICK {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if conns.len() >= METRICS_MAX_CONNS {
+                            reject_service_unavailable(stream);
+                            continue;
+                        }
+                        if stream.set_nonblocking(true).is_err() {
+                            continue;
+                        }
+                        conns.push(MetricsConn::new(
+                            stream,
+                            Instant::now() + METRICS_IO_TIMEOUT,
+                        ));
+                    }
+                    Err(err) => match classify_accept_error(&err) {
+                        AcceptErrorAction::Break => break,
+                        AcceptErrorAction::Retry => continue,
+                        AcceptErrorAction::Backoff => {
+                            accept_errors += 1;
+                            if should_log_rate_limited(accept_errors) {
+                                warn(format_args!(
+                                    "metrics accept failed ({err}), backing off (errors_total={accept_errors})"
+                                ));
+                            }
+                            accept_backoff_until = Some(Instant::now() + METRICS_ACCEPT_BACKOFF);
+                            break;
+                        }
+                        AcceptErrorAction::Fatal => {
+                            warn(format_args!("metrics accept fatal error: {err}"));
+                            return;
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
 pub struct MetricsServer {
-    addr: std::net::SocketAddr,
-    stop: std::sync::Arc<AtomicBool>,
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    wake_fd: Arc<OwnedFd>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MetricsServer {
-    pub fn start(addr: std::net::SocketAddr) -> io::Result<Self> {
-        let listener = std::net::TcpListener::bind(addr)?;
+    pub fn start(addr: SocketAddr) -> io::Result<Self> {
+        let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let bound = listener.local_addr()?;
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let stop_flag = std::sync::Arc::clone(&stop);
+        // SAFETY: `eventfd` takes an initial counter and flags, returning a new fd or -1.
+        let raw_wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if raw_wake < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_wake >= 0` is a freshly created eventfd owned exclusively here.
+        let wake_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_wake) });
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let wake_thread = Arc::clone(&wake_fd);
         let handle = std::thread::Builder::new()
             .name("cubestor-metrics".into())
-            .spawn(move || {
-                use std::io::Read as _;
-                while !stop_flag.load(Ordering::Acquire) {
-                    let mut stream = match listener.accept() {
-                        Ok((stream, _)) => stream,
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(50));
-                            continue;
-                        }
-                        Err(_) => {
-                            std::thread::sleep(Duration::from_millis(50));
-                            continue;
-                        }
-                    };
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                    let mut req = [0u8; 512];
-                    let n = stream.read(&mut req).unwrap_or(0);
-                    let first_line = std::str::from_utf8(&req[..n])
-                        .ok()
-                        .and_then(|s| s.lines().next())
-                        .unwrap_or("");
-                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
-                    if path == "/metrics" || path.starts_with("/metrics?") {
-                        let body = render();
-                        let header = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(body.as_bytes());
-                    } else {
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                    }
-                }
-            })?;
+            .spawn(move || metrics_event_loop(listener, wake_thread, stop_flag))?;
         Ok(Self {
             addr: bound,
             stop,
+            wake_fd,
             handle: Some(handle),
         })
     }
 
-    pub fn local_addr(&self) -> std::net::SocketAddr {
+    pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
 }
@@ -1217,6 +1524,11 @@ impl MetricsServer {
 impl Drop for MetricsServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: `self.wake_fd` is a valid open eventfd and `one` is an 8-byte buffer.
+        unsafe {
+            let _ = libc::write(self.wake_fd.as_raw_fd(), one.as_ptr().cast(), one.len());
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -1354,15 +1666,151 @@ mod tests {
 
     #[test]
     fn metrics_http_server_serves_prometheus_text() {
-        use std::io::Read as _;
         let srv = MetricsServer::start("127.0.0.1:0".parse().unwrap()).unwrap();
-        let mut conn = std::net::TcpStream::connect(srv.local_addr()).unwrap();
+        let mut conn = TcpStream::connect(srv.local_addr()).unwrap();
         conn.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
         let mut resp = String::new();
         conn.read_to_string(&mut resp).unwrap();
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
         assert!(resp.contains("cubestor_nbd_connections_current "), "{resp}");
+    }
+
+    #[test]
+    fn metrics_http_server_handles_fragmented_request_and_not_found() {
+        let srv = MetricsServer::start("127.0.0.1:0".parse().unwrap()).unwrap();
+
+        let mut conn = TcpStream::connect(srv.local_addr()).unwrap();
+        conn.set_nodelay(true).unwrap();
+        conn.write_all(b"GET ").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        conn.write_all(b"/metrics?format=prom HTTP/1.1\r").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        conn.write_all(b"\nHost: localhost\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.contains("cubestor_nbd_connections_current "), "{resp}");
+
+        let mut conn404 = TcpStream::connect(srv.local_addr()).unwrap();
+        conn404
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp404 = String::new();
+        conn404.read_to_string(&mut resp404).unwrap();
+        assert!(
+            resp404.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{resp404}"
+        );
+    }
+
+    #[test]
+    fn metrics_http_server_stalled_client_does_not_block_scrapes_or_drop() {
+        let srv = MetricsServer::start("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = srv.local_addr();
+
+        // Open a stalled connection that sends only a partial request line and never finishes.
+        let mut stalled = TcpStream::connect(addr).unwrap();
+        stalled.set_nodelay(true).unwrap();
+        stalled.write_all(b"GET ").unwrap();
+
+        // Concurrent normal scrape must complete quickly without waiting for the 2s timeout.
+        let scrape_start = Instant::now();
+        let mut fast = TcpStream::connect(addr).unwrap();
+        fast.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        fast.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        fast.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(
+            scrape_start.elapsed() < Duration::from_millis(500),
+            "scrape blocked by stalled client: {:?}",
+            scrape_start.elapsed()
+        );
+
+        // Dropping MetricsServer while stalled connection is active must finish well under 200ms.
+        let drop_start = Instant::now();
+        drop(srv);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(200),
+            "drop(MetricsServer) took too long: {:?}",
+            drop_start.elapsed()
+        );
+        drop(stalled);
+    }
+
+    #[test]
+    fn metrics_http_server_rejects_oversized_request_line() {
+        let srv = MetricsServer::start("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut conn = TcpStream::connect(srv.local_addr()).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let junk = vec![b'A'; METRICS_MAX_REQ_BYTES + 256];
+        let _ = conn.write_all(&junk);
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "expected 400 Bad Request, got: {resp:?}"
+        );
+    }
+
+    #[test]
+    fn metrics_http_server_rejects_above_concurrency_limit() {
+        let srv = MetricsServer::start("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = srv.local_addr();
+
+        let mut stalled = Vec::with_capacity(METRICS_MAX_CONNS);
+        for _ in 0..METRICS_MAX_CONNS {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(b"GET ").unwrap();
+            stalled.push(s);
+        }
+
+        // Wait until all 32 stalled sockets have been accepted so the next connection hits 503.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut got_503 = false;
+        while Instant::now() < deadline {
+            let mut probe = TcpStream::connect(addr).unwrap();
+            probe
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let _ = probe.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let mut resp = String::new();
+            let _ = probe.read_to_string(&mut resp);
+            if resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n") {
+                got_503 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            got_503,
+            "expected 503 Service Unavailable at connection cap"
+        );
+
+        // Closing one stalled connection frees a slot for subsequent scrapes.
+        stalled.pop();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut got_200 = false;
+        while Instant::now() < deadline {
+            let mut probe = TcpStream::connect(addr).unwrap();
+            probe
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            probe
+                .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            probe.read_to_string(&mut resp).unwrap();
+            if resp.starts_with("HTTP/1.1 200 OK\r\n") {
+                got_200 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got_200, "expected 200 OK after freeing a connection slot");
+        drop(stalled);
     }
 
     #[test]
