@@ -25,7 +25,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cubestor::backend::local::{self, LocalBackend};
-use cubestor::frontend::nvme::{nqn_for_export, NvmeConfig, NvmeServer};
+use cubestor::frontend::nvme::{
+    nqn_for_export, NvmeConfig, NvmeServer, DEFAULT_H2C_TIMEOUT, DEFAULT_KATO_MS,
+    DEFAULT_MAX_CONTROLLERS, DEFAULT_MAX_KATO_MS,
+};
 
 #[test]
 #[ignore = "requires root and kernel /dev/nvme-fabrics"]
@@ -44,6 +47,10 @@ fn nvme_attach_lists_and_detaches_the_namespace() {
             readonly: false,
             io_queues: 2,
             max_io_size: None,
+            max_controllers: DEFAULT_MAX_CONTROLLERS,
+            default_kato_ms: DEFAULT_KATO_MS,
+            max_kato_ms: DEFAULT_MAX_KATO_MS,
+            h2c_timeout: DEFAULT_H2C_TIMEOUT,
         },
         Arc::new(backend),
     )

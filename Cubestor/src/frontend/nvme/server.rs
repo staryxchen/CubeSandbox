@@ -24,8 +24,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use super::controller::Target;
+use super::controller::{Target, MAX_CONTROLLERS};
 use super::pool::{HandshakeError, PoolShared, WorkerPool};
 use super::wire;
 use crate::core::{Backend, Error, Frontend, Result};
@@ -44,6 +45,10 @@ pub struct NvmeConfig {
     pub readonly: bool,
     pub io_queues: u16,
     pub max_io_size: Option<u32>,
+    pub max_controllers: usize,
+    pub default_kato_ms: u32,
+    pub max_kato_ms: u32,
+    pub h2c_timeout: Duration,
 }
 
 pub struct NvmeServer {
@@ -77,6 +82,20 @@ impl NvmeServer {
                 crate::frontend::MAX_FRONTEND_IO_QUEUES
             )));
         }
+        if cfg.max_controllers == 0 || cfg.max_controllers > MAX_CONTROLLERS {
+            return Err(Error::einval(format!(
+                "nvme max-controllers must be in 1..={MAX_CONTROLLERS}"
+            )));
+        }
+        if cfg.default_kato_ms == 0 {
+            return Err(Error::einval("nvme default_kato_ms must be > 0"));
+        }
+        if cfg.max_kato_ms < cfg.default_kato_ms {
+            return Err(Error::einval("nvme max_kato_ms must be >= default_kato_ms"));
+        }
+        if cfg.h2c_timeout.is_zero() {
+            return Err(Error::einval("nvme h2c_timeout must be > 0"));
+        }
         let listener = TcpListener::bind(cfg.listen).map_err(|e| Error::from_io("bind nvme", e))?;
         raise_listen_backlog(listener.as_raw_fd(), listen_backlog_for_queue(accept_queue))
             .map_err(|e| Error::from_io("nvme listen backlog", e))?;
@@ -98,18 +117,21 @@ impl NvmeServer {
             }
             None => wire::MAX_TRANSFER,
         };
-        let pool = WorkerPool::start(threads, cfg.conn_batch)
+        let pool = WorkerPool::start_with_h2c_timeout(threads, cfg.conn_batch, cfg.h2c_timeout)
             .map_err(|e| Error::from_io("start nvme workers", e))?;
-        let target = Target::new(
+        let target = Target::new_with_limits(
             Arc::clone(&backend),
             cfg.readonly,
             max_io_queues,
             max_transfer,
             bound,
+            cfg.max_controllers,
+            cfg.default_kato_ms,
+            cfg.max_kato_ms,
         );
         observe::info(format_args!(
-            "nvme listening {bound} threads {threads} accept-queue {accept_queue} io-queues {} max-io-queues {max_io_queues} max-io-size {max_transfer} readonly {}",
-            cfg.io_queues, cfg.readonly
+            "nvme listening {bound} threads {threads} accept-queue {accept_queue} io-queues {} max-io-queues {max_io_queues} max-io-size {max_transfer} max-controllers {} readonly {}",
+            cfg.io_queues, cfg.max_controllers, cfg.readonly
         ));
 
         let mut fds = [-1 as RawFd; 2];
@@ -276,6 +298,8 @@ fn accept_loop(
 
 #[cfg(test)]
 mod tests {
+    use super::super::controller::{DEFAULT_KATO_MS, DEFAULT_MAX_CONTROLLERS, DEFAULT_MAX_KATO_MS};
+    use super::super::pool::DEFAULT_H2C_TIMEOUT;
     use super::*;
     use crate::core::Session;
     use std::io::Write;
@@ -307,6 +331,10 @@ mod tests {
                 readonly: false,
                 io_queues: 1,
                 max_io_size: None,
+                max_controllers: DEFAULT_MAX_CONTROLLERS,
+                default_kato_ms: DEFAULT_KATO_MS,
+                max_kato_ms: DEFAULT_MAX_KATO_MS,
+                h2c_timeout: DEFAULT_H2C_TIMEOUT,
             },
             Arc::new(DummyBackend),
         )
@@ -368,6 +396,10 @@ mod tests {
                 readonly: false,
                 io_queues: 1,
                 max_io_size: None,
+                max_controllers: DEFAULT_MAX_CONTROLLERS,
+                default_kato_ms: DEFAULT_KATO_MS,
+                max_kato_ms: DEFAULT_MAX_KATO_MS,
+                h2c_timeout: DEFAULT_H2C_TIMEOUT,
             },
             Arc::new(OrderBackend {
                 events: Arc::clone(&events),

@@ -21,18 +21,20 @@ mod control;
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::controller::{mono_ms, AttachedQueue, Controller, Target};
 use super::exec::{self, IoJob, Pending, Step};
 use super::wire::{self, PooledPdu};
 use crate::frontend::defer::TimerWheel;
-use crate::io_util::{ACCEPT_WORKERS_MAX, ACCEPT_WORKERS_MIN};
+use crate::io_util::{should_log_rate_limited, ACCEPT_WORKERS_MAX, ACCEPT_WORKERS_MIN};
 use crate::observe;
 use crate::ratelimit::DeferGuard;
+
+pub const DEFAULT_H2C_TIMEOUT: Duration = Duration::from_secs(30);
 
 const WAKE_ID: u64 = u64::MAX;
 const TIMER_ID: u64 = u64::MAX - 1;
@@ -92,6 +94,8 @@ pub(super) struct PoolShared {
     #[cfg(test)]
     io_queue_scans: AtomicUsize,
     conn_batch: usize,
+    h2c_timeout: Duration,
+    h2c_timeouts: AtomicU64,
     wheel: TimerWheel,
 }
 
@@ -129,7 +133,12 @@ fn watch(epfd: RawFd, op: i32, fd: RawFd, token: u64, events: i32) -> io::Result
 }
 
 impl WorkerPool {
+    #[cfg(test)]
     fn new(conn_batch: usize) -> io::Result<Self> {
+        Self::new_with_h2c_timeout(conn_batch, DEFAULT_H2C_TIMEOUT)
+    }
+
+    fn new_with_h2c_timeout(conn_batch: usize, h2c_timeout: Duration) -> io::Result<Self> {
         // SAFETY: each successful creation returns a new, uniquely owned fd.
         let (io, control, eventfd, kato_fd) = unsafe {
             let create = |fd| {
@@ -188,6 +197,12 @@ impl WorkerPool {
             #[cfg(test)]
             io_queue_scans: AtomicUsize::new(0),
             conn_batch: conn_batch.max(1),
+            h2c_timeout: if h2c_timeout.is_zero() {
+                DEFAULT_H2C_TIMEOUT
+            } else {
+                h2c_timeout
+            },
+            h2c_timeouts: AtomicU64::new(0),
             wheel,
         });
         Ok(Self {
@@ -196,8 +211,17 @@ impl WorkerPool {
         })
     }
 
+    #[cfg(test)]
     pub fn start(threads: usize, conn_batch: usize) -> io::Result<Self> {
-        let mut pool = Self::new(conn_batch)?;
+        Self::start_with_h2c_timeout(threads, conn_batch, DEFAULT_H2C_TIMEOUT)
+    }
+
+    pub fn start_with_h2c_timeout(
+        threads: usize,
+        conn_batch: usize,
+        h2c_timeout: Duration,
+    ) -> io::Result<Self> {
+        let mut pool = Self::new_with_h2c_timeout(conn_batch, h2c_timeout)?;
         // Reuse the former handshake thread budget. --threads remains the
         // number of I/O workers, including for very small configurations.
         for (control, count) in [
@@ -838,6 +862,7 @@ impl PoolShared {
 fn expire_keep_alive(shared: &PoolShared, now_ms: u64) {
     let mut expired = Vec::new();
     let mut peers = HashMap::new();
+    let mut live_io = Vec::new();
     {
         let table = read_table(&shared.table);
         let conns = || table.slots.iter().filter_map(|s| s.entry.as_ref());
@@ -851,6 +876,9 @@ fn expire_keep_alive(shared: &PoolShared, now_ms: u64) {
                     peers.insert(Arc::as_ptr(ctrl), Vec::new());
                 }
             } else if ctrl.alive.load(Ordering::Acquire) {
+                if !conn.closing.load(Ordering::Acquire) {
+                    live_io.push(Arc::clone(conn));
+                }
                 continue;
             }
             // Also sweep orphan I/O queues so they cannot pin volume locks.
@@ -901,6 +929,31 @@ fn expire_keep_alive(shared: &PoolShared, now_ms: u64) {
             ));
         }
         conn.initiate_close();
+    }
+    let now = Instant::now();
+    for conn in live_io {
+        let mut runtime = lock(&conn.runtime);
+        let h2c_expired = runtime.pendings.iter().any(|slot| {
+            slot.as_ref()
+                .is_some_and(|p| now.saturating_duration_since(p.updated_at) >= shared.h2c_timeout)
+        });
+        if h2c_expired {
+            for slot in &mut runtime.pendings {
+                *slot = None;
+            }
+            runtime.pending_perf.fill(None);
+            drop(runtime);
+            let total = shared.h2c_timeouts.fetch_add(1, Ordering::Relaxed) + 1;
+            if should_log_rate_limited(total) {
+                observe::warn(format_args!(
+                    "nvme controller {} io queue {} closed: H2C transfer timeout ({}ms, timeouts_total={total})",
+                    conn.queue.controller.cntlid,
+                    conn.queue.qid,
+                    shared.h2c_timeout.as_millis()
+                ));
+            }
+            conn.initiate_close();
+        }
     }
 }
 
@@ -1064,8 +1117,12 @@ mod tests {
 
         // Drive both sweeps with synthetic timestamps. The real timer is
         // nowhere near expiry and cannot race either assertion.
+        // KATO 0 falls back to DEFAULT_KATO_MS (60_000 ms), so queued commands
+        // only defer expiry up to 2 * DEFAULT_KATO_MS.
         ctrl.set_kato(0);
-        assert!(!ctrl.within_queued_command_window(0));
+        let fallback_now = mono_ms();
+        assert!(ctrl.within_queued_command_window(fallback_now + 120_000));
+        assert!(!ctrl.within_queued_command_window(fallback_now + 120_001));
         ctrl.set_kato(60_000);
         idle.set_kato(60_000);
         let now = mono_ms();
@@ -1601,5 +1658,78 @@ mod tests {
             pool.shutdown();
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn expire_keep_alive_evicts_stalled_h2c_pending_write() {
+        let dir = temp_dir("h2c-timeout");
+        local::create(&dir, "disk", 1024 * 1024, 0, 4096).unwrap();
+        let backend = Arc::new(LocalBackend::open(&dir, false).unwrap());
+        let target = Target::new(
+            backend,
+            false,
+            4,
+            wire::MAX_TRANSFER,
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let h2c_timeout = Duration::from_millis(50);
+        let mut pool = WorkerPool::start_with_h2c_timeout(1, 4, h2c_timeout).unwrap();
+        let hub = pool.hub();
+        let nqn = nqn_for_export("disk").unwrap();
+
+        let (admin_sqe, admin_data) = connect_sqe_and_data(&nqn, 0, 0xffff);
+        let admin_queue = target.connect(&admin_sqe, &admin_data).queue.unwrap();
+        let cntlid = admin_queue.controller.cntlid;
+        let (admin_srv, _admin_cli) = socket_pair();
+        hub.register(admin_srv, Arc::clone(&target), admin_queue)
+            .unwrap();
+
+        let (io_sqe, io_data) = connect_sqe_and_data(&nqn, 1, cntlid);
+        let io_queue = target.connect(&io_sqe, &io_data).queue.unwrap();
+        let (io_srv, _io_cli) = socket_pair();
+        hub.register(io_srv, Arc::clone(&target), io_queue).unwrap();
+
+        // Plant a stalled Pending H2C write with an allocated AlignedBuf older than h2c_timeout.
+        let io_conn = read_table(&hub.table)
+            .slots
+            .iter()
+            .filter_map(|s| s.entry.as_ref())
+            .find(|c| c.queue.qid == 1)
+            .cloned()
+            .expect("io connection registered");
+        {
+            let mut runtime = lock(&io_conn.runtime);
+            runtime.pendings[0] = Some(Pending {
+                cid: 7,
+                offset: 0,
+                len: 4096,
+                fua: false,
+                filled: 1024,
+                updated_at: Instant::now() - Duration::from_secs(1),
+                buf: crate::io_util::AlignedBuf::new(4096),
+            });
+        }
+
+        expire_keep_alive(&hub, mono_ms());
+
+        assert!(
+            lock(&io_conn.runtime).pendings[0].is_none(),
+            "stalled H2C pending slot and AlignedBuf must be cleared"
+        );
+        assert!(
+            io_conn.closing.load(Ordering::Acquire),
+            "stalled H2C I/O connection must be closed"
+        );
+        // Only the Admin connection remains in the slot table.
+        let live = read_table(&hub.table)
+            .slots
+            .iter()
+            .filter(|s| s.entry.is_some())
+            .count();
+        assert_eq!(live, 1);
+
+        drop(io_conn);
+        pool.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
