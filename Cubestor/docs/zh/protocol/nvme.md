@@ -19,7 +19,7 @@ NVMe 前端同样把块命令换成卷上的一段字节。它走 NVMe over Fabr
 
 卷名无法放进这个 NQN 时，`attach` 直接失败。Discovery 和 I/O 控制器分开连接。I/O 控制器固定暴露 nsid 1，对应这一个导出。
 
-`cubestorcli attach` 在 overlay 上会先补齐 local 文件，再直接通过内核 `/dev/nvme-fabrics` 连接（等价于 `nvme connect -t tcp -a <ip> -s <port> -n <nqn>`，不依赖外部 `nvme-cli`）。`--reconnect-delay`、`--ctrl-loss-tmo`、`--keep-alive-tmo`、`--io-queues` 分别对应内核参数 `reconnect_delay`、`ctrl_loss_tmo`、`keep_alive_tmo`、`nr_io_queues`。`--readonly` 在命名空间出现之后对该块设备 `BLKROSET`。卸载通过 sysfs `delete_controller` 断开对应控制器。
+`cubestorcli attach` 在 overlay 上会先补齐 local 文件，再直接通过内核 `/dev/nvme-fabrics` 连接，不依赖外部 `nvme-cli`。`--reconnect-delay`、`--ctrl-loss-tmo`、`--keep-alive-tmo`、`--io-queues` 分别对应内核参数 `reconnect_delay`、`ctrl_loss_tmo`、`keep_alive_tmo`、`nr_io_queues`。`--readonly` 在命名空间出现之后对该块设备 `BLKROSET`。卸载通过 sysfs `delete_controller` 断开对应控制器。
 
 ## Fabrics 与属性
 
@@ -29,7 +29,9 @@ NVMe 前端同样把块命令换成卷上的一段字节。它走 NVMe over Fabr
 
 并发活跃控制器数量受 `max-controllers` 限制（默认 `256`，有效范围 `1..=65534`）。超出上限的 Admin Connect 请求会在打开后端卷之前直接返回 `CTRL_BUSY`（`0x181 | 0x4000`）拒绝。
 
-Keep Alive 超时由 `KATO` 决定。在 Connect 或 Set Features（FID `0x0F`）中传入 `0` 不会禁用保活，服务端会回退为默认值 `60_000` ms（60 秒），超过 `600_000` ms（600 秒）的值会被钳位到 `600_000` ms；Get Features（FID `0x0F`）返回实际生效的非零 KATO。收到命令会更新活动时间。超时时若同一控制器的 I/O 套接字上已有完整的命令报文等待处理，最多宽限一个额外的 KATO。检查不会消费报文或刷新活动时间，半包不能获得宽限。到期后关闭控制器及其 I/O 队列。
+`cubestorcli attach` 默认向内核传入 `keep_alive_tmo=120`（秒），可用 `--keep-alive-tmo` 覆盖。Linux 在卸载时先停止发送心跳，再注销块设备，最后才发送关闭控制器的命令。较长的超时可降低并发卸载时服务端提前断开连接的风险，但也可能延迟发现失联主机。
+
+实际保活超时由连接时协商的 `KATO` 决定。在 Connect 或 Set Features（FID `0x0F`）中传入 `0` 不会禁用保活：服务端会回退为默认值 `60_000` ms（60 秒），超过 `600_000` ms（600 秒）的值会被钳位到 `600_000` ms（在非发现控制器上，Linux 也可能将命令行传入的 `0` 替换为内核默认值）；Get Features（FID `0x0F`）返回实际生效的非零 KATO。收到命令会更新活动时间。超时时若同一控制器的 I/O 套接字上已有完整的命令报文等待处理，最多宽限一个额外的 KATO。检查不会消费报文或刷新活动时间，半包不能获得宽限。到期后关闭控制器及其 I/O 队列。
 
 定时器每秒触发一次握手、保活以及 H2C 传输停滞超时检查。如果所有控制线程都阻塞在打开卷的操作上，这些超时检查和其他控制器的卷锁释放都可能推迟。
 
