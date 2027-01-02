@@ -2378,6 +2378,14 @@ fn try_stage_shared_volume(
     Ok(staged)
 }
 
+struct SharedVolumeLockGuard<'a>(&'a dyn SharedVolume);
+
+impl Drop for SharedVolumeLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn publish_staged_volume(
     store: &dyn SharedStore,
     name: &str,
@@ -2386,12 +2394,27 @@ fn publish_staged_volume(
     let volume = store
         .open_volume(name, true)
         .map_err(|error| store_open_error(&format!("open shared {name}"), error))?;
+    match volume.lock_exclusive(true) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(
+                Error::ebusy(format!("shared {name} is in use")).with_code(ErrorCode::VolumeBusy)
+            );
+        }
+        Err(error) => return Err(io_error(format!("flock shared {name}"), error)),
+    }
+    let _lock_guard = SharedVolumeLockGuard(volume.as_ref());
     let len = fs::metadata(staged)
         .map_err(|error| io_error(format!("stat {}", staged.display()), error))?
         .len();
-    volume
-        .set_size(len)
-        .map_err(|error| io_error(format!("truncate shared {name}"), error))?;
+    let remote_len = volume
+        .get_size()
+        .map_err(|error| io_error(format!("stat shared {name}"), error))?;
+    if remote_len != len {
+        volume
+            .set_size(len)
+            .map_err(|error| io_error(format!("truncate shared {name}"), error))?;
+    }
     let fd = open_path(staged, libc::O_RDONLY | libc::O_CLOEXEC, 0)
         .map_err(|error| io_error(format!("open {}", staged.display()), error))?;
     copy_fd_extents_to_volume(fd.as_raw_fd(), volume.as_ref(), 4096, len, name)?;
@@ -6621,6 +6644,43 @@ fn reject_bad_map(fd: RawFd, info: &CubestorHeader, path: &str, shared_alloc: Op
     }
 }
 
+fn try_check_overlay_store(
+    local_dir: &str,
+    store: &dyn SharedStore,
+    name: &str,
+    fix: bool,
+) -> cubestor::Result<cubestor::check::CheckResult> {
+    let staged = match try_stage_shared_volume(store, name, None) {
+        Ok(staged) => staged,
+        Err(StageSharedError::Header(error)) => {
+            return Ok(cubestor::check::CheckResult {
+                issues: vec![cubestor::check::Issue {
+                    path: format!("shared/{name}"),
+                    detail: format!("header: {}", error.message),
+                    fatal: true,
+                    repair: false,
+                    fixed: false,
+                }],
+                shared_modified: false,
+            });
+        }
+        Err(StageSharedError::Fatal(error)) => return Err(error),
+    };
+    let shared = staged.dir.join(name);
+    let local = PathBuf::from(path_join_str(local_dir, name));
+    let result = cubestor::check::check(
+        cubestor::check::Target::Overlay {
+            local: &local,
+            shared: &shared,
+        },
+        fix,
+    )?;
+    if fix && result.status_code() == 0 && result.shared_modified {
+        publish_staged_volume(store, name, &shared)?;
+    }
+    Ok(result)
+}
+
 fn check_overlay_store(local_dir: &str, store: &dyn SharedStore, name: &str, fix: bool) -> ! {
     if fix && export_name_mapped(name, &[local_dir]) {
         die_coded(
@@ -6629,46 +6689,10 @@ fn check_overlay_store(local_dir: &str, store: &dyn SharedStore, name: &str, fix
             format!("{name} is mapped; detach it before check --fix"),
         );
     }
-    let staged = match try_stage_shared_volume(store, name, None) {
-        Ok(staged) => staged,
-        Err(StageSharedError::Header(error)) => {
-            let result = cubestor::check::CheckResult {
-                issues: vec![cubestor::check::Issue {
-                    path: format!("shared/{name}"),
-                    detail: format!("header: {}", error.message),
-                    fatal: true,
-                    repair: false,
-                    fixed: false,
-                }],
-            };
-            print!("{}", result.render());
-            debug_report();
-            process::exit(result.status_code());
-        }
-        Err(StageSharedError::Fatal(error)) => die_error(error),
-    };
-    let shared = staged.dir.join(name);
-    let local = PathBuf::from(path_join_str(local_dir, name));
-    let result = match cubestor::check::check(
-        cubestor::check::Target::Overlay {
-            local: &local,
-            shared: &shared,
-        },
-        fix,
-    ) {
+    let result = match try_check_overlay_store(local_dir, store, name, fix) {
         Ok(result) => result,
-        Err(error) => {
-            drop(staged);
-            die_error(error);
-        }
+        Err(error) => die_error(error),
     };
-    if fix && result.status_code() == 0 {
-        if let Err(error) = publish_staged_volume(store, name, &shared) {
-            drop(staged);
-            die_error(error);
-        }
-    }
-    drop(staged);
     print!("{}", result.render());
     let code = result.status_code();
     if code != 0 {
@@ -16899,6 +16923,10 @@ end
                 Ok(())
             }
 
+            fn lock_exclusive(&self, _nonblock: bool) -> io::Result<bool> {
+                Ok(true)
+            }
+
             fn sync_data(&self) -> io::Result<()> {
                 Ok(())
             }
@@ -17109,5 +17137,511 @@ end
             }
             _ => panic!("malformed header must be Header error"),
         }
+    }
+
+    #[test]
+    fn check_overlay_store_gates_publish_and_locks_shared_volume() {
+        use cubestor::backend::overlay::shared::SharedCapabilities;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct MockFaults {
+            lock_busy: bool,
+            lock_errno: Option<i32>,
+            fail_write_at_errno: Option<i32>,
+            fail_zero_range_errno: Option<i32>,
+            fail_sync_data_on: Option<(usize, i32)>,
+            fail_sync_namespace_errno: Option<i32>,
+        }
+
+        struct MockState {
+            image: Vec<u8>,
+            ops: Vec<String>,
+            faults: MockFaults,
+            sync_data_calls: usize,
+        }
+
+        struct RecordingVolume {
+            state: Arc<Mutex<MockState>>,
+            writable: bool,
+        }
+
+        impl SharedVolume for RecordingVolume {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                let state = self.state.lock().unwrap();
+                let start = offset as usize;
+                let end = start + buf.len();
+                if end > state.image.len() {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                buf.copy_from_slice(&state.image[start..end]);
+                Ok(())
+            }
+
+            fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+                let mut state = self.state.lock().unwrap();
+                assert!(self.writable, "write_at called on read-only volume");
+                state.ops.push(format!("write_at:{offset}:{}", buf.len()));
+                if let Some(errno) = state.faults.fail_write_at_errno {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                let start = offset as usize;
+                let end = start + buf.len();
+                if end > state.image.len() {
+                    state.image.resize(end, 0);
+                }
+                state.image[start..end].copy_from_slice(buf);
+                Ok(())
+            }
+
+            fn get_size(&self) -> io::Result<u64> {
+                let mut state = self.state.lock().unwrap();
+                if self.writable {
+                    state.ops.push("get_size".to_string());
+                }
+                Ok(state.image.len() as u64)
+            }
+
+            fn set_size(&self, size_bytes: u64) -> io::Result<()> {
+                let mut state = self.state.lock().unwrap();
+                assert!(self.writable, "set_size called on read-only volume");
+                state.ops.push(format!("set_size:{size_bytes}"));
+                state.image.resize(size_bytes as usize, 0);
+                Ok(())
+            }
+
+            fn zero_range(&self, offset: u64, len: u64) -> io::Result<()> {
+                let mut state = self.state.lock().unwrap();
+                assert!(self.writable, "zero_range called on read-only volume");
+                state.ops.push(format!("zero_range:{offset}:{len}"));
+                if let Some(errno) = state.faults.fail_zero_range_errno {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                let start = offset as usize;
+                let end = (start + len as usize).min(state.image.len());
+                if start < end {
+                    state.image[start..end].fill(0);
+                }
+                Ok(())
+            }
+
+            fn sync_data(&self) -> io::Result<()> {
+                let mut state = self.state.lock().unwrap();
+                state.sync_data_calls += 1;
+                let n = state.sync_data_calls;
+                state.ops.push("sync_data".to_string());
+                if let Some((target, errno)) = state.faults.fail_sync_data_on {
+                    if n == target {
+                        return Err(io::Error::from_raw_os_error(errno));
+                    }
+                }
+                Ok(())
+            }
+
+            fn lock_exclusive(&self, nonblock: bool) -> io::Result<bool> {
+                let mut state = self.state.lock().unwrap();
+                state.ops.push(format!("lock_exclusive:{nonblock}"));
+                if let Some(errno) = state.faults.lock_errno {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                if state.faults.lock_busy {
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+
+            fn unlock(&self) -> io::Result<()> {
+                let mut state = self.state.lock().unwrap();
+                state.ops.push("unlock".to_string());
+                Ok(())
+            }
+        }
+
+        struct RecordingStore {
+            state: Arc<Mutex<MockState>>,
+        }
+
+        impl SharedStore for RecordingStore {
+            fn capabilities(&self) -> SharedCapabilities {
+                SharedCapabilities {
+                    shared_fallback: false,
+                }
+            }
+
+            fn open_volume(
+                &self,
+                _name: &str,
+                writable: bool,
+            ) -> cubestor::Result<Box<dyn SharedVolume>> {
+                let mut state = self.state.lock().unwrap();
+                state.ops.push(if writable {
+                    "open_rw".to_string()
+                } else {
+                    "open_ro".to_string()
+                });
+                Ok(Box::new(RecordingVolume {
+                    state: Arc::clone(&self.state),
+                    writable,
+                }))
+            }
+
+            fn list_volumes(&self) -> cubestor::Result<Vec<String>> {
+                Ok(vec!["vol".to_string()])
+            }
+
+            fn sync_namespace(&self) -> cubestor::Result<()> {
+                let mut state = self.state.lock().unwrap();
+                state.ops.push("sync_namespace".to_string());
+                if let Some(errno) = state.faults.fail_sync_namespace_errno {
+                    return Err(Error::new(errno, "injected sync_namespace failure"));
+                }
+                Ok(())
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "cubestorcli-check-publish-gate-{}-{}",
+            process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let local_dir = root.join("local");
+        fs::create_dir_all(&local_dir).unwrap();
+        let local_dir_str = local_dir.to_str().unwrap();
+
+        let mut sh_info =
+            CubestorHeader::with_block_size(4 << 20, "vol", "", CUBESTOR_BLOCK_SIZE).unwrap();
+        sh_info.uuid = cubestor::backend::overlay::format::new_volume_uuid().unwrap();
+        sh_info.global_flags |= CUBESTOR_G_F_FULL;
+        let expected_len = volume_image_len(
+            sh_info.chunk_meta_offset,
+            sh_info.chunk_meta_bytes,
+            sh_info.chunk_blocks,
+            sh_info.block_size,
+            sh_info.chunk_count,
+        ) as usize;
+
+        let make_shared_bytes = |extra_len: usize, orphan_alloc: bool| -> Vec<u8> {
+            let mut image = vec![0u8; expected_len + extra_len];
+            let mut hdr = [0u8; CUBESTOR_HEADER_SIZE];
+            sh_info.store(&mut hdr);
+            image[..CUBESTOR_HEADER_SIZE].copy_from_slice(&hdr);
+            if orphan_alloc {
+                image[sh_info.alloc_bitmap_begin as usize] = 1u8;
+            }
+            image
+        };
+
+        let write_local = |local_flags: u64| {
+            let mut loc_info = sh_info.clone();
+            loc_info.global_flags &= !CUBESTOR_G_F_FULL;
+            loc_info.local_header_present = true;
+            loc_info.sync_state = CUBESTOR_SYNC_UNSYNCED;
+            loc_info.local_flags = local_flags;
+            loc_info.alloc_loaded_pages = 1;
+            let lp = local_dir.join("vol");
+            let lf = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&lp)
+                .unwrap();
+            lf.set_len(expected_len as u64).unwrap();
+            let mut hdr = [0u8; CUBESTOR_HEADER_SIZE];
+            loc_info.store(&mut hdr);
+            pwrite_full(lf.as_raw_fd(), &hdr, 0).unwrap();
+            let mut lhdr = [0u8; CUBESTOR_HEADER_SIZE];
+            loc_info.store_local(&mut lhdr);
+            pwrite_full(lf.as_raw_fd(), &lhdr, loc_info.local_header_begin).unwrap();
+        };
+
+        // 1. Healthy shared + healthy local: zero writable open, lock, set_size, or write_at.
+        write_local(CUBESTOR_L_F_DELTA);
+        let state = Arc::new(Mutex::new(MockState {
+            image: make_shared_bytes(0, false),
+            ops: Vec::new(),
+            faults: MockFaults::default(),
+            sync_data_calls: 0,
+        }));
+        let store = RecordingStore {
+            state: Arc::clone(&state),
+        };
+        let res = try_check_overlay_store(local_dir_str, &store, "vol", true).unwrap();
+        assert_eq!(res.status_code(), 0, "{}", res.render());
+        assert!(!res.shared_modified);
+        assert_eq!(
+            res.render(),
+            "summary status clean issues 0 fixed 0 unrecoverable 0\n"
+        );
+        assert_eq!(state.lock().unwrap().ops, vec!["open_ro"]);
+
+        // 2. Healthy shared + local-only repair: zero writable open, lock, set_size, or write_at.
+        write_local(CUBESTOR_L_F_DELTA | CUBESTOR_L_F_RECLAIMABLE);
+        let state = Arc::new(Mutex::new(MockState {
+            image: make_shared_bytes(0, false),
+            ops: Vec::new(),
+            faults: MockFaults::default(),
+            sync_data_calls: 0,
+        }));
+        let store = RecordingStore {
+            state: Arc::clone(&state),
+        };
+        let res = try_check_overlay_store(local_dir_str, &store, "vol", true).unwrap();
+        assert_eq!(res.status_code(), 0, "{}", res.render());
+        assert!(!res.shared_modified);
+        assert_eq!(state.lock().unwrap().ops, vec!["open_ro"]);
+
+        // 3. Shared metadata repair (same length): lock_exclusive(true) -> get_size (skip set_size)
+        //    -> two-phase write + sync_data -> sync_namespace -> unlock.
+        write_local(CUBESTOR_L_F_DELTA);
+        let state = Arc::new(Mutex::new(MockState {
+            image: make_shared_bytes(0, true),
+            ops: Vec::new(),
+            faults: MockFaults::default(),
+            sync_data_calls: 0,
+        }));
+        let store = RecordingStore {
+            state: Arc::clone(&state),
+        };
+        let res = try_check_overlay_store(local_dir_str, &store, "vol", true).unwrap();
+        assert_eq!(res.status_code(), 0, "{}", res.render());
+        assert!(res.shared_modified);
+        {
+            let guard = state.lock().unwrap();
+            let ops = &guard.ops;
+            assert_eq!(ops[0], "open_ro");
+            assert_eq!(ops[1], "open_rw");
+            assert_eq!(ops[2], "lock_exclusive:true");
+            assert_eq!(ops[3], "get_size");
+            assert!(
+                !ops.iter().any(|op| op.starts_with("set_size:")),
+                "same-length repair must skip set_size, ops={ops:?}"
+            );
+            let sync_positions: Vec<usize> = ops
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, op)| (op == "sync_data").then_some(idx))
+                .collect();
+            assert_eq!(
+                sync_positions.len(),
+                2,
+                "expected two sync_data calls for two-phase publish, ops={ops:?}"
+            );
+            let header_write_pos = ops
+                .iter()
+                .position(|op| op == "write_at:0:4096")
+                .expect("phase-2 header write at offset 0");
+            assert!(
+                header_write_pos > sync_positions[0] && header_write_pos < sync_positions[1],
+                "header write must occur between phase-1 and phase-2 sync_data, ops={ops:?}"
+            );
+            assert_eq!(ops[ops.len() - 2], "sync_namespace");
+            assert_eq!(ops[ops.len() - 1], "unlock");
+            assert_eq!(
+                guard.image[sh_info.alloc_bitmap_begin as usize], 0,
+                "orphan alloc bit must be cleared in published shared volume"
+            );
+        }
+
+        // 4. Shared length repair (different length): set_size IS called, followed by unlock.
+        write_local(CUBESTOR_L_F_DELTA);
+        let state = Arc::new(Mutex::new(MockState {
+            image: make_shared_bytes(4096, false),
+            ops: Vec::new(),
+            faults: MockFaults::default(),
+            sync_data_calls: 0,
+        }));
+        let store = RecordingStore {
+            state: Arc::clone(&state),
+        };
+        let res = try_check_overlay_store(local_dir_str, &store, "vol", true).unwrap();
+        assert_eq!(res.status_code(), 0, "{}", res.render());
+        assert!(res.shared_modified);
+        {
+            let guard = state.lock().unwrap();
+            let ops = &guard.ops;
+            assert_eq!(ops[1], "open_rw");
+            assert_eq!(ops[2], "lock_exclusive:true");
+            assert_eq!(ops[3], "get_size");
+            assert_eq!(ops[4], format!("set_size:{expected_len}"));
+            assert_eq!(ops[ops.len() - 1], "unlock");
+            assert_eq!(guard.image.len(), expected_len);
+        }
+
+        // 5. Lock contention (Ok(false)) -> VolumeBusy (EBUSY), no get_size/set_size/write_at/unlock.
+        write_local(CUBESTOR_L_F_DELTA);
+        let state = Arc::new(Mutex::new(MockState {
+            image: make_shared_bytes(0, true),
+            ops: Vec::new(),
+            faults: MockFaults {
+                lock_busy: true,
+                ..MockFaults::default()
+            },
+            sync_data_calls: 0,
+        }));
+        let store = RecordingStore {
+            state: Arc::clone(&state),
+        };
+        let err = try_check_overlay_store(local_dir_str, &store, "vol", true).unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::VolumeBusy));
+        assert_eq!(err.errno, libc::EBUSY);
+        assert_eq!(
+            state.lock().unwrap().ops,
+            vec!["open_ro", "open_rw", "lock_exclusive:true"]
+        );
+        let json_busy =
+            format_error_json(err.code.unwrap(), err.errno, Some("check"), &err.message);
+        assert!(
+            json_busy.contains("\"code\":\"VOLUME_BUSY\"")
+                && json_busy.contains("\"errno_name\":\"EBUSY\"")
+                && json_busy.contains("\"command\":\"check\""),
+            "unexpected VolumeBusy JSON: {json_busy}"
+        );
+
+        // 6. Legacy plugin without control ops (lock_exclusive returns ENOTSUP).
+        write_local(CUBESTOR_L_F_DELTA);
+        let state = Arc::new(Mutex::new(MockState {
+            image: make_shared_bytes(0, true),
+            ops: Vec::new(),
+            faults: MockFaults {
+                lock_errno: Some(libc::ENOTSUP),
+                ..MockFaults::default()
+            },
+            sync_data_calls: 0,
+        }));
+        let store = RecordingStore {
+            state: Arc::clone(&state),
+        };
+        let err = try_check_overlay_store(local_dir_str, &store, "vol", true).unwrap_err();
+        assert_eq!(err.errno, libc::ENOTSUP);
+        assert_eq!(infer_error_code(err.errno), ErrorCode::Unsupported);
+        assert_eq!(
+            state.lock().unwrap().ops,
+            vec!["open_ro", "open_rw", "lock_exclusive:true"]
+        );
+
+        // 7. Fault injection on write_at, zero_range, sync_data, sync_namespace:
+        //    every failure returns the expected errno and unlocks via RAII guard.
+        let staged_path = root.join("staged-vol");
+        {
+            let sf = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&staged_path)
+                .unwrap();
+            sf.set_len(expected_len as u64).unwrap();
+            let mut hdr = [0u8; CUBESTOR_HEADER_SIZE];
+            sh_info.store(&mut hdr);
+            pwrite_full(sf.as_raw_fd(), &hdr, 0).unwrap();
+            // Write one non-zero data byte at chunk_meta_offset so phase 1 has both hole and data extents.
+            pwrite_full(sf.as_raw_fd(), &[1u8; 4096], sh_info.chunk_meta_offset).unwrap();
+        }
+        let fault_cases = [
+            (
+                "write_at_eio",
+                MockFaults {
+                    fail_write_at_errno: Some(libc::EIO),
+                    ..MockFaults::default()
+                },
+                libc::EIO,
+                ErrorCode::IoError,
+            ),
+            (
+                "write_at_enospc",
+                MockFaults {
+                    fail_write_at_errno: Some(libc::ENOSPC),
+                    ..MockFaults::default()
+                },
+                libc::ENOSPC,
+                ErrorCode::NoSpace,
+            ),
+            (
+                "zero_range_eio",
+                MockFaults {
+                    fail_zero_range_errno: Some(libc::EIO),
+                    ..MockFaults::default()
+                },
+                libc::EIO,
+                ErrorCode::IoError,
+            ),
+            (
+                "zero_range_enospc",
+                MockFaults {
+                    fail_zero_range_errno: Some(libc::ENOSPC),
+                    ..MockFaults::default()
+                },
+                libc::ENOSPC,
+                ErrorCode::NoSpace,
+            ),
+            (
+                "sync_data_1_eio",
+                MockFaults {
+                    fail_sync_data_on: Some((1, libc::EIO)),
+                    ..MockFaults::default()
+                },
+                libc::EIO,
+                ErrorCode::IoError,
+            ),
+            (
+                "sync_data_2_enospc",
+                MockFaults {
+                    fail_sync_data_on: Some((2, libc::ENOSPC)),
+                    ..MockFaults::default()
+                },
+                libc::ENOSPC,
+                ErrorCode::NoSpace,
+            ),
+            (
+                "sync_namespace_eio",
+                MockFaults {
+                    fail_sync_namespace_errno: Some(libc::EIO),
+                    ..MockFaults::default()
+                },
+                libc::EIO,
+                ErrorCode::IoError,
+            ),
+        ];
+
+        for (label, faults, expected_errno, expected_code) in fault_cases {
+            let state = Arc::new(Mutex::new(MockState {
+                image: make_shared_bytes(0, false),
+                ops: Vec::new(),
+                faults,
+                sync_data_calls: 0,
+            }));
+            let store = RecordingStore {
+                state: Arc::clone(&state),
+            };
+            let err = publish_staged_volume(&store, "vol", &staged_path).unwrap_err();
+            assert_eq!(err.errno, expected_errno, "{label}: {err}");
+            assert_eq!(
+                err.code.unwrap_or_else(|| infer_error_code(err.errno)),
+                expected_code,
+                "{label}: {err}"
+            );
+            let ops = &state.lock().unwrap().ops;
+            assert_eq!(
+                ops.last().map(String::as_str),
+                Some("unlock"),
+                "{label}: RAII guard must unlock on error, ops={ops:?}"
+            );
+            let json_err = format_error_json(
+                err.code.unwrap_or_else(|| infer_error_code(err.errno)),
+                err.errno,
+                Some("check"),
+                &err.message,
+            );
+            assert!(
+                json_err.contains(&format!("\"code\":\"{}\"", expected_code.as_str())),
+                "{label}: unexpected JSON error: {json_err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
