@@ -22,7 +22,10 @@ Limits:
 | Option payload length | max 16 KiB |
 | Option string length | max 4096 bytes |
 | Max request payload | 64 MiB |
-| Transmission-phase timeout | cleared once transmission begins |
+| Transmission-phase timeout | Handshake socket timeouts are cleared and idle connections have no idle timeout; in-progress partial frames (half headers or partial write payloads) and unflushed send queues have a 30 s transport stall timeout (`DEFAULT_STALL_TIMEOUT`, enforced via `TimerWheel`) |
+| Per-connection send queue | 64 MiB + 64 KiB (`DEFAULT_MAX_SEND_QUEUE_BYTES = MAX_REQUEST_SIZE + 64 KiB`), bounded FIFO `EPOLLOUT` queue |
+
+Once handshake completes, the server clears the handshake socket timeouts and switches the connection to `O_NONBLOCK` with an incremental request reader and a bounded per-connection FIFO `EPOLLOUT` send queue (`DEFAULT_MAX_SEND_QUEUE_BYTES = MAX_REQUEST_SIZE + 64 KiB`). Idle transmission connections are not timed out, while exceeding the 30 s transport stall timeout on a partial frame or unflushed send queue, or overflowing the send queue cap, closes the connection cleanly.
 
 ## Supported options
 

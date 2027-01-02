@@ -287,6 +287,19 @@ fn set_blocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: Kernel validates `fd` for `F_GETFL` / `F_SETFL`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Setting `O_NONBLOCK` on a valid open socket fd.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn set_tcp_nodelay(fd: RawFd) {
     let mut domain: i32 = 0;
     let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
@@ -410,6 +423,10 @@ fn serve_stream(
     match negotiated {
         Ok(Some(neg)) => {
             set_socket_timeout(stream.as_raw_fd(), 0);
+            if let Err(err) = set_nonblocking(stream.as_raw_fd()) {
+                observe::warn(format_args!("set nonblocking failed: {err}"));
+                return;
+            }
             if let Err(err) = pool.register(stream, neg) {
                 observe::warn(format_args!("register connection failed: {err}"));
             }
@@ -906,6 +923,154 @@ mod tests {
             h.join().expect("nbd burst client panicked");
         }
         drop(server);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tcp_stalled_half_frame_clients_do_not_starve_healthy_client() {
+        use super::super::protocol::{
+            NBD_CMD_READ, NBD_CMD_WRITE, NBD_OPT_GO, NBD_REQUEST_MAGIC, NBD_SIMPLE_REPLY_MAGIC,
+        };
+        use std::sync::{mpsc, Barrier};
+
+        let root = PathBuf::from(format!(
+            "/tmp/cubestor-nbd-tcp-stalled-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        local::create(&root, "disk", 256 * 1024, 0, 4096).unwrap();
+
+        let workers = 2usize;
+        let stalled_clients = workers * 3;
+        let backend = LocalBackend::open(&root, false).unwrap();
+        let server = NbdServer::start(
+            NbdConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                threads: Some(workers),
+                conn_batch: 4,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .unwrap();
+        let addr = server.listen_addr();
+
+        let handshake_go = |addr: SocketAddr| -> TcpStream {
+            let mut sock = TcpStream::connect(addr).unwrap();
+            sock.set_nodelay(true).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut hdr = [0u8; 18];
+            read_exact(&mut sock, &mut hdr);
+            let flags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+            sock.write_all(&flags.to_be_bytes()).unwrap();
+            let name = b"disk";
+            let mut go_data = Vec::new();
+            go_data.extend_from_slice(&(name.len() as u32).to_be_bytes());
+            go_data.extend_from_slice(name);
+            go_data.extend_from_slice(&0u16.to_be_bytes());
+            let mut opt = [0u8; 16];
+            opt[0..8].copy_from_slice(&NBD_NEW_VERSION.to_be_bytes());
+            opt[8..12].copy_from_slice(&NBD_OPT_GO.to_be_bytes());
+            opt[12..16].copy_from_slice(&(go_data.len() as u32).to_be_bytes());
+            sock.write_all(&opt).unwrap();
+            sock.write_all(&go_data).unwrap();
+            loop {
+                let mut oh = [0u8; 20];
+                read_exact(&mut sock, &mut oh);
+                let reply = u32::from_be_bytes(oh[12..16].try_into().unwrap());
+                let len = u32::from_be_bytes(oh[16..20].try_into().unwrap()) as usize;
+                if len > 0 {
+                    let mut body = vec![0u8; len];
+                    read_exact(&mut sock, &mut body);
+                }
+                if reply == NBD_REP_ACK {
+                    break;
+                }
+            }
+            sock
+        };
+
+        let barrier = Arc::new(Barrier::new(stalled_clients + 1));
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let done_rx = Arc::new(std::sync::Mutex::new(done_rx));
+        let mut stalled = Vec::with_capacity(stalled_clients);
+
+        for i in 0..stalled_clients {
+            let b = Arc::clone(&barrier);
+            let rx = Arc::clone(&done_rx);
+            stalled.push(thread::spawn(move || {
+                let mut sock = handshake_go(addr);
+                let mut req = [0u8; 28];
+                req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+                req[6..8].copy_from_slice(&NBD_CMD_WRITE.to_be_bytes());
+                req[8..16].copy_from_slice(&(i as u64).to_be_bytes());
+                req[24..28].copy_from_slice(&4096u32.to_be_bytes());
+                if i % 2 == 0 {
+                    sock.write_all(&req[..14]).unwrap();
+                } else {
+                    sock.write_all(&req).unwrap();
+                    sock.write_all(&[0xaa; 512]).unwrap();
+                }
+                b.wait();
+                let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                drop(sock);
+            }));
+        }
+
+        barrier.wait();
+
+        let (healthy_tx, healthy_rx) = mpsc::channel();
+        let healthy = thread::spawn(move || {
+            let mut sock = handshake_go(addr);
+            let payload = [0x42u8; 4096];
+            for i in 0..16u64 {
+                let off = i * 4096;
+                let mut wreq = [0u8; 28];
+                wreq[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+                wreq[6..8].copy_from_slice(&NBD_CMD_WRITE.to_be_bytes());
+                wreq[8..16].copy_from_slice(&(100 + i).to_be_bytes());
+                wreq[16..24].copy_from_slice(&off.to_be_bytes());
+                wreq[24..28].copy_from_slice(&4096u32.to_be_bytes());
+                sock.write_all(&wreq).unwrap();
+                sock.write_all(&payload).unwrap();
+                let mut rep = [0u8; 16];
+                read_exact(&mut sock, &mut rep);
+                assert_eq!(
+                    u32::from_be_bytes(rep[0..4].try_into().unwrap()),
+                    NBD_SIMPLE_REPLY_MAGIC
+                );
+                assert_eq!(u32::from_be_bytes(rep[4..8].try_into().unwrap()), 0);
+
+                let mut rreq = [0u8; 28];
+                rreq[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+                rreq[6..8].copy_from_slice(&NBD_CMD_READ.to_be_bytes());
+                rreq[8..16].copy_from_slice(&(200 + i).to_be_bytes());
+                rreq[16..24].copy_from_slice(&off.to_be_bytes());
+                rreq[24..28].copy_from_slice(&4096u32.to_be_bytes());
+                sock.write_all(&rreq).unwrap();
+                read_exact(&mut sock, &mut rep);
+                assert_eq!(u32::from_be_bytes(rep[4..8].try_into().unwrap()), 0);
+                let mut got = [0u8; 4096];
+                read_exact(&mut sock, &mut got);
+                assert_eq!(got, payload);
+            }
+            healthy_tx.send(()).unwrap();
+        });
+
+        healthy_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("healthy TCP NBD client was starved by stalled half-frame clients");
+        healthy.join().unwrap();
+
+        drop(done_tx);
+        for h in stalled {
+            h.join().unwrap();
+        }
+        server.shutdown();
         let _ = fs::remove_dir_all(&root);
     }
 
