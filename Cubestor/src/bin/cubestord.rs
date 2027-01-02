@@ -569,6 +569,7 @@ fn run() -> Result<i32, String> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
+    observe::start_async_logger();
     let AppConfig {
         common,
         frontend,
@@ -869,13 +870,15 @@ fn stop_child(child: &mut Child) -> i32 {
 }
 
 fn main() {
-    match run() {
-        Ok(code) => process::exit(code),
+    let code = match run() {
+        Ok(code) => code,
         Err(msg) => {
             eprintln!("cubestord: {msg}");
-            process::exit(1);
+            1
         }
-    }
+    };
+    observe::flush_logs();
+    process::exit(code);
 }
 
 #[test]

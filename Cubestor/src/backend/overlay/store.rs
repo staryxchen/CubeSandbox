@@ -937,7 +937,7 @@ fn verify_crc_value_with(
         }
         VerifyPolicy::Error => Err(Error::eio(message)),
         VerifyPolicy::Abort => {
-            observe::error(format_args!("{message}"));
+            observe::error_sync(format_args!("{message}"));
             std::process::abort()
         }
         VerifyPolicy::Fence => {

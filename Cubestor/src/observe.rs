@@ -25,13 +25,16 @@ use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::stats::{self, VolumeStats};
 
 const SLOW: Duration = Duration::from_millis(100);
 const STATS_POLL_MS: i32 = 10_000;
+const LOG_CHANNEL_CAP: usize = 1024;
+const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+const LOG_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -71,7 +74,10 @@ impl fmt::Display for Level {
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 static SYSLOG: AtomicBool = AtomicBool::new(false);
 static METRICS_ON: AtomicBool = AtomicBool::new(false);
-static LOG_FILE: OnceLock<Mutex<LogFile>> = OnceLock::new();
+static LOG_FILE_OPENED: AtomicBool = AtomicBool::new(false);
+static SYNC_LOG: Mutex<SyncLogState> = Mutex::new(SyncLogState::new());
+static DROPPED_LOGS: AtomicU64 = AtomicU64::new(0);
+static LOGGER: OnceLock<Option<AsyncLogger>> = OnceLock::new();
 static STATS_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn parse_level(value: &str) -> std::result::Result<Level, String> {
@@ -121,6 +127,20 @@ struct LogFile {
     last_check: std::time::Instant,
 }
 
+struct SyncLogState {
+    file: Option<LogFile>,
+    path: Option<PathBuf>,
+}
+
+impl SyncLogState {
+    const fn new() -> Self {
+        Self {
+            file: None,
+            path: None,
+        }
+    }
+}
+
 fn open_append(path: &Path) -> std::result::Result<File, String> {
     OpenOptions::new()
         .create(true)
@@ -151,16 +171,297 @@ fn refresh_log(log: &mut LogFile) {
     }
 }
 
+enum LogCommand {
+    Line {
+        level: Level,
+        text: String,
+    },
+    SyncLine {
+        level: Level,
+        text: String,
+        ack: mpsc::SyncSender<()>,
+    },
+    SetFile(LogFile),
+    Flush(mpsc::SyncSender<()>),
+    #[cfg(test)]
+    Gate {
+        entered: mpsc::SyncSender<()>,
+        release: mpsc::Receiver<()>,
+    },
+}
+
+struct AsyncLogger {
+    tx: mpsc::SyncSender<LogCommand>,
+    dropped: &'static AtomicU64,
+}
+
+impl AsyncLogger {
+    fn spawn(
+        cap: usize,
+        dropped: &'static AtomicU64,
+        rotate_check_interval: Duration,
+    ) -> Option<Self> {
+        let (tx, rx) = mpsc::sync_channel(cap);
+        std::thread::Builder::new()
+            .name("cubestor-log".into())
+            .spawn(move || {
+                run_log_worker(rx, dropped, rotate_check_interval);
+            })
+            .ok()?;
+        Some(Self { tx, dropped })
+    }
+
+    fn try_log(&self, level: Level, text: String) {
+        if self.tx.try_send(LogCommand::Line { level, text }).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn log_sync(&self, level: Level, text: String, timeout: Duration) -> Result<bool, String> {
+        let deadline = Instant::now() + timeout;
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let mut cmd = LogCommand::SyncLine {
+            level,
+            text,
+            ack: ack_tx,
+        };
+        loop {
+            match self.tx.try_send(cmd) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    cmd = returned;
+                    if Instant::now() >= deadline {
+                        let LogCommand::SyncLine { text, .. } = cmd else {
+                            unreachable!();
+                        };
+                        return Err(text);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(mpsc::TrySendError::Disconnected(returned)) => {
+                    let LogCommand::SyncLine { text, .. } = returned else {
+                        unreachable!();
+                    };
+                    return Err(text);
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        Ok(ack_rx.recv_timeout(remaining).is_ok())
+    }
+
+    fn set_file(&self, file: LogFile) -> std::result::Result<(), String> {
+        self.tx
+            .send(LogCommand::SetFile(file))
+            .map_err(|_| "log writer thread stopped".to_string())
+    }
+
+    fn set_file_or_return(&self, file: LogFile) -> std::result::Result<(), LogFile> {
+        self.tx.send(LogCommand::SetFile(file)).map_err(|err| {
+            let LogCommand::SetFile(file) = err.0 else {
+                unreachable!();
+            };
+            file
+        })
+    }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let mut cmd = LogCommand::Flush(ack_tx);
+        loop {
+            match self.tx.try_send(cmd) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    cmd = returned;
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ack_rx.recv_timeout(remaining).is_ok()
+    }
+}
+
+/// Start the background log writer thread.
+///
+/// Must be called after `daemonize()` / `fork()` so the process remains
+/// single-threaded across `fork()`. Before this is called (or if spawning the
+/// writer thread fails), `observe::log` writes synchronously.
+pub fn start_async_logger() {
+    LOGGER.get_or_init(|| {
+        let mut guard = SYNC_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        let logger = AsyncLogger::spawn(LOG_CHANNEL_CAP, &DROPPED_LOGS, LOG_ROTATE_CHECK_INTERVAL)?;
+        if let Some(file) = guard.file.take() {
+            if let Err(returned) = logger.set_file_or_return(file) {
+                guard.file = Some(returned);
+                return None;
+            }
+        }
+        Some(logger)
+    });
+}
+
+fn write_syslog(level: Level, text: &str) {
+    if SYSLOG.load(Ordering::Relaxed) {
+        if let Ok(c) = std::ffi::CString::new(text) {
+            // SAFETY: Format string is a static literal `c"%s"` and `c` is a valid C string.
+            unsafe {
+                libc::syslog(level.syslog(), c"%s".as_ptr(), c.as_ptr());
+            }
+        }
+    }
+}
+
+fn write_log_line(
+    log_file: &mut Option<LogFile>,
+    rotate_check_interval: Duration,
+    level: Level,
+    text: &str,
+) {
+    if let Some(ref mut file) = log_file {
+        if file.last_check.elapsed() >= rotate_check_interval {
+            refresh_log(file);
+        }
+        let _ = writeln!(file.file, "{text}");
+    } else {
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "{text}");
+    }
+    write_syslog(level, text);
+}
+
+fn write_sync_log_state(
+    state: &mut SyncLogState,
+    rotate_check_interval: Duration,
+    level: Level,
+    text: &str,
+) {
+    if state.file.is_some() {
+        write_log_line(&mut state.file, rotate_check_interval, level, text);
+        if let Some(ref mut file) = state.file {
+            let _ = file.file.flush();
+        }
+        return;
+    }
+    if let Some(ref path) = state.path {
+        if let Ok(mut file) = open_append(path) {
+            let _ = writeln!(file, "{text}");
+            let _ = file.flush();
+            write_syslog(level, text);
+            return;
+        }
+    }
+    write_log_line(&mut None, rotate_check_interval, level, text);
+    let _ = io::stderr().flush();
+}
+
+fn write_sync_log(level: Level, text: &str) {
+    let mut guard = SYNC_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    write_sync_log_state(&mut guard, LOG_ROTATE_CHECK_INTERVAL, level, text);
+}
+
+fn emit_dropped_summary(
+    log_file: &mut Option<LogFile>,
+    rotate_check_interval: Duration,
+    dropped: &AtomicU64,
+) {
+    let n = dropped.swap(0, Ordering::Relaxed);
+    if n > 0 {
+        let summary = format!("cubestord: warn: dropped {n} log messages (channel full)");
+        write_log_line(log_file, rotate_check_interval, Level::Warn, &summary);
+    }
+}
+
+fn run_log_worker(
+    rx: mpsc::Receiver<LogCommand>,
+    dropped: &'static AtomicU64,
+    rotate_check_interval: Duration,
+) {
+    let mut log_file: Option<LogFile> = None;
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            LogCommand::Line { level, text } => {
+                emit_dropped_summary(&mut log_file, rotate_check_interval, dropped);
+                write_log_line(&mut log_file, rotate_check_interval, level, &text);
+            }
+            LogCommand::SyncLine { level, text, ack } => {
+                emit_dropped_summary(&mut log_file, rotate_check_interval, dropped);
+                write_log_line(&mut log_file, rotate_check_interval, level, &text);
+                if let Some(ref mut file) = log_file {
+                    let _ = file.file.flush();
+                } else {
+                    let _ = io::stderr().flush();
+                }
+                let _ = ack.try_send(());
+            }
+            LogCommand::SetFile(new_file) => {
+                log_file = Some(new_file);
+            }
+            LogCommand::Flush(ack) => {
+                emit_dropped_summary(&mut log_file, rotate_check_interval, dropped);
+                if let Some(ref mut file) = log_file {
+                    let _ = file.file.flush();
+                } else {
+                    let _ = io::stderr().flush();
+                }
+                let _ = ack.try_send(());
+            }
+            #[cfg(test)]
+            LogCommand::Gate { entered, release } => {
+                let _ = entered.try_send(());
+                let _ = release.recv();
+            }
+        }
+    }
+}
+
 /// Open the log and append to that descriptor until the path names a different file.
+///
+/// Remains single-threaded before `start_async_logger()` so `cubestord` can safely
+/// call `daemonize()` / `fork()` afterwards.
 pub fn open_log_file(path: &Path) -> std::result::Result<(), String> {
     let file = open_append(path)?;
-    LOG_FILE
-        .set(Mutex::new(LogFile {
-            path: path.to_path_buf(),
-            file,
-            last_check: std::time::Instant::now(),
-        }))
-        .map_err(|_| "log file is already open".to_string())
+    if LOG_FILE_OPENED.swap(true, Ordering::AcqRel) {
+        return Err("log file is already open".to_string());
+    }
+    let path_buf = path.to_path_buf();
+    let log_file = LogFile {
+        path: path_buf.clone(),
+        file,
+        last_check: Instant::now(),
+    };
+    if let Some(Some(logger)) = LOGGER.get() {
+        if let Err(err) = logger.set_file(log_file) {
+            LOG_FILE_OPENED.store(false, Ordering::Release);
+            return Err(err);
+        }
+        let mut guard = SYNC_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        guard.path = Some(path_buf);
+        return Ok(());
+    }
+    let mut guard = SYNC_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    guard.path = Some(path_buf);
+    guard.file = Some(log_file);
+    Ok(())
+}
+
+/// Wait for the background log writer to drain queued messages (non-destructive).
+pub fn flush_logs() {
+    if let Some(Some(logger)) = LOGGER.get() {
+        let _ = logger.flush(LOG_FLUSH_TIMEOUT);
+    } else {
+        let mut guard = SYNC_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut file) = guard.file {
+            let _ = file.file.flush();
+        } else {
+            let _ = io::stderr().flush();
+        }
+    }
 }
 
 pub fn set_stats_path(path: PathBuf) {
@@ -180,23 +481,33 @@ pub fn log(level: Level, args: fmt::Arguments<'_>) {
         return;
     }
     let text = format!("cubestord: {level}: {args}");
-    if let Some(slot) = LOG_FILE.get() {
-        let mut log_file = slot.lock().unwrap_or_else(|err| err.into_inner());
-        if log_file.last_check.elapsed() >= std::time::Duration::from_secs(1) {
-            refresh_log(&mut log_file);
-        }
-        let _ = writeln!(log_file.file, "{text}");
+    if let Some(Some(logger)) = LOGGER.get() {
+        logger.try_log(level, text);
     } else {
-        let mut err = io::stderr().lock();
-        let _ = writeln!(err, "{text}");
+        write_sync_log(level, &text);
     }
-    if SYSLOG.load(Ordering::Relaxed) {
-        if let Ok(c) = std::ffi::CString::new(text) {
-            // SAFETY: Format string is a static literal `c"%s"` and `c` is a valid C string.
-            unsafe {
-                libc::syslog(level.syslog(), c"%s".as_ptr(), c.as_ptr());
-            }
+}
+
+/// Synchronously deliver and flush a fatal error log before aborting the process.
+///
+/// Unlike [`error`], this may block up to `LOG_FLUSH_TIMEOUT` waiting for the
+/// background writer to drain prior queued messages and flush this line, falling
+/// back to a direct synchronous write if the worker times out or is unavailable.
+/// Reserve for fatal pre-abort paths (e.g. `VerifyPolicy::Abort`) rather than
+/// hot I/O loops.
+pub fn error_sync(args: fmt::Arguments<'_>) {
+    if !enabled(Level::Error) {
+        return;
+    }
+    let text = format!("cubestord: {}: {args}", Level::Error);
+    if let Some(Some(logger)) = LOGGER.get() {
+        let fallback = text.clone();
+        match logger.log_sync(Level::Error, text, LOG_FLUSH_TIMEOUT) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => write_sync_log(Level::Error, &fallback),
         }
+    } else {
+        write_sync_log(Level::Error, &text);
     }
 }
 
@@ -1385,6 +1696,262 @@ mod tests {
             backend_failure_suppressed(&export, "write", 9, interval),
             Some(0)
         );
+    }
+
+    #[test]
+    fn async_logger_drops_without_blocking_when_full_and_logs_summary() {
+        static TEST_DROPPED: AtomicU64 = AtomicU64::new(0);
+        TEST_DROPPED.store(0, Ordering::Relaxed);
+
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-async-drop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cubestord.log");
+
+        let logger = AsyncLogger::spawn(2, &TEST_DROPPED, Duration::from_secs(1)).unwrap();
+        logger
+            .set_file(LogFile {
+                path: path.clone(),
+                file: open_append(&path).unwrap(),
+                last_check: Instant::now(),
+            })
+            .unwrap();
+        assert!(logger.flush(Duration::from_secs(2)));
+
+        // Pause the worker thread deterministically using the test gate.
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        logger
+            .tx
+            .send(LogCommand::Gate {
+                entered: entered_tx,
+                release: release_rx,
+            })
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker should enter gate");
+
+        // Fill the bounded capacity-2 channel, then send 5 extra messages that must drop immediately.
+        let start = Instant::now();
+        for i in 0..7 {
+            logger.try_log(Level::Info, format!("cubestord: info: msg-{i}"));
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "try_log blocked when channel was full"
+        );
+        assert_eq!(TEST_DROPPED.load(Ordering::Relaxed), 5);
+
+        // Release worker and flush.
+        drop(release_tx);
+        assert!(logger.flush(Duration::from_secs(2)));
+        assert_eq!(TEST_DROPPED.load(Ordering::Relaxed), 0);
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("msg-0"), "{content}");
+        assert!(content.contains("msg-1"), "{content}");
+        assert!(!content.contains("msg-2"), "{content}");
+        assert!(
+            content.contains("dropped 5 log messages"),
+            "expected dropped summary in log: {content}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_logger_reopens_log_file_after_rotation() {
+        static TEST_ROTATE_DROPPED: AtomicU64 = AtomicU64::new(0);
+        TEST_ROTATE_DROPPED.store(0, Ordering::Relaxed);
+
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-async-rotate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cubestord.log");
+
+        let logger =
+            AsyncLogger::spawn(16, &TEST_ROTATE_DROPPED, Duration::from_millis(10)).unwrap();
+        logger
+            .set_file(LogFile {
+                path: path.clone(),
+                file: open_append(&path).unwrap(),
+                last_check: Instant::now(),
+            })
+            .unwrap();
+        logger.try_log(Level::Info, "cubestord: info: before-rotate".to_string());
+        assert!(logger.flush(Duration::from_secs(2)));
+
+        let rotated = dir.join("cubestord.log.1");
+        fs::rename(&path, &rotated).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        logger.try_log(Level::Info, "cubestord: info: after-rotate".to_string());
+        assert!(logger.flush(Duration::from_secs(2)));
+
+        let old = fs::read_to_string(&rotated).unwrap();
+        let new = fs::read_to_string(&path).unwrap();
+        assert!(old.contains("before-rotate"), "{old}");
+        assert!(!old.contains("after-rotate"), "{old}");
+        assert!(new.contains("after-rotate"), "{new}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_logger_sync_line_delivers_and_flushes_even_after_backpressure() {
+        static TEST_SYNC_DROPPED: AtomicU64 = AtomicU64::new(0);
+        TEST_SYNC_DROPPED.store(0, Ordering::Relaxed);
+
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-async-sync-line-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cubestord.log");
+
+        let logger = AsyncLogger::spawn(1, &TEST_SYNC_DROPPED, Duration::from_secs(1)).unwrap();
+        logger
+            .set_file(LogFile {
+                path: path.clone(),
+                file: open_append(&path).unwrap(),
+                last_check: Instant::now(),
+            })
+            .unwrap();
+        assert!(logger.flush(Duration::from_secs(2)));
+
+        // Gate the worker and fill the single channel slot.
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        logger
+            .tx
+            .send(LogCommand::Gate {
+                entered: entered_tx,
+                release: release_rx,
+            })
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker should enter gate");
+        logger.try_log(Level::Info, "cubestord: info: filler".to_string());
+
+        // Release the worker shortly after so log_sync retries and succeeds.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            drop(release_tx);
+        });
+        let delivered = logger.log_sync(
+            Level::Error,
+            "cubestord: error: fatal crc mismatch".to_string(),
+            Duration::from_secs(2),
+        );
+        releaser.join().unwrap();
+        assert_eq!(delivered, Ok(true));
+
+        // Immediately readable without calling flush().
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("fatal crc mismatch"), "{content}");
+
+        // A disconnected logger returns Err(text) so callers can fall back synchronously.
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        let dead = AsyncLogger {
+            tx,
+            dropped: &TEST_SYNC_DROPPED,
+        };
+        assert_eq!(
+            dead.log_sync(
+                Level::Error,
+                "cubestord: error: fallback".to_string(),
+                Duration::from_millis(50),
+            ),
+            Err("cubestord: error: fallback".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_fallback_writes_to_log_file_without_async_worker() {
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-sync-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cubestord.log");
+
+        let mut file = Some(LogFile {
+            path: path.clone(),
+            file: open_append(&path).unwrap(),
+            last_check: Instant::now(),
+        });
+        write_log_line(
+            &mut file,
+            Duration::from_secs(1),
+            Level::Info,
+            "cubestord: info: pre-start-line",
+        );
+        file.as_mut().unwrap().file.flush().unwrap();
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("pre-start-line"), "{content}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_fallback_writes_to_log_file_after_handoff_to_async_worker() {
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-sync-fallback-post-handoff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cubestord.log");
+
+        // Simulate state after `start_async_logger()` moved `LogFile` to the worker
+        // thread, leaving `file: None` while retaining `path: Some(path)`.
+        let mut state = SyncLogState {
+            file: None,
+            path: Some(path.clone()),
+        };
+        write_sync_log_state(
+            &mut state,
+            Duration::from_secs(1),
+            Level::Error,
+            "cubestord: error: daemon-fallback-fatal",
+        );
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(
+            content.contains("daemon-fallback-fatal"),
+            "fallback did not write to configured log file: {content}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
