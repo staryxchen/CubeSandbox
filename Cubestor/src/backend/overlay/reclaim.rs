@@ -533,13 +533,23 @@ fn local_ineligible_reason(info: &CubestorInfo) -> Option<&'static str> {
     None
 }
 
-fn scan_local_records(local_dir: &Path, report: &mut ReclaimReport) -> Vec<LocalRecord> {
+fn scan_local_records(
+    local_dir: &Path,
+    stop: &AtomicBool,
+    report: &mut ReclaimReport,
+) -> Option<Vec<LocalRecord>> {
+    if stop.load(Ordering::Acquire) {
+        return None;
+    }
     let mut records = Vec::new();
     let entries = match fs::read_dir(local_dir) {
         Ok(entries) => entries,
-        Err(_) => return records,
+        Err(_) => return Some(records),
     };
     for entry in entries.flatten() {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
         let name = match entry.file_name().into_string() {
             Ok(name) => name,
             Err(_) => continue,
@@ -583,7 +593,7 @@ fn scan_local_records(local_dir: &Path, report: &mut ReclaimReport) -> Vec<Local
             created_key,
         });
     }
-    records
+    Some(records)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -980,13 +990,17 @@ fn build_candidates(
     dry_run: bool,
     orphan_grace: Duration,
     now: Instant,
+    stop: &AtomicBool,
     mut tracker: Option<&mut OrphanTracker>,
     sink: &mut dyn FnMut(String),
     report: &mut ReclaimReport,
-) -> ReclaimResult<(Vec<Candidate>, HashSet<String>)> {
+) -> ReclaimResult<Option<(Vec<Candidate>, HashSet<String>)>> {
     let mut candidates = Vec::new();
     let mut absent_seen = HashSet::new();
     for record in records {
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let rank = ranks.get(&record.name).copied().unwrap_or_default();
         // A cycle makes the follow relationship ambiguous. Skip the file
         // instead of guessing which end is safe to remove.
@@ -997,6 +1011,9 @@ fn build_candidates(
             continue;
         }
         let state = shared.inspect(&record.name);
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let (reason, target_level) = match state {
             SharedState::MountUnhealthy(reason) => {
                 if let Some(t) = tracker.as_deref_mut() {
@@ -1055,7 +1072,7 @@ fn build_candidates(
         });
     }
     sort_candidates(&mut candidates);
-    Ok((candidates, absent_seen))
+    Ok(Some((candidates, absent_seen)))
 }
 
 fn sort_candidates(candidates: &mut [Candidate]) {
@@ -1251,7 +1268,9 @@ pub fn run_reclaim_with_tracker(
         ..ReclaimReport::default()
     };
     let scan_level = if request.dry_run { 2 } else { request.level };
-    let records = scan_local_records(&local_dir, &mut report);
+    let Some(records) = scan_local_records(&local_dir, request.stop, &mut report) else {
+        return Ok(report);
+    };
     let ranks = follow_ranks(&records);
     report_follow_cycles(
         sink,
@@ -1261,7 +1280,7 @@ pub fn run_reclaim_with_tracker(
         &mut report,
     );
     let now = Instant::now();
-    let (candidates, mut absent_seen) = build_candidates(
+    let Some((candidates, mut absent_seen)) = build_candidates(
         &records,
         &ranks,
         &shared,
@@ -1269,15 +1288,19 @@ pub fn run_reclaim_with_tracker(
         request.dry_run,
         request.orphan_grace,
         now,
+        request.stop,
         orphan_tracker.as_deref_mut(),
         sink,
         &mut report,
-    )?;
+    )?
+    else {
+        return Ok(report);
+    };
     report.candidates = candidates.len();
 
     if request.dry_run {
         for candidate in &candidates {
-            if request.stop.load(Ordering::Relaxed) {
+            if request.stop.load(Ordering::Acquire) {
                 break;
             }
             match validate_candidate(candidate, &local_dirfd, &shared, request.mapped) {
@@ -1308,7 +1331,7 @@ pub fn run_reclaim_with_tracker(
     // One scan fixes this pass: order and dynamic priority stay as scanned.
     // A file that disappears before its turn is skipped by validation.
     while let Some(candidate) = queue.pop_front() {
-        if request.stop.load(Ordering::Relaxed) {
+        if request.stop.load(Ordering::Acquire) {
             break;
         }
 
@@ -1548,9 +1571,12 @@ impl ReclaimThread {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let (_guard, condvar) = &*self.wake;
-        condvar.notify_all();
+        {
+            let (mutex, condvar) = &*self.wake;
+            let _guard = mutex.lock().unwrap_or_else(|error| error.into_inner());
+            self.stop.store(true, Ordering::Release);
+            condvar.notify_all();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -1647,7 +1673,7 @@ fn run_reclaim_thread(
             let (mutex, condvar) = &*wake;
             let mut guard = mutex.lock().unwrap_or_else(|error| error.into_inner());
             loop {
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Acquire) {
                     observe::info(format_args!("reclaim thread stopped"));
                     return;
                 }
@@ -1661,7 +1687,7 @@ fn run_reclaim_thread(
                 guard = new_guard;
             }
         }
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             break;
         }
         let entered_low = settings.level == 2
@@ -3275,5 +3301,181 @@ mod tests {
             inspect_store(&per_file, "orphan"),
             SharedState::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn reclaim_thread_stop_wakes_immediately_with_long_interval() {
+        let dirs = TestDirs::new("thread-stop-wakeup");
+        let settings = EffectiveReclaimSettings {
+            level: 1,
+            low_bytes: GIB,
+            high_bytes: 2 * GIB,
+            interval: Duration::from_secs(30),
+            orphan_grace: Duration::ZERO,
+        };
+        let timeout = Duration::from_secs(1);
+
+        for iter in 0..20 {
+            let mut thread = ReclaimThread::start(
+                settings,
+                dirs.local.clone(),
+                ReclaimTarget::Directory {
+                    path: dirs.shared.clone(),
+                    expected_mount: None,
+                },
+            );
+            match iter % 4 {
+                0 => {}
+                1 => thread::yield_now(),
+                2 => thread::sleep(Duration::from_millis(1)),
+                _ => thread::sleep(Duration::from_millis(5)),
+            }
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let stopper = thread::spawn(move || {
+                let start = Instant::now();
+                thread.stop();
+                // Verify repeated stop() calls remain idempotent.
+                thread.stop();
+                let _ = tx.send(start.elapsed());
+            });
+            let elapsed = rx
+                .recv_timeout(timeout)
+                .unwrap_or_else(|err| panic!("iteration {iter}: ReclaimThread::stop() did not wake within {timeout:?}: {err}"));
+            stopper.join().unwrap();
+            assert!(
+                elapsed < timeout,
+                "iteration {iter}: stop took {elapsed:?}, expected < {timeout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reclaim_cancels_during_scan_and_shared_inspect_without_pruning_orphans() {
+        #[derive(Default)]
+        struct CancelState {
+            entered_first: bool,
+            release_first: bool,
+            inspect_count: usize,
+        }
+
+        struct BlockingCancelStore {
+            sync: Arc<(Mutex<CancelState>, Condvar)>,
+        }
+
+        impl SharedStore for BlockingCancelStore {
+            fn capabilities(&self) -> super::super::shared::SharedCapabilities {
+                super::super::shared::SharedCapabilities {
+                    shared_fallback: false,
+                }
+            }
+
+            fn open_volume(
+                &self,
+                name: &str,
+                _writable: bool,
+            ) -> crate::core::Result<Box<dyn super::super::shared::SharedVolume>> {
+                let (mutex, cvar) = &*self.sync;
+                let mut state = mutex.lock().unwrap();
+                state.inspect_count += 1;
+                if state.inspect_count == 1 {
+                    state.entered_first = true;
+                    cvar.notify_all();
+                    let (guard, timeout) = cvar
+                        .wait_timeout_while(state, Duration::from_secs(5), |s| !s.release_first)
+                        .unwrap();
+                    assert!(
+                        !timeout.timed_out(),
+                        "timed out waiting for stop signal during first inspect"
+                    );
+                    drop(guard);
+                }
+                Err(crate::core::Error::new(
+                    libc::ENOENT,
+                    format!("open shared {name}"),
+                ))
+            }
+
+            fn list_volumes(&self) -> crate::core::Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dirs = TestDirs::new("cancel-scan-inspect");
+        for name in ["vol-a", "vol-b", "vol-c"] {
+            write_image(&dirs.local, name, "", 0, 0, 0, 0, true);
+        }
+
+        let mut tracker = OrphanTracker::new();
+        tracker.observe_absent(
+            "preexisting-orphan",
+            Instant::now(),
+            Duration::from_secs(600),
+        );
+        assert!(tracker.first_seen_absent.contains_key("preexisting-orphan"));
+
+        let sync = Arc::new((Mutex::new(CancelState::default()), Condvar::new()));
+        let store = BlockingCancelStore {
+            sync: Arc::clone(&sync),
+        };
+
+        // Case 1: stop already set before scan_local_records starts.
+        let stop = AtomicBool::new(true);
+        let mut request = daemon_request(&dirs, &stop);
+        request.shared_store = Some(&store);
+        request.level = 1;
+        let report = run_reclaim_with_tracker(&request, Some(&mut tracker), &mut |_| {}).unwrap();
+        assert_eq!(report.scanned, 0);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(sync.0.lock().unwrap().inspect_count, 0);
+        assert!(tracker.first_seen_absent.contains_key("preexisting-orphan"));
+        // `.reclaim.lock` must be released immediately on early abort.
+        let relock = ReclaimLock::acquire(&dirs.local, ReclaimRole::Cli, 1).unwrap();
+        drop(relock);
+
+        // Case 2: stop triggered while inspecting the first volume in build_candidates.
+        stop.store(false, Ordering::Release);
+        let report = thread::scope(|scope| {
+            let stopper_sync = Arc::clone(&sync);
+            let stop_ref = &stop;
+            let stopper = scope.spawn(move || {
+                let (mutex, cvar) = &*stopper_sync;
+                let state = mutex.lock().unwrap();
+                let (mut state, timeout) = cvar
+                    .wait_timeout_while(state, Duration::from_secs(5), |s| !s.entered_first)
+                    .unwrap();
+                assert!(
+                    !timeout.timed_out(),
+                    "timed out waiting for first shared.inspect()"
+                );
+                stop_ref.store(true, Ordering::Release);
+                state.release_first = true;
+                cvar.notify_all();
+            });
+
+            let result =
+                run_reclaim_with_tracker(&request, Some(&mut tracker), &mut |_| {}).unwrap();
+            stopper.join().unwrap();
+            result
+        });
+
+        assert_eq!(report.deleted, 0);
+        assert_eq!(
+            sync.0.lock().unwrap().inspect_count,
+            1,
+            "remaining volumes must not be inspected after stop is set"
+        );
+        for name in ["vol-a", "vol-b", "vol-c"] {
+            assert!(
+                dirs.local.join(name).exists(),
+                "volume {name} must not be deleted on cancelled pass"
+            );
+        }
+        assert!(
+            tracker.first_seen_absent.contains_key("preexisting-orphan"),
+            "existing orphan record must not be pruned by an incomplete scan"
+        );
+        let relock = ReclaimLock::acquire(&dirs.local, ReclaimRole::Cli, 1).unwrap();
+        drop(relock);
     }
 }
