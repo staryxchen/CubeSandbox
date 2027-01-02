@@ -23,7 +23,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,9 @@ const CONTROL_IO_TIMEOUT_SECS: i64 = 60;
 const MAX_IO_BYTES_CAP: u32 = 512 * 1024;
 const MAX_QUEUE_DEPTH: u16 = 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time `UblkServer::shutdown_inner` waits for in-flight control worker
+/// threads to finish before proceeding to `pool.shutdown()` and `backend.shutdown()`.
+const CONTROL_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 /// Linux 6.6 `UBLK_DAEMON_MONITOR_PERIOD` is 5s (`5 * HZ`); allow comfortable
 /// headroom for all devices to transition `LIVE` -> `QUIESCED` on restart.
 const RECOVERY_STATE_WAIT: Duration = Duration::from_secs(15);
@@ -131,7 +134,7 @@ struct ServerShared {
     control_endpoint: Mutex<String>,
     dev_flags: u64,
     online_cpus: usize,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     #[cfg(test)]
     clients: AtomicUsize,
 }
@@ -142,11 +145,29 @@ pub struct UblkServer {
     listener_thread: Option<JoinHandle<()>>,
     control_queue: Arc<BoundedQueue<TcpStream>>,
     control_threads: Vec<JoinHandle<()>>,
+    control_alive: Arc<(Mutex<usize>, Condvar)>,
+    control_shutdown_timeout: Duration,
+    shutdown_done: bool,
+}
+
+struct ControlWorkerGuard {
+    alive: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for ControlWorkerGuard {
+    fn drop(&mut self) {
+        let (mu, cv) = &*self.alive;
+        let mut count = lock_unpoison(mu);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cv.notify_all();
+        }
+    }
 }
 
 impl UblkServer {
     pub fn start(cfg: UblkConfig, backend: Arc<dyn Backend>) -> Result<Self> {
-        Self::start_with_accept_queue(cfg, backend, ACCEPT_QUEUE_CAPACITY)
+        Self::start_with_accept_queue_and_stop(cfg, backend, ACCEPT_QUEUE_CAPACITY, None)
     }
 
     pub fn start_with_accept_queue(
@@ -154,6 +175,22 @@ impl UblkServer {
         backend: Arc<dyn Backend>,
         accept_queue: usize,
     ) -> Result<Self> {
+        Self::start_with_accept_queue_and_stop(cfg, backend, accept_queue, None)
+    }
+
+    pub fn start_with_accept_queue_and_stop(
+        cfg: UblkConfig,
+        backend: Arc<dyn Backend>,
+        accept_queue: usize,
+        stop: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
+        let stop = stop.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        if stop.load(Ordering::Acquire) {
+            return Err(Error::new(
+                libc::EINTR,
+                "ublk startup interrupted by shutdown signal",
+            ));
+        }
         if !cfg.listen.ip().is_loopback() {
             return Err(Error::einval(format!(
                 "ublk listen {} must be loopback",
@@ -208,12 +245,23 @@ impl UblkServer {
             control_endpoint: Mutex::new(cfg.control_endpoint),
             dev_flags,
             online_cpus: crate::frontend::online_cpus(),
-            stop: AtomicBool::new(false),
+            stop,
             #[cfg(test)]
             clients: AtomicUsize::new(0),
         });
 
         let recovered = recover_existing_devices(&shared);
+        if shared.stop.load(Ordering::Acquire) {
+            shared.pool.shutdown();
+            shared.backend.shutdown();
+            let mut tbl = lock_unpoison(&shared.table);
+            tbl.devices.clear();
+            tbl.by_export.clear();
+            return Err(Error::new(
+                libc::EINTR,
+                "ublk startup interrupted by shutdown signal",
+            ));
+        }
         observe::info(format_args!(
             "ublk listening {bound} threads {threads} accept-queue {accept_queue} io-queues {} queue-depth {} max-io-size {max_io_bytes_cap} readonly {} recovered {recovered}",
             cfg.io_queues, cfg.queue_depth, cfg.readonly
@@ -231,16 +279,20 @@ impl UblkServer {
 
         let control_queue = Arc::new(BoundedQueue::new(accept_queue));
         let control_workers = threads.clamp(UBLK_CONTROL_WORKERS_MIN, UBLK_CONTROL_WORKERS_MAX);
+        let control_alive = Arc::new((Mutex::new(0usize), Condvar::new()));
         let mut control_threads = Vec::with_capacity(control_workers);
         for i in 0..control_workers {
             let q = Arc::clone(&control_queue);
             let s = Arc::clone(&shared);
+            let alive = Arc::clone(&control_alive);
+            *lock_unpoison(&control_alive.0) += 1;
             match thread::Builder::new()
                 .name(format!("cubestord-ublk-ctl-{i}"))
-                .spawn(move || control_worker(q, s))
+                .spawn(move || control_worker(q, s, alive))
             {
                 Ok(h) => control_threads.push(h),
                 Err(e) => {
+                    *lock_unpoison(&control_alive.0) -= 1;
                     shared.stop.store(true, Ordering::Release);
                     control_queue.close();
                     for h in control_threads {
@@ -276,6 +328,9 @@ impl UblkServer {
             listener_thread: Some(listener_thread),
             control_queue,
             control_threads,
+            control_alive,
+            control_shutdown_timeout: CONTROL_SHUTDOWN_WAIT,
+            shutdown_done: false,
         })
     }
 
@@ -288,8 +343,19 @@ impl UblkServer {
     }
 
     fn shutdown_inner(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+
         self.shared.stop.store(true, Ordering::Release);
         self.shared.backend.begin_shutdown();
+        {
+            let tbl = lock_unpoison(&self.shared.table);
+            for dev in tbl.devices.values() {
+                dev.runtime.notify_drain_waiters();
+            }
+        }
         if let Some(wake) = self.wake_write.take() {
             let one = 1u8;
             // SAFETY: `wake` is a valid open pipe fd and `&one` points to 1 byte.
@@ -301,8 +367,38 @@ impl UblkServer {
             let _ = h.join();
         }
         self.control_queue.close();
-        for h in self.control_threads.drain(..) {
-            let _ = h.join();
+
+        // Wait for in-flight control workers up to a bounded budget so a stuck
+        // control RPC can never block worker pool quiesce and backend flush.
+        let deadline = Instant::now() + self.control_shutdown_timeout;
+        let still_running = {
+            let (mu, cv) = &*self.control_alive;
+            let mut alive = lock_unpoison(mu);
+            while *alive > 0 {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (g, _) = cv
+                    .wait_timeout(alive, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                alive = g;
+            }
+            *alive
+        };
+        if still_running == 0 {
+            for h in self.control_threads.drain(..) {
+                let _ = h.join();
+            }
+        } else {
+            observe::warn(format_args!(
+                "ublk shutdown: {still_running} control worker(s) did not exit within {:?}; proceeding with worker pool and backend shutdown",
+                self.control_shutdown_timeout
+            ));
+            for h in self.control_threads.drain(..) {
+                if h.is_finished() {
+                    let _ = h.join();
+                }
+            }
         }
 
         // Stop workers first without sending `STOP_DEV`, so no I/O is in flight
@@ -326,7 +422,7 @@ impl UblkServer {
 
 impl Drop for UblkServer {
     fn drop(&mut self) {
-        if self.listener_thread.is_some() || self.wake_write.is_some() {
+        if !self.shutdown_done {
             self.shutdown_inner();
         }
     }
@@ -387,7 +483,12 @@ fn probe_kernel_features() -> Result<u64> {
     Ok(flags)
 }
 
-fn control_worker(queue: Arc<BoundedQueue<TcpStream>>, shared: Arc<ServerShared>) {
+fn control_worker(
+    queue: Arc<BoundedQueue<TcpStream>>,
+    shared: Arc<ServerShared>,
+    alive: Arc<(Mutex<usize>, Condvar)>,
+) {
+    let _guard = ControlWorkerGuard { alive };
     while let Some(stream) = queue.pop() {
         #[cfg(test)]
         shared.clients.fetch_add(1, Ordering::AcqRel);
@@ -654,6 +755,10 @@ fn handle_detach_cmd<'a>(
     let mut out = String::from("ok\n");
     let mut errors = Vec::new();
     for id in dev_ids {
+        if shared.stop.load(Ordering::Acquire) {
+            errors.push("daemon is stopping".to_string());
+            break;
+        }
         match detach_device(shared, id) {
             Ok(binding) => {
                 out.push_str(&format!(
@@ -899,7 +1004,9 @@ fn attach_device(
         info.can_zero,
     )?;
 
-    let mut ctrl = UblkControl::open().map_err(|e| format!("open /dev/ublk-control: {e}"))?;
+    let mut ctrl = UblkControl::open()
+        .map_err(|e| format!("open /dev/ublk-control: {e}"))?
+        .with_stop(Arc::clone(&shared.stop));
     let mut dev_info = UblkCtrlDevInfo {
         nr_hw_queues,
         queue_depth,
@@ -974,12 +1081,15 @@ fn attach_device(
             return Err(format!("ublk START_DEV dev {dev_id}: {err}"));
         }
 
-        if !wait_block_device_ready(dev_id, DEVICE_READY_WAIT) {
+        if !wait_block_device_ready(dev_id, DEVICE_READY_WAIT, &shared.stop) {
             runtime.mark_stopping();
             shared.pool.drain_device(&worker_indices, dev_id);
             let _ = ctrl.stop_dev(dev_id);
-            if !runtime.wait_queues_drained(DRAIN_TIMEOUT) {
+            if !runtime.wait_queues_drained_or_stop(DRAIN_TIMEOUT, &shared.stop) {
                 shared.pool.force_drop_device(&worker_indices, dev_id);
+            }
+            if shared.stop.load(Ordering::Acquire) {
+                return Err("daemon is stopping".to_string());
             }
             return Err(format!(
                 "{UBLK_BLOCK_DEV_PREFIX}{dev_id} did not become ready"
@@ -1077,6 +1187,9 @@ fn attach_device(
 }
 
 fn detach_device(shared: &ServerShared, dev_id: u32) -> std::result::Result<UblkBinding, String> {
+    if shared.stop.load(Ordering::Acquire) {
+        return Err("daemon is stopping".to_string());
+    }
     let (runtime, worker_indices, binding, major_minor, sysfs_ino) = {
         let mut tbl = lock_unpoison(&shared.table);
         if tbl.detaching.contains(&dev_id) {
@@ -1098,6 +1211,9 @@ fn detach_device(shared: &ServerShared, dev_id: u32) -> std::result::Result<Ublk
 
     let mut export_released = false;
     let finish = (|| -> std::result::Result<(), String> {
+        if shared.stop.load(Ordering::Acquire) {
+            return Err("daemon is stopping".to_string());
+        }
         let mm = major_minor
             .or_else(|| bindings::device_major_minor(Path::new(&binding.device_path())).ok());
         let ino = if sysfs_ino != 0 {
@@ -1109,15 +1225,26 @@ fn detach_device(shared: &ServerShared, dev_id: u32) -> std::result::Result<Ublk
         };
         runtime.mark_stopping();
         shared.pool.drain_device(&worker_indices, dev_id);
-        let mut ctrl = UblkControl::open().map_err(|e| format!("open /dev/ublk-control: {e}"))?;
+        if shared.stop.load(Ordering::Acquire) {
+            return Err("daemon is stopping".to_string());
+        }
+        let mut ctrl = UblkControl::open()
+            .map_err(|e| format!("open /dev/ublk-control: {e}"))?
+            .with_stop(Arc::clone(&shared.stop));
         match ctrl.stop_dev(dev_id) {
             Ok(()) => {}
             Err(err) if matches!(err.raw_os_error(), Some(libc::ENODEV) | Some(libc::EINVAL)) => {}
             Err(err) => return Err(format!("ublk STOP_DEV dev {dev_id}: {err}")),
         }
-        if !runtime.wait_queues_drained(DRAIN_TIMEOUT) {
+        if !runtime.wait_queues_drained_or_stop(DRAIN_TIMEOUT, &shared.stop) {
+            if shared.stop.load(Ordering::Acquire) {
+                return Err("daemon is stopping".to_string());
+            }
             shared.pool.force_drop_device(&worker_indices, dev_id);
-            if !runtime.wait_queues_drained(Duration::from_secs(2)) {
+            if !runtime.wait_queues_drained_or_stop(Duration::from_secs(2), &shared.stop) {
+                if shared.stop.load(Ordering::Acquire) {
+                    return Err("daemon is stopping".to_string());
+                }
                 return Err(format!(
                     "timed out waiting for ublkb{dev_id} worker queues to drain"
                 ));
@@ -1179,11 +1306,14 @@ fn detach_device(shared: &ServerShared, dev_id: u32) -> std::result::Result<Ublk
     Ok(binding)
 }
 
-fn wait_block_device_ready(dev_id: u32, timeout: Duration) -> bool {
+fn wait_block_device_ready(dev_id: u32, timeout: Duration, stop: &AtomicBool) -> bool {
     let sysfs_size = PathBuf::from(format!("/sys/block/ublkb{dev_id}/size"));
     let dev_path = PathBuf::from(format!("{UBLK_BLOCK_DEV_PREFIX}{dev_id}"));
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
         if dev_path.exists() {
             if let Ok(text) = std::fs::read_to_string(&sysfs_size) {
                 if text.trim().parse::<u64>().unwrap_or(0) > 0 {
@@ -1204,6 +1334,9 @@ fn wait_block_device_ready(dev_id: u32, timeout: Duration) -> bool {
 /// runs on a 5-second cadence) are re-queued across passes so they never block
 /// recovery worker threads from taking over ready devices.
 fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
+    if shared.stop.load(Ordering::Acquire) {
+        return 0;
+    }
     let listen = shared.bound.to_string();
     let mut pending: Vec<UblkBinding> = list_bindings(&shared.bind_dir)
         .into_iter()
@@ -1217,6 +1350,9 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
     let recovered = AtomicUsize::new(0);
 
     while !pending.is_empty() {
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
         let workers = pending.len().min(shared.pool.worker_count().min(32)).max(1);
         let next = AtomicUsize::new(0);
         let deferred: Mutex<Vec<UblkBinding>> = Mutex::new(Vec::new());
@@ -1230,8 +1366,11 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
                 let recovered = &recovered;
                 let deferred = &deferred;
                 scope.spawn(move || {
+                    if shared.stop.load(Ordering::Acquire) {
+                        return;
+                    }
                     let mut ctrl = match UblkControl::open() {
-                        Ok(c) => c,
+                        Ok(c) => c.with_stop(Arc::clone(&shared.stop)),
                         Err(err) => {
                             observe::error(format_args!(
                                 "ublk recovery open /dev/ublk-control failed: {err}"
@@ -1240,6 +1379,9 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
                         }
                     };
                     loop {
+                        if shared.stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         let idx = next.fetch_add(1, Ordering::Relaxed);
                         let Some(binding) = pending_ref.get(idx) else {
                             break;
@@ -1250,13 +1392,17 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
                             }
                             Ok(RecoverStep::Removed) => {}
                             Ok(RecoverStep::WaitQuiesce) => {
-                                lock_unpoison(deferred).push(binding.clone());
+                                if !shared.stop.load(Ordering::Acquire) {
+                                    lock_unpoison(deferred).push(binding.clone());
+                                }
                             }
                             Err(err) => {
-                                observe::error(format_args!(
-                                    "ublk recovery failed for dev {} export {}: {err}",
-                                    binding.dev_id, binding.export
-                                ));
+                                if !shared.stop.load(Ordering::Acquire) {
+                                    observe::error(format_args!(
+                                        "ublk recovery failed for dev {} export {}: {err}",
+                                        binding.dev_id, binding.export
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1265,6 +1411,9 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
         });
 
         pending = lock_unpoison(&deferred).drain(..).collect();
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
         if !pending.is_empty() {
             thread::sleep(Duration::from_millis(50));
         }
@@ -1279,12 +1428,44 @@ enum RecoverStep {
     WaitQuiesce,
 }
 
+fn open_backend_session_with_retry(
+    backend: &dyn Backend,
+    export: &str,
+    daemon_readonly: bool,
+    device_readonly: bool,
+    wait: Duration,
+    stop: &AtomicBool,
+) -> std::result::Result<(Arc<dyn crate::core::Session>, bool), String> {
+    let open_deadline = Instant::now() + wait;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err("daemon is stopping".to_string());
+        }
+        match open_backend_session(backend, export, daemon_readonly, device_readonly) {
+            Ok(opened) => return Ok(opened),
+            Err(err)
+                if matches!(err.errno, libc::EBUSY | libc::EAGAIN)
+                    && Instant::now() < open_deadline =>
+            {
+                if stop.load(Ordering::Acquire) {
+                    return Err("daemon is stopping".to_string());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(format!("open export '{export}': {}", err.message)),
+        }
+    }
+}
+
 fn recover_one(
     shared: &ServerShared,
     ctrl: &mut UblkControl,
     binding: &UblkBinding,
     allow_wait: bool,
 ) -> std::result::Result<RecoverStep, String> {
+    if shared.stop.load(Ordering::Acquire) {
+        return Err("daemon is stopping".to_string());
+    }
     let dev_id = binding.dev_id;
 
     // Verify `sysfs_ino` before touching the kernel device so a reused `dev_id`
@@ -1335,26 +1516,20 @@ fn recover_one(
         ));
     }
 
-    let open_deadline = Instant::now() + RECOVERY_OPEN_WAIT;
-    let (session, effective_ro) = loop {
-        match open_backend_session(
-            shared.backend.as_ref(),
-            &binding.export,
-            shared.readonly,
-            binding.readonly,
-        ) {
-            Ok(opened) => break opened,
-            Err(err)
-                if matches!(err.errno, libc::EBUSY | libc::EAGAIN)
-                    && Instant::now() < open_deadline =>
-            {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(err) => return Err(format!("open export '{}': {}", binding.export, err.message)),
-        }
-    };
+    let (session, effective_ro) = open_backend_session_with_retry(
+        shared.backend.as_ref(),
+        &binding.export,
+        shared.readonly,
+        binding.readonly,
+        RECOVERY_OPEN_WAIT,
+        &shared.stop,
+    )?;
 
     let info = session.info();
+
+    if shared.stop.load(Ordering::Acquire) {
+        return Err("daemon is stopping".to_string());
+    }
 
     // Linux 6.6 `ublk_quiesce_dev` transitions `state = QUIESCED` before
     // `ublk_ch_release` finishes clearing `UB_STATE_OPEN` from async `io_uring`
@@ -1836,7 +2011,7 @@ mod tests {
             control_endpoint: Mutex::new(String::new()),
             dev_flags: 0,
             online_cpus: 1,
-            stop: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
             clients: AtomicUsize::new(0),
         });
 
@@ -1850,11 +2025,13 @@ mod tests {
         let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
         let queue = Arc::new(BoundedQueue::new(queue_cap));
+        let alive = Arc::new((Mutex::new(workers), Condvar::new()));
         let mut worker_threads = Vec::with_capacity(workers);
         for _ in 0..workers {
             let q = Arc::clone(&queue);
             let s = Arc::clone(&shared);
-            worker_threads.push(thread::spawn(move || control_worker(q, s)));
+            let a = Arc::clone(&alive);
+            worker_threads.push(thread::spawn(move || control_worker(q, s, a)));
         }
         let shared_thread = Arc::clone(&shared);
         let queue_thread = Arc::clone(&queue);
@@ -1976,7 +2153,7 @@ mod tests {
             control_endpoint: Mutex::new(String::new()),
             dev_flags: 0,
             online_cpus: 1,
-            stop: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
             clients: AtomicUsize::new(0),
         });
 
@@ -1990,11 +2167,13 @@ mod tests {
         let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
         let queue = Arc::new(BoundedQueue::new(ACCEPT_QUEUE_CAPACITY));
+        let alive = Arc::new((Mutex::new(UBLK_CONTROL_WORKERS_MIN), Condvar::new()));
         let mut worker_threads = Vec::with_capacity(UBLK_CONTROL_WORKERS_MIN);
         for _ in 0..UBLK_CONTROL_WORKERS_MIN {
             let q = Arc::clone(&queue);
             let s = Arc::clone(&shared);
-            worker_threads.push(thread::spawn(move || control_worker(q, s)));
+            let a = Arc::clone(&alive);
+            worker_threads.push(thread::spawn(move || control_worker(q, s, a)));
         }
         let shared_thread = Arc::clone(&shared);
         let queue_thread = Arc::clone(&queue);
@@ -2030,5 +2209,238 @@ mod tests {
             let _ = h.join();
         }
         shared.pool.shutdown();
+    }
+
+    #[test]
+    fn ublk_shutdown_is_bounded_when_control_worker_is_stuck() {
+        use std::sync::{mpsc, Barrier};
+
+        struct RecordingBackend {
+            begin_shutdown_called: AtomicBool,
+            shutdown_called: AtomicBool,
+        }
+
+        impl Backend for RecordingBackend {
+            fn name(&self) -> &'static str {
+                "recording"
+            }
+            fn list_exports(&self) -> Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+            fn open(&self, _export_name: &str, _force_readonly: bool) -> Result<Arc<dyn Session>> {
+                Err(Error::new(libc::ENOENT, "unused"))
+            }
+            fn begin_shutdown(&self) {
+                self.begin_shutdown_called.store(true, Ordering::Release);
+            }
+            fn shutdown(&self) {
+                self.shutdown_called.store(true, Ordering::Release);
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let bound = listener.local_addr().unwrap();
+        let pool = WorkerPool::start(1).unwrap();
+        let backend = Arc::new(RecordingBackend {
+            begin_shutdown_called: AtomicBool::new(false),
+            shutdown_called: AtomicBool::new(false),
+        });
+        let shared = Arc::new(ServerShared {
+            backend: Arc::clone(&backend) as Arc<dyn Backend>,
+            pool,
+            table: Mutex::new(DeviceTable::default()),
+            bound,
+            readonly: false,
+            default_io_queues: 1,
+            default_queue_depth: 16,
+            max_io_bytes_cap: MAX_IO_BYTES_CAP,
+            bind_dir: std::env::temp_dir(),
+            bindings_dir: PathBuf::from(BINDINGS_DIR),
+            control_endpoint: Mutex::new(String::new()),
+            dev_flags: 0,
+            online_cpus: 1,
+            stop: Arc::new(AtomicBool::new(false)),
+            clients: AtomicUsize::new(0),
+        });
+
+        let mut fds = [-1 as RawFd; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        // SAFETY: `pipe2` returned two newly opened fds owned here.
+        let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let control_queue = Arc::new(BoundedQueue::new(4));
+        let control_alive = Arc::new((Mutex::new(1usize), Condvar::new()));
+
+        let entered = Arc::new(Barrier::new(2));
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let (worker_exited_tx, worker_exited_rx) = mpsc::sync_channel::<()>(1);
+        let stuck_alive = Arc::clone(&control_alive);
+        let stuck_entered = Arc::clone(&entered);
+        let stuck_worker = thread::spawn(move || {
+            let _guard = ControlWorkerGuard { alive: stuck_alive };
+            stuck_entered.wait();
+            let _ = release_rx.recv();
+            let _ = worker_exited_tx.send(());
+        });
+
+        let accept_shared = Arc::clone(&shared);
+        let accept_queue = Arc::clone(&control_queue);
+        let accept_thread =
+            thread::spawn(move || accept_loop(listener, wake_read, accept_queue, accept_shared));
+
+        // Wait deterministically until the simulated control worker is stuck.
+        entered.wait();
+
+        let server = UblkServer {
+            shared: Arc::clone(&shared),
+            wake_write: Some(wake_write),
+            listener_thread: Some(accept_thread),
+            control_queue,
+            control_threads: vec![stuck_worker],
+            control_alive,
+            control_shutdown_timeout: Duration::from_millis(80),
+            shutdown_done: false,
+        };
+
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let shutdown_thread = thread::spawn(move || {
+            server.shutdown();
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("UblkServer::shutdown must not block indefinitely on stuck control worker");
+        shutdown_thread.join().unwrap();
+
+        assert!(shared.stop.load(Ordering::Acquire));
+        assert!(
+            backend.begin_shutdown_called.load(Ordering::Acquire),
+            "backend.begin_shutdown must be invoked"
+        );
+        assert!(
+            backend.shutdown_called.load(Ordering::Acquire),
+            "backend.shutdown must run even when a control worker is stuck"
+        );
+
+        // Unblock and verify clean exit of the detached stuck worker thread.
+        release_tx.send(()).unwrap();
+        worker_exited_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stuck worker should exit after release");
+    }
+
+    #[test]
+    fn ublk_detach_and_recovery_abort_promptly_when_stop_is_set() {
+        use std::sync::{mpsc, Barrier};
+
+        let pool = WorkerPool::start(1).unwrap();
+        let stop = Arc::new(AtomicBool::new(true));
+        let dir =
+            std::env::temp_dir().join(format!("cubestor-ublk-stop-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let bound: SocketAddr = "127.0.0.1:10810".parse().unwrap();
+
+        // Persist a binding so recover_existing_devices would have work if stop were false.
+        let binding = UblkBinding {
+            dev_id: 99,
+            listen: bound.to_string(),
+            export: "vol0".to_string(),
+            readonly: false,
+            io_queues: 1,
+            queue_depth: 16,
+            max_io_bytes: 512 * 1024,
+            size: 4096,
+            blocksize: 4096,
+            pid: std::process::id(),
+            sysfs_ino: 12345,
+        };
+        write_binding(&dir, &binding).unwrap();
+
+        let shared = Arc::new(ServerShared {
+            backend: Arc::new(DummyBackend),
+            pool,
+            table: Mutex::new(DeviceTable::default()),
+            bound,
+            readonly: false,
+            default_io_queues: 1,
+            default_queue_depth: 16,
+            max_io_bytes_cap: MAX_IO_BYTES_CAP,
+            bind_dir: dir.clone(),
+            bindings_dir: PathBuf::from(BINDINGS_DIR),
+            control_endpoint: Mutex::new(String::new()),
+            dev_flags: 0,
+            online_cpus: 1,
+            stop: Arc::clone(&stop),
+            clients: AtomicUsize::new(0),
+        });
+
+        // 1) recover_existing_devices returns immediately when stop is already set.
+        assert_eq!(recover_existing_devices(&shared), 0);
+
+        // 2) detach_device and handle_detach_cmd reject immediately when stop is set.
+        let err = detach_device(&shared, 99).unwrap_err();
+        assert_eq!(err, "daemon is stopping");
+        let reply = handle_detach_cmd(&shared, ["dev_id=99"].into_iter());
+        assert_eq!(reply, "error daemon is stopping\n");
+
+        // 3) open_backend_session_with_retry aborts promptly when stop flips during EBUSY retry.
+        struct BusyBackend {
+            entered: Arc<Barrier>,
+            signaled: AtomicBool,
+        }
+        impl Backend for BusyBackend {
+            fn name(&self) -> &'static str {
+                "busy"
+            }
+            fn list_exports(&self) -> Result<Vec<String>> {
+                Ok(vec!["vol0".to_string()])
+            }
+            fn open(&self, _export_name: &str, _force_readonly: bool) -> Result<Arc<dyn Session>> {
+                if !self.signaled.swap(true, Ordering::AcqRel) {
+                    self.entered.wait();
+                }
+                Err(Error::new(libc::EBUSY, "locked by exiting daemon"))
+            }
+            fn shutdown(&self) {}
+        }
+
+        let entered = Arc::new(Barrier::new(2));
+        let busy_backend = Arc::new(BusyBackend {
+            entered: Arc::clone(&entered),
+            signaled: AtomicBool::new(false),
+        });
+        let retry_stop = Arc::new(AtomicBool::new(false));
+        let retry_stop_worker = Arc::clone(&retry_stop);
+        let (res_tx, res_rx) = mpsc::sync_channel(1);
+        let retry_thread = thread::spawn(move || {
+            let res = open_backend_session_with_retry(
+                busy_backend.as_ref(),
+                "vol0",
+                false,
+                false,
+                Duration::from_secs(30),
+                &retry_stop_worker,
+            );
+            let _ = res_tx.send(res.err());
+        });
+
+        entered.wait();
+        retry_stop.store(true, Ordering::Release);
+
+        let err = res_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("open_backend_session_with_retry must abort promptly on stop")
+            .expect("expected stop error");
+        assert_eq!(err, "daemon is stopping");
+        retry_thread.join().unwrap();
+
+        shared.pool.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
