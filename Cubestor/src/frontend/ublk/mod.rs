@@ -16,8 +16,9 @@
 //! Linux ublk frontend (Linux 6.6+, `UBLK_F_USER_COPY`, `UBLK_F_USER_RECOVERY_REISSUE`).
 //!
 //! One `cubestord` hosts all attached ublk devices on a sharded inline `io_uring`
-//! worker pool and exposes a loopback TCP control endpoint for `cubestorcli`
-//! `attach`, `detach`, `devices`, and mapping checks.
+//! worker pool and exposes a loopback TCP read-only query endpoint alongside a
+//! `SO_PEERCRED`-authenticated Unix domain control socket for mutating
+//! `cubestorcli` `attach`/`detach` operations.
 
 use std::fs;
 use std::io;
@@ -41,9 +42,10 @@ pub const DEFAULT_UBLK_QUEUE_DEPTH: u16 = 16;
 static BIND_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub use server::{
-    cleanup_stale_bindings, rpc_attach, rpc_detach_all, rpc_detach_dev, rpc_detach_name, rpc_list,
-    rpc_lookup, rpc_lookup_dev, AttachRequest, AttachResponse, DetachedDevice, ListedDevice,
-    UblkConfig, UblkServer,
+    cleanup_stale_bindings, default_unix_socket_for_addr, default_unix_socket_for_listen,
+    rpc_attach, rpc_detach_all, rpc_detach_dev, rpc_detach_name, rpc_list, rpc_lookup,
+    rpc_lookup_dev, AttachRequest, AttachResponse, DetachedDevice, ListedDevice, UblkConfig,
+    UblkServer,
 };
 
 /// Persisted mapping metadata for one attached ublk device.

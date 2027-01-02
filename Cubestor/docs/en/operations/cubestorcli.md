@@ -368,7 +368,7 @@ ublk options:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--listen` | configured ublk address (`127.0.0.1:10810`) | Daemon ublk loopback TCP control address |
+| `--listen` | configured ublk address (`127.0.0.1:10810`) | Daemon ublk loopback TCP address (read-only queries use `--listen`; mutating `attach`/`detach` RPCs automatically route to `<control-dir>/ublk-<ip>-<port>.sock` or `ublk_unix_socket` with `SO_PEERCRED` auth) |
 | `--control` | configured `control-socket` or `<control-dir>/<ip>-<port>.ctl` (`/run/cubestor/control` for root, `$XDG_RUNTIME_DIR`/`$TMPDIR` for non-root) | Daemon Unix control socket (used by `--reclaimable`) |
 | `--device` | kernel-chosen free `/dev/ublkbN` | Explicit `/dev/ublkbN` device |
 | `--readonly` | writable | Attach read-only |

@@ -459,6 +459,7 @@ fn ublk_end_to_end_io_and_restart_recovery() {
     let server = UblkServer::start(
         UblkConfig {
             listen,
+            unix_socket: Some(root.join("ublk1.sock")),
             threads: Some(8),
             readonly: false,
             io_queues: 4,
@@ -471,9 +472,14 @@ fn ublk_end_to_end_io_and_restart_recovery() {
         backend,
     )
     .unwrap();
+    let unix_str = server
+        .unix_socket_path()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
 
     let attached = rpc_attach(
-        &listen_str,
+        &unix_str,
         &AttachRequest {
             export: "disk0",
             dev_id: None,
@@ -561,6 +567,7 @@ fn ublk_end_to_end_io_and_restart_recovery() {
     let server2 = UblkServer::start(
         UblkConfig {
             listen,
+            unix_socket: Some(root.join("ublk2.sock")),
             threads: Some(8),
             readonly: false,
             io_queues: 4,
@@ -573,6 +580,11 @@ fn ublk_end_to_end_io_and_restart_recovery() {
         backend2,
     )
     .unwrap();
+    let unix_str2 = server2
+        .unix_socket_path()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
 
     assert_eq!(rpc_lookup(&listen_str, "disk0").unwrap(), Some(dev_id));
     assert_eq!(rpc_list(&listen_str).unwrap().len(), 1);
@@ -612,7 +624,7 @@ fn ublk_end_to_end_io_and_restart_recovery() {
         assert_eq!(check2, pattern2);
     }
 
-    let detached = rpc_detach_dev(&listen_str, dev_id).unwrap();
+    let detached = rpc_detach_dev(&unix_str2, dev_id).unwrap();
     assert_eq!(detached.len(), 1);
     assert_eq!(detached[0].dev_id, dev_id);
     assert_eq!(rpc_lookup(&listen_str, "disk0").unwrap(), None);
@@ -641,7 +653,6 @@ fn ublk_deferred_ratelimit_and_detach_drain() {
     local::create(&vol_dir, "throttled", 8 * 1024 * 1024, 0, 4096).unwrap();
 
     let listen = free_loopback_addr();
-    let listen_str = listen.to_string();
     let vol_limit = RwLimit::new(0, 0, 20, 0);
     let backend: Arc<dyn Backend> = Arc::new(
         LocalBackend::open_with_limits(&vol_dir, true, vol_limit, RwLimit::unlimited()).unwrap(),
@@ -649,6 +660,7 @@ fn ublk_deferred_ratelimit_and_detach_drain() {
     let server = UblkServer::start(
         UblkConfig {
             listen,
+            unix_socket: Some(root.join("ublk.sock")),
             threads: Some(4),
             readonly: false,
             io_queues: 2,
@@ -661,9 +673,14 @@ fn ublk_deferred_ratelimit_and_detach_drain() {
         backend,
     )
     .unwrap();
+    let unix_str = server
+        .unix_socket_path()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
 
     let attached = rpc_attach(
-        &listen_str,
+        &unix_str,
         &AttachRequest {
             export: "throttled",
             dev_id: None,
@@ -711,7 +728,7 @@ fn ublk_deferred_ratelimit_and_detach_drain() {
         }
     }
 
-    let detached = rpc_detach_dev(&listen_str, dev_id).unwrap();
+    let detached = rpc_detach_dev(&unix_str, dev_id).unwrap();
     assert_eq!(detached.len(), 1);
     cleanup.active = false;
     server.shutdown();
@@ -743,6 +760,7 @@ fn ublk_readonly_write_zeroes_multi_disk_recovery_and_offline_escape() {
     let server = UblkServer::start(
         UblkConfig {
             listen,
+            unix_socket: Some(root.join("ublk1.sock")),
             threads: Some(8),
             readonly: false,
             io_queues: 4,
@@ -755,6 +773,11 @@ fn ublk_readonly_write_zeroes_multi_disk_recovery_and_offline_escape() {
         backend,
     )
     .unwrap();
+    let unix_str = server
+        .unix_socket_path()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
 
     struct MultiCleanup {
         dev_ids: Vec<u32>,
@@ -778,7 +801,7 @@ fn ublk_readonly_write_zeroes_multi_disk_recovery_and_offline_escape() {
 
     // Verify readonly device is marked read-only by the kernel and rejects writes.
     let ro = rpc_attach(
-        &listen_str,
+        &unix_str,
         &AttachRequest {
             export: "ro_vol",
             dev_id: None,
@@ -805,14 +828,14 @@ fn ublk_readonly_write_zeroes_multi_disk_recovery_and_offline_escape() {
             "write to read-only ublk device must fail"
         );
     }
-    rpc_detach_dev(&listen_str, ro.dev_id).unwrap();
+    rpc_detach_dev(&unix_str, ro.dev_id).unwrap();
     cleanup.dev_ids.retain(|&id| id != ro.dev_id);
 
     // Attach 6 disks, write distinct patterns, verify BLKZEROOUT on disk 0.
     let mut attached = Vec::new();
     for i in 0..DISKS {
         let rep = rpc_attach(
-            &listen_str,
+            &unix_str,
             &AttachRequest {
                 export: &format!("vol{i}"),
                 dev_id: None,
@@ -864,6 +887,7 @@ fn ublk_readonly_write_zeroes_multi_disk_recovery_and_offline_escape() {
     let server2 = UblkServer::start(
         UblkConfig {
             listen,
+            unix_socket: Some(root.join("ublk2.sock")),
             threads: Some(8),
             readonly: false,
             io_queues: 4,
@@ -876,6 +900,11 @@ fn ublk_readonly_write_zeroes_multi_disk_recovery_and_offline_escape() {
         backend2,
     )
     .unwrap();
+    let unix_str2 = server2
+        .unix_socket_path()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
 
     assert_eq!(rpc_list(&listen_str).unwrap().len(), DISKS);
     for (i, rep) in attached.iter().enumerate() {
@@ -899,7 +928,7 @@ fn ublk_readonly_write_zeroes_multi_disk_recovery_and_offline_escape() {
     // Detach first 5 online, leave the 6th QUIESCED after shutdown and verify
     // offline escape-hatch `force_detach_kernel_device` cleans it up cleanly.
     for rep in &attached[..DISKS - 1] {
-        rpc_detach_dev(&listen_str, rep.dev_id).unwrap();
+        rpc_detach_dev(&unix_str2, rep.dev_id).unwrap();
         cleanup.dev_ids.retain(|&id| id != rep.dev_id);
     }
     let last = attached.last().unwrap();
@@ -936,6 +965,7 @@ fn ublk_recovery_fewer_threads_and_stale_sysfs_ino_guard() {
     let server = UblkServer::start(
         UblkConfig {
             listen,
+            unix_socket: Some(root.join("ublk1.sock")),
             threads: Some(8),
             readonly: false,
             io_queues: 4,
@@ -948,9 +978,14 @@ fn ublk_recovery_fewer_threads_and_stale_sysfs_ino_guard() {
         backend,
     )
     .unwrap();
+    let unix_str = server
+        .unix_socket_path()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
 
     let attached = rpc_attach(
-        &listen_str,
+        &unix_str,
         &AttachRequest {
             export: "disk0",
             dev_id: None,
@@ -1007,6 +1042,7 @@ fn ublk_recovery_fewer_threads_and_stale_sysfs_ino_guard() {
     let server2 = UblkServer::start(
         UblkConfig {
             listen,
+            unix_socket: Some(root.join("ublk2.sock")),
             threads: Some(2),
             readonly: false,
             io_queues: 4,
@@ -1051,6 +1087,7 @@ fn ublk_recovery_fewer_threads_and_stale_sysfs_ino_guard() {
     let server3 = UblkServer::start(
         UblkConfig {
             listen,
+            unix_socket: Some(root.join("ublk3.sock")),
             threads: Some(2),
             readonly: false,
             io_queues: 4,
@@ -1072,6 +1109,7 @@ fn ublk_recovery_fewer_threads_and_stale_sysfs_ino_guard() {
     let server4 = UblkServer::start(
         UblkConfig {
             listen,
+            unix_socket: Some(root.join("ublk4.sock")),
             threads: Some(2),
             readonly: false,
             io_queues: 4,
@@ -1084,8 +1122,13 @@ fn ublk_recovery_fewer_threads_and_stale_sysfs_ino_guard() {
         backend4,
     )
     .unwrap();
+    let unix_str4 = server4
+        .unix_socket_path()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(rpc_lookup(&listen_str, "disk0").unwrap(), Some(dev_id));
-    rpc_detach_dev(&listen_str, dev_id).unwrap();
+    rpc_detach_dev(&unix_str4, dev_id).unwrap();
     cleanup.active = false;
     server4.shutdown();
 }
@@ -1203,6 +1246,7 @@ fn ublk_kernel_readonly_overlay_copy_up_and_user_recovery() {
     let server1 = UblkServer::start(
         UblkConfig {
             listen,
+            unix_socket: Some(root.join("ublk1.sock")),
             threads: Some(4),
             readonly: false,
             io_queues: 2,
@@ -1215,9 +1259,14 @@ fn ublk_kernel_readonly_overlay_copy_up_and_user_recovery() {
         Arc::clone(&overlay1) as Arc<dyn Backend>,
     )
     .unwrap();
+    let unix_str1 = server1
+        .unix_socket_path()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
 
     let attached = rpc_attach(
-        &listen_str,
+        &unix_str1,
         &AttachRequest {
             export: "ro_overlay",
             dev_id: None,
@@ -1289,6 +1338,7 @@ fn ublk_kernel_readonly_overlay_copy_up_and_user_recovery() {
     let server2 = UblkServer::start(
         UblkConfig {
             listen,
+            unix_socket: Some(root.join("ublk2.sock")),
             threads: Some(4),
             readonly: false,
             io_queues: 2,
@@ -1301,6 +1351,11 @@ fn ublk_kernel_readonly_overlay_copy_up_and_user_recovery() {
         Arc::clone(&overlay2) as Arc<dyn Backend>,
     )
     .unwrap();
+    let unix_str2 = server2
+        .unix_socket_path()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(
         rpc_lookup(&listen_str, "ro_overlay").unwrap(),
         Some(attached.dev_id)
@@ -1322,7 +1377,7 @@ fn ublk_kernel_readonly_overlay_copy_up_and_user_recovery() {
         assert_eq!(buf, vec![0x22u8; 4096]);
     }
 
-    rpc_detach_dev(&listen_str, attached.dev_id).unwrap();
+    rpc_detach_dev(&unix_str2, attached.dev_id).unwrap();
     cleanup.dev_id = None;
     server2.shutdown();
     drop(overlay2);
@@ -1345,6 +1400,7 @@ fn ublk_max_io_size_config_validation_and_kernel_max_sectors() {
     let err = UblkServer::start(
         UblkConfig {
             listen,
+            unix_socket: Some(root.join("ublk-invalid.sock")),
             threads: Some(1),
             readonly: false,
             io_queues: 1,
@@ -1392,6 +1448,7 @@ fn ublk_max_io_size_config_validation_and_kernel_max_sectors() {
         let server = UblkServer::start(
             UblkConfig {
                 listen,
+                unix_socket: Some(root.join(format!("ublk-{max_io}.sock"))),
                 threads: Some(2),
                 readonly: false,
                 io_queues: 2,
@@ -1404,9 +1461,13 @@ fn ublk_max_io_size_config_validation_and_kernel_max_sectors() {
             Arc::clone(&backend),
         )
         .unwrap();
-        let listen_str = server.bound_addr().to_string();
+        let unix_str = server
+            .unix_socket_path()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let attached = rpc_attach(
-            &listen_str,
+            &unix_str,
             &AttachRequest {
                 export: "disk",
                 dev_id: None,
@@ -1451,7 +1512,7 @@ fn ublk_max_io_size_config_validation_and_kernel_max_sectors() {
             assert_eq!(got, payload);
         }
 
-        rpc_detach_dev(&listen_str, attached.dev_id).unwrap();
+        rpc_detach_dev(&unix_str, attached.dev_id).unwrap();
         cleanup.dev_id = None;
         server.shutdown();
     }

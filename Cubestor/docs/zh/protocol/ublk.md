@@ -2,7 +2,7 @@
 
 ublk 前端基于内核 `ublk_drv` 和 `io_uring`，把卷直接暴露为本机 `/dev/ublkbN` 块设备。
 
-一个 `cubestord` 实例在分片内联 `io_uring` 工作线程池上托管全部已挂载的 ublk 设备，并监听一个本机回环 TCP 控制地址（默认 `127.0.0.1:10810`），供 `cubestorcli` 执行 `attach`、`detach`、`devices` 和映射查询。非回环监听地址会被拒绝。
+一个 `cubestord` 实例在分片内联 `io_uring` 工作线程池上托管全部已挂载的 ublk 设备，并同时暴露两个控制端点：一个本机回环 TCP 端点（默认 `127.0.0.1:10810`，拒绝非回环地址），仅提供只读查询（`LIST`、`LOOKUP`、`LOOKUP_DEV`）；以及一个默认启用的 `0600` 权限 Unix 域控制套接字（`<control-dir>/ublk-<ip>-<port>.sock`，其中 `<control-dir>` 在 root 下为 `/run/cubestor/control`，非 root 下回退到 `$XDG_RUNTIME_DIR/cubestor/control` 或 `$TMPDIR/cubestor-control-<uid>`），通过 `SO_PEERCRED` 校验对端 UID（要求 `peer_uid == daemon_euid || peer_uid == 0`），用于执行 `cubestorcli attach`、`detach` 等变更操作。
 
 ## 内核前置要求
 
@@ -51,17 +51,20 @@ ublk 前端基于内核 `ublk_drv` 和 `io_uring`，把卷直接暴露为本机 
 - 导出名不能包含空白字符或 NUL 字节。
 - 只读导出上的写与写零操作返回只读错误。
 
-## 本机回环控制协议
+## 控制协议与鉴权边界
 
-TCP 回环监听接受行文本命令（单行最长 4096 字节，固定 8–32 个控制工作线程 + 默认 512 有界排队队列，由 `[common] accept-queue` 统一控制队列长度与 TCP `listen` backlog；队满返回 `error busy` 并计入 `cubestor_ublk_control_rejected_total`，服务端命令读写超时 5 秒、客户端 RPC 总超时 60 秒）：
+ublk 控制面接受行文本命令（单行最长 4096 字节，固定 8–32 个控制工作线程 + 默认 512 有界排队队列，由 `[common] accept-queue` 统一控制队列长度与 `listen` backlog；队满返回 `error busy` 并计入 `cubestor_ublk_control_rejected_total`，服务端命令读写超时 5 秒、客户端 RPC 总超时 60 秒），并在两个端点上区分权限边界：
 
-| 命令 | 参数 | 用途 |
-| --- | --- | --- |
-| `ATTACH` | `<export> [dev_id=N] [readonly=0\|1] [io_queues=N] [queue_depth=N]` | 打开卷，创建并启动 `/dev/ublkbN`，写入绑定记录 |
-| `DETACH` | `dev_id=N \| name=<export> \| all` | 删除绑定记录，停止并排空队列，删除 `/dev/ublkbN`，关闭会话 |
-| `LIST` | — | 列出当前已挂载设备（`dev_id`、大小、块大小、只读、队列数、队列深度、卷名） |
-| `LOOKUP` | `<export>` | 查询 `<export>` 是否已挂载并返回其 `dev_id` |
-| `LOOKUP_DEV` | `<dev_id>` | 以 O(1) 查询 `<dev_id>` 是否由当前 daemon 托管并返回对应卷名 |
+- **本机回环 TCP（`--listen`，默认 `127.0.0.1:10810`）**：无鉴权只读查询端点，仅接受 `LIST`、`LOOKUP` 和 `LOOKUP_DEV`；对 `ATTACH`、`DETACH` 等变更命令默认拒绝并返回 `error errno=13 ...`（`EACCES`）。
+- **Unix 域控制套接字（`<control-dir>/ublk-<ip>-<port>.sock`，权限 `0600`）**：随回环 TCP 监听默认启用。每个连接均通过 `SO_PEERCRED` 校验对端有效 UID，仅放行与守护进程 EUID 相同或为 `0`（root）的对端，未授权连接返回 `error errno=13 ...`（`EACCES`）。鉴权通过的连接可执行只读查询以及 `ATTACH`、`DETACH` 变更命令。`cubestorcli attach` 和 `detach` 默认自动将变更 RPC 路由到该 Unix 控制套接字。
+
+| 命令 | 参数 | 传输通道 | 用途 |
+| --- | --- | --- | --- |
+| `ATTACH` | `<export> [dev_id=N] [readonly=0\|1] [io_queues=N] [queue_depth=N]` | 仅限 Unix（`SO_PEERCRED`） | 打开卷，创建并启动 `/dev/ublkbN`，写入绑定记录 |
+| `DETACH` | `dev_id=N \| name=<export> \| all` | 仅限 Unix（`SO_PEERCRED`） | 删除绑定记录，停止并排空队列，删除 `/dev/ublkbN`，关闭会话 |
+| `LIST` | — | 回环 TCP 或 Unix | 列出当前已挂载设备（`dev_id`、大小、块大小、只读、队列数、队列深度、卷名） |
+| `LOOKUP` | `<export>` | 回环 TCP 或 Unix | 查询 `<export>` 是否已挂载并返回其 `dev_id` |
+| `LOOKUP_DEV` | `<dev_id>` | 回环 TCP 或 Unix | 以 O(1) 查询 `<dev_id>` 是否由当前 daemon 托管并返回对应卷名 |
 
 ## 设备绑定与 `USER_RECOVERY`
 
@@ -89,3 +92,4 @@ TCP 回环监听接受行文本命令（单行最长 4096 字节，固定 8–32
 | `CUBESTOR_FRONTEND` | `ublk` |
 | `ublk_addr` | 监听回环 IP |
 | `ublk_port` | 实际绑定的端口（`--listen 127.0.0.1:0` 时是内核分配的端口） |
+| `ublk_unix_socket` | 带 `SO_PEERCRED` 鉴权的 ublk Unix 控制套接字路径 |

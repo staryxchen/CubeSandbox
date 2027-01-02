@@ -61,7 +61,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 
 | 键 | 默认 | 作用 |
 | --- | --- | --- |
-| `listen` | `127.0.0.1:10810` | 本机回环 TCP 控制地址（供 `cubestorcli attach/detach/devices` 使用）。非回环地址被拒绝 |
+| `listen` | `127.0.0.1:10810` | 本机回环 TCP 控制地址（非回环地址被拒绝），仅提供只读查询（`LIST`/`LOOKUP`/`LOOKUP_DEV`，如 `cubestorcli devices`）；通过回环 TCP 发送的变更命令（`ATTACH`/`DETACH`）会被拒绝并返回 `EACCES`。`attach`/`detach` 等变更命令默认路由到守护进程的 `0600` 权限 Unix 控制套接字（`<control-dir>/ublk-<ip>-<port>.sock`，或在 `cubestord --run` 下使用 `ublk_unix_socket`），并通过 `SO_PEERCRED` 校验对端 UID（`peer_uid == daemon_euid || peer_uid == 0`） |
 | `io-queues` | 4 | 每块设备默认硬件队列数（静态范围 `1..=128`，可通过 `cubestorcli attach --io-queues` 覆盖；运行时上限为 `min(在线 CPU 数, threads)`） |
 | `queue-depth` | 16 | 每个硬件队列默认深度，`1..=1024` |
 | `max-io-size` | 协议默认（`512K`） | 与 NVMe 相同，可选跨前端单次 I/O 上限（`64K`–`1M`，2 的幂），对应 `max_io_buf_bytes` / `max_sectors` |
