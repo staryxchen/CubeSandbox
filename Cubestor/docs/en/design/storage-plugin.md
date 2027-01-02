@@ -75,13 +75,13 @@ Create staging names under the reserved `.import.` prefix, omit them from listin
 | --- | --- |
 | `local-dir/.reclaim.lock` | Serializes `sync` and `reclaim` |
 | Exclusive lock on open local volume | Blocks local `sync` and `delete` while in use |
-| Exclusive lock on shared volume | Control operations (`create`, `clone`, offline `sync`, `delete`) |
+| Exclusive lock on shared volume | Control operations (`create`, `clone`, offline `sync`, `delete`, and `check --fix` when the shared volume is modified) |
 
 Directory and `.so` backends lock the underlying file; gRPC locks the file on the server side for the duration of the operation.
 
 Device reads, local writes, and cache fills do not take the shared volume lock. Only the control plane writes to shared storage: one writer publishes the baseline, then many nodes read it.
 
-Among CLI commands, `info`, `check`, `list`, `diff`, `export`, `prepare`, and `reclaim` do not take the shared exclusive lock. `create`, `clone`, offline `sync`, and `delete` acquire it per volume. When the local file is already locked by a running daemon, `sync` runs online without locking the shared volume (the daemon itself blocks reclaim).
+Among CLI commands, `info`, read-only `check`, `list`, `diff`, `export`, `prepare`, and `reclaim` do not take the shared exclusive lock. `create`, `clone`, offline `sync`, and `delete` acquire it per volume, and `check --fix` acquires it before publishing back to shared storage only when the shared volume was actually modified (skipping both locking and write-back when the shared volume is unchanged or only the local layer was repaired). When the local file is already locked by a running daemon, `sync` runs online without locking the shared volume (the daemon itself blocks reclaim).
 
 `delete` locks the shared volume first, then the local layer, before removing files — preventing the shared baseline from disappearing while the local layer is busy.
 
@@ -91,7 +91,7 @@ Whether file locks work across nodes on a network filesystem depends on that fil
 
 With `shared-dir`, `cubestorcli` operates on directory files directly. Without `shared-dir`, `create`, `sync`, `clone`, `delete`, `info`, `check`, `list`, `prepare`, `diff`, and `export` route through the configured `.so` or gRPC plugin.
 
-`check`, `diff`, and `export` stage plugin volumes into temporary sparse files. `prepare` stages only the prefix before chunk 0 metadata. All four commands validate the shared image headers before staging. If decoding fails, they stop without copying a partial image. `check --fix` publishes the staged volume only if the check succeeds.
+`check`, `diff`, and `export` stage plugin volumes into temporary sparse files. `prepare` stages only the prefix before chunk 0 metadata. All four commands validate the shared image headers before staging. If decoding fails, they stop without copying a partial image. `check --fix` publishes the staged volume only if the check succeeds and the shared volume was modified, acquiring a non-blocking exclusive lock on the shared volume before write-back and releasing it on exit; when the shared volume is unchanged (or only the local layer was repaired), locking and write-back are skipped.
 
 Volume growth builds on `set_size` by appending chunks per [volume-format.md](volume-format.md) (grow-only).
 

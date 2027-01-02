@@ -75,6 +75,7 @@ pub struct Issue {
 #[derive(Clone, Debug, Default)]
 pub struct CheckResult {
     pub issues: Vec<Issue>,
+    pub shared_modified: bool,
 }
 
 impl CheckResult {
@@ -232,6 +233,7 @@ fn check_overlay(local: &Path, shared: &Path, fix: bool) -> Result<CheckResult> 
     }
 
     let shared_result = check_image(shared, Role::Shared, fix, None)?;
+    result.shared_modified = shared_result.shared_modified;
     result.issues.extend(shared_result.issues);
     if result.issues.iter().any(|issue| issue.fatal) {
         return Ok(result);
@@ -385,6 +387,9 @@ fn check_image(
         let end = image_end(&image.info);
         ftruncate_fd(image.fd.as_raw_fd(), end)
             .map_err(|err| Error::from_io("ftruncate image", err))?;
+        if image.role == Role::Shared {
+            result.shared_modified = true;
+        }
     }
     if !load_tables(&mut image, &mut result, fix)? {
         return Ok(result);
@@ -409,6 +414,9 @@ fn check_image(
     }
     if fix && image.dirty() {
         image.commit()?;
+        if image.role == Role::Shared {
+            result.shared_modified = true;
+        }
         let label = image.label.clone();
         for issue in &mut result.issues {
             if issue.path == label && issue.repair && !issue.fatal {
@@ -2279,6 +2287,174 @@ mod tests {
             "expected data_verify mismatch, got:\n{}",
             res.render()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_overlay_tracks_shared_modified_only_when_shared_is_repaired() {
+        use crate::backend::overlay::format::{header_store, local_header_store};
+
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-check-shared-modified-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("shared")).unwrap();
+        fs::create_dir_all(dir.join("local")).unwrap();
+        let shared_path = dir.join("shared").join("vol");
+        let local_path = dir.join("local").join("vol");
+
+        let mut sh_info = CubestorInfo::with_block_size(4 << 20, "vol", "", 4096).unwrap();
+        sh_info.uuid = new_volume_uuid().unwrap();
+        sh_info.global_flags |= CUBESTOR_G_F_FULL;
+        let expected_len = image_end(&sh_info);
+
+        let write_clean_pair = |local_flags: u64| {
+            let sf = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&shared_path)
+                .unwrap();
+            sf.set_len(expected_len).unwrap();
+            let mut sh_raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut sh_raw, &sh_info);
+            pwrite_full(sf.as_raw_fd(), &sh_raw, 0).unwrap();
+
+            let mut loc_info = sh_info.clone();
+            loc_info.global_flags &= !CUBESTOR_G_F_FULL;
+            loc_info.local_header_present = true;
+            loc_info.sync_state = CUBESTOR_SYNC_UNSYNCED;
+            loc_info.local_flags = local_flags;
+            loc_info.alloc_loaded_pages = 1;
+            let lf = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&local_path)
+                .unwrap();
+            lf.set_len(expected_len).unwrap();
+            let mut loc_raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut loc_raw, &loc_info);
+            pwrite_full(lf.as_raw_fd(), &loc_raw, 0).unwrap();
+            let mut lhdr = [0u8; CUBESTOR_HEADER_SIZE];
+            local_header_store(&mut lhdr, &loc_info);
+            pwrite_full(lf.as_raw_fd(), &lhdr, loc_info.local_header_begin).unwrap();
+        };
+
+        // 1. Healthy overlay with fix = true -> shared_modified == false.
+        write_clean_pair(CUBESTOR_L_F_DELTA);
+        let healthy = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(healthy.status_code(), 0, "{}", healthy.render());
+        assert!(healthy.issues.is_empty(), "{}", healthy.render());
+        assert!(
+            !healthy.shared_modified,
+            "healthy overlay must not mark shared_modified"
+        );
+
+        // 2. Local-only repair (inconsistent RECLAIMABLE without READONLY) -> shared_modified == false.
+        write_clean_pair(CUBESTOR_L_F_DELTA | CUBESTOR_L_F_RECLAIMABLE);
+        let local_only = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(local_only.status_code(), 0, "{}", local_only.render());
+        assert!(!local_only.issues.is_empty());
+        assert!(
+            !local_only.shared_modified,
+            "local-only repair must not mark shared_modified"
+        );
+
+        // 3. Shared metadata repair (orphan allocation bit in shared chunk 0).
+        write_clean_pair(CUBESTOR_L_F_DELTA);
+        {
+            let sf = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&shared_path)
+                .unwrap();
+            pwrite_full(sf.as_raw_fd(), &[1u8], sh_info.alloc_bitmap_begin).unwrap();
+        }
+        // Read-only check reports repairable issue without modifying shared.
+        let shared_ro = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(shared_ro.status_code(), 1, "{}", shared_ro.render());
+        assert!(
+            !shared_ro.shared_modified,
+            "read-only check must not mark shared_modified"
+        );
+        // Fix repairs shared metadata and marks shared_modified == true.
+        let shared_meta_fixed = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            shared_meta_fixed.status_code(),
+            0,
+            "{}",
+            shared_meta_fixed.render()
+        );
+        assert!(
+            shared_meta_fixed.shared_modified,
+            "shared metadata repair must mark shared_modified"
+        );
+
+        // 4. Shared file length repair (oversized shared file).
+        write_clean_pair(CUBESTOR_L_F_DELTA);
+        {
+            let sf = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&shared_path)
+                .unwrap();
+            sf.set_len(expected_len + 4096).unwrap();
+        }
+        let shared_len_fixed = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            shared_len_fixed.status_code(),
+            0,
+            "{}",
+            shared_len_fixed.render()
+        );
+        assert!(
+            shared_len_fixed.shared_modified,
+            "shared length repair must mark shared_modified"
+        );
+        assert_eq!(fs::metadata(&shared_path).unwrap().len(), expected_len);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
