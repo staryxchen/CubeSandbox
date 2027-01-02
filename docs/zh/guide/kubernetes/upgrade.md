@@ -19,8 +19,9 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 - 若本次跨版本升级涉及数据库表结构变更（尤其是从 `v0.8.0` 及更早版本升级且使用 PostgreSQL），请先阅读文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 - 建议每次升级只修改 `runtime-values.yaml` 中需要变更的镜像 `tag`，各镜像对应哪条工作负载见[工作负载分工与重建边界](#工作负载分工与重建边界)。
 - 本版本默认开启 Cubestor。原本关闭的集群若要保持关闭，升级时设置 `cubeCubestor.enabled: false`。
-- 本版本默认将控制面业务日志输出到容器标准输出（`stdout`/`stderr`）。若需保持原有文件日志行为，升级时设置 `controlPlane.logs.console.enabled=false`，详见文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
+- 本版本默认将控制面业务日志输出到容器标准输出（`stdout`/`stderr`）。若需保持容器内文件日志行为（仅 `cubeProxy.logs.hostPath` 保留在宿主机），升级时设置 `controlPlane.logs.console.enabled=false`，详见文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 - 本版本新建沙箱默认启用 `restartPolicy: OnFailure`，并默认关闭隐式 `envd` 存活探针。如需保持原有行为，可在 `runtime-values.yaml` 中设置 `controlPlane.master.defaultRestartPolicy: Never`，或在 `Cubelet/dynamicconf/conf.yaml` 设置 `common.default_liveness_probe.enabled: true`。
+- 本版本全新安装默认关闭宿主机目录挂载。存量集群随本 Chart 执行 `helm upgrade` 时会自动保留原有开关状态（如需关闭请显式设置 `hostMount.enabled: false`）；使用离线/GitOps 渲染（`helm template`、Argo CD、Flux）时，需显式设置 `hostMount.enabled`（保持开启请设为 `true`）。
 :::
 
 **从使用旧生命周期服务的版本升级时，不能直接滚动更新。** 先暂停生命周期写入和入口唤醒，排空旧服务已受理的操作，并暂停可能重建旧服务的自动化。再以前台级联方式删除旧 Deployment，等其 ReplicaSet 和 Pod 全部消失。仅将 Deployment 缩容到零不够。
@@ -79,16 +80,16 @@ kubectl label nodes <worker-03> <worker-04> cube.tencent.com/upgrade-group=blue 
 ```yaml
 images:
   cubelet:
-    tag: v0.9.1
+    tag: v1.0.0-rc2
   cubeEgress:
-    tag: v0.9.1
+    tag: v1.0.0-rc2
   nodeInit:
-    tag: v0.9.1
+    tag: v1.0.0-rc2
   # 需要一起升级控制面或工具链时再补上对应键，例如：
   # master:
-  #   tag: v0.9.1
+  #   tag: v1.0.0-rc2
   # cubeShim:
-  #   tag: v0.9.1
+  #   tag: v1.0.0-rc2
 ```
 
 本版本的共享 IP L3 回落需要在同一次计算节点升级里同时改这三个 tag。详见本页开头的提示。
@@ -365,10 +366,15 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
 - **PostgreSQL 从 `v0.8.0` 及更早版本升级**：若迁移向现有表添加列（`ADD COLUMN`），旧版连接上的缓存查询可能返回 `SQLSTATE 0A000`（[Issue #2380](https://github.com/TencentCloud/CubeSandbox/issues/2380)）。请先将读取受影响表的旧实例全部摘流并停止（注意 CubeOps 默认 `RollingUpdate` 且 `maxSurge: 1`，若 CubeMaster 配置了多副本 `RollingUpdate` 同样需确认所有旧副本已停止），再启动新版组件或执行带外迁移，待迁移成功且新连接建立后再恢复流量。
 :::
 
+::: warning GHSA-hrph-w9wm-p3hg 修复前更新过的私有沙箱
+- 受影响版本中，网络更新若省略 `allowPublicTraffic`，会把该字段从存储的 create spec 中清掉，而运行中沙箱仍然是私有的。本次修复把入站设置改为创建时锁定并保留创建时值，**不会回填**已经被清掉的 spec。
+- 升级后，凡是做过这种更新的私有沙箱，在 fork 或 clone 之前请重建。之后再在更新请求里带 `"allowPublicTraffic": false` 也无法修复 spec —— 该字段会被忽略。在重建之前，请把没有 `trafficAccessToken` 的 fork 响应当作公开沙箱处理。
+:::
+
 ::: info 控制面控制台日志（默认开启）
 - **控制面滚动与混合版本**：从旧版 Chart 首次升级会滚动全部 5 个控制面 Deployment。若分步做混合版本升级，请在所有控制面镜像更新完成前保持 `controlPlane.logs.console.enabled=false`。
 - **本地留存与集中采集**：容器日志由 kubelet 按 CRI 规则轮转，Pod 重建后本地副本即消失。如需持久化留存，请开启集中组件日志采集（详见[可观测性部署](../observability.md)）。
-- **外部 CubeProxy 日志采集**：控制台模式下，CubeProxy 改为输出到 `stdout`/`stderr` 而不再写入 `cubeProxy.logs.hostPath`。若集群有外部日志 Agent 采集该宿主机目录，请切换为容器日志采集并手动清理旧宿主机文件，或设置 `controlPlane.logs.console.enabled=false` 保持原文件采集方式。
+- **外部 CubeProxy 日志采集**：控制台模式下，CubeProxy 改为输出到 `stdout`/`stderr` 而不再写入 `cubeProxy.logs.hostPath`。若集群有外部日志 Agent 采集该宿主机目录，请切换为采集 `/var/log/pods` 容器日志并手动清理旧宿主机文件，或设置 `controlPlane.logs.console.enabled=false` 保持 CubeProxy 宿主机文件采集方式（其他控制面组件在该模式下仅写入容器内，仅 `cubeProxy.logs.hostPath` 为兼容历史采集保留）。
 - **权限确认**：CubeProxy 访问日志（含请求路径与查询参数）可通过 `kubectl logs` 查看，共享集群请确认命名空间的 Pod 日志查看权限。
 :::
 

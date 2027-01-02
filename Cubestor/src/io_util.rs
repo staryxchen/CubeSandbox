@@ -488,6 +488,13 @@ pub fn sync_file_range_write(fd: RawFd, offset: u64, len: u64) -> io::Result<()>
     sync_file_range_flags(fd, offset, len, libc::SYNC_FILE_RANGE_WRITE)
 }
 
+#[cfg(test)]
+thread_local! {
+    // Count only the calling thread, not the independent writebehind workers.
+    pub(crate) static RANGE_SYNC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FDATASYNC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Wait for any in-flight writeback on `[offset, offset + len)` to finish
 /// without initiating new writeback or waiting on later writes.
 pub fn sync_file_range_wait_before(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
@@ -495,9 +502,12 @@ pub fn sync_file_range_wait_before(fd: RawFd, offset: u64, len: u64) -> io::Resu
 }
 
 fn sync_file_range_flags(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Result<()> {
+    // Linux interprets zero length as "through EOF", not an empty range.
     if len == 0 {
         return Ok(());
     }
+    #[cfg(test)]
+    RANGE_SYNC_CALLS.set(RANGE_SYNC_CALLS.get() + 1);
     loop {
         // SAFETY: Kernel validates `fd`, `offset`, `len`, and flags.
         let rc = unsafe {
@@ -525,6 +535,8 @@ pub fn fadvise_random(fd: RawFd) -> io::Result<()> {
 }
 
 pub fn fdatasync_fd(fd: RawFd) -> io::Result<()> {
+    #[cfg(test)]
+    FDATASYNC_CALLS.set(FDATASYNC_CALLS.get() + 1);
     loop {
         // SAFETY: Kernel validates `fd` and returns EBADF if invalid.
         if unsafe { libc::fdatasync(fd) } == 0 {
@@ -1256,15 +1268,15 @@ pub fn wait_accept_backoff(wake_fd: RawFd, stop: &AtomicBool, timeout_ms: libc::
     let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
 }
 
-/// Wait until `fd` becomes readable (or the peer closes/errors), waking early
-/// if `stop` is set or `deadline` expires.
-///
-/// Returns `Ok(true)` when `fd` is ready for `read()`, and `Ok(false)` when
-/// `stop` was set or `deadline` elapsed.
-pub fn poll_readable_until(fd: RawFd, deadline: Instant, stop: &AtomicBool) -> io::Result<bool> {
+fn poll_event_until(
+    fd: RawFd,
+    events: libc::c_short,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<bool> {
     let mut pfd = libc::pollfd {
         fd,
-        events: libc::POLLIN,
+        events,
         revents: 0,
     };
     loop {
@@ -1293,6 +1305,24 @@ pub fn poll_readable_until(fd: RawFd, deadline: Instant, stop: &AtomicBool) -> i
             return Err(err);
         }
     }
+}
+
+/// Wait until `fd` becomes readable (or the peer closes/errors), waking early
+/// if `stop` is set or `deadline` expires.
+///
+/// Returns `Ok(true)` when `fd` is ready for `read()`, and `Ok(false)` when
+/// `stop` was set or `deadline` elapsed.
+pub fn poll_readable_until(fd: RawFd, deadline: Instant, stop: &AtomicBool) -> io::Result<bool> {
+    poll_event_until(fd, libc::POLLIN, deadline, stop)
+}
+
+/// Wait until `fd` becomes writable (or the peer closes/errors), waking early
+/// if `stop` is set or `deadline` expires.
+///
+/// Returns `Ok(true)` when `fd` is ready for `write()`, and `Ok(false)` when
+/// `stop` was set or `deadline` elapsed.
+pub fn poll_writable_until(fd: RawFd, deadline: Instant, stop: &AtomicBool) -> io::Result<bool> {
+    poll_event_until(fd, libc::POLLOUT, deadline, stop)
 }
 
 /// Bounded FIFO queue shared between an accept loop and a fixed pool of worker
@@ -1593,6 +1623,13 @@ mod tests {
     }
 
     #[test]
+    fn empty_writeback_ranges_skip_the_kernel() {
+        super::sync_file_range_write(-1, 0, 0).unwrap();
+        super::sync_file_range_wait_before(-1, 0, 0).unwrap();
+        super::sync_file_range_flags(-1, 4096, 0, libc::SYNC_FILE_RANGE_WRITE).unwrap();
+    }
+
+    #[test]
     fn direct_pwrite_and_cache_hints_handle_aligned_and_unaligned_buffers() {
         use std::os::unix::fs::OpenOptionsExt;
 
@@ -1744,5 +1781,35 @@ mod tests {
         assert!(should_log_rate_limited(100));
         assert!(!should_log_rate_limited(101));
         assert!(should_log_rate_limited(200));
+    }
+
+    #[test]
+    fn poll_writable_until_respects_readiness_stop_and_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("unix pair");
+        let stop = AtomicBool::new(false);
+
+        // Fresh socket is immediately writable.
+        assert!(super::poll_writable_until(
+            a.as_raw_fd(),
+            Instant::now() + Duration::from_secs(1),
+            &stop
+        )
+        .unwrap());
+
+        // Already-set stop flag returns false immediately.
+        stop.store(true, Ordering::Release);
+        assert!(!super::poll_writable_until(
+            a.as_raw_fd(),
+            Instant::now() + Duration::from_secs(1),
+            &stop
+        )
+        .unwrap());
+
+        // Expired deadline returns false immediately.
+        stop.store(false, Ordering::Release);
+        assert!(!super::poll_writable_until(a.as_raw_fd(), Instant::now(), &stop).unwrap());
     }
 }

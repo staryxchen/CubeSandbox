@@ -923,6 +923,8 @@ func checkAndGetHostDirVolumeSource(src *types.HostDirVolumeSources, out *cubebo
 	if src == nil {
 		return nil
 	}
+	// Switch enforcement happens earlier in injectHostDirMounts.
+	out.VolumeSource.HostDirVolumes = &cubebox.HostDirVolumeSources{}
 	for _, s := range src.VolumeSources {
 		if s.Name == "" {
 			return errors.New("host_dir volume source name must not be empty")
@@ -930,18 +932,16 @@ func checkAndGetHostDirVolumeSource(src *types.HostDirVolumeSources, out *cubebo
 		if s.HostPath == "" {
 			return fmt.Errorf("host_dir volume source %q: host_path must not be empty", s.Name)
 		}
-		cleaned, err := validateHostPath(s.HostPath)
+		cleaned, allowedRoot, err := validateHostPath(s.HostPath)
 		if err != nil {
 			return fmt.Errorf("host_dir volume source %q: %w", s.Name, err)
 		}
 		s.HostPath = cleaned
-	}
-	out.VolumeSource.HostDirVolumes = &cubebox.HostDirVolumeSources{}
-	for _, s := range src.VolumeSources {
 		out.VolumeSource.HostDirVolumes.VolumeSources = append(out.VolumeSource.HostDirVolumes.VolumeSources,
 			&cubebox.HostDirSource{
-				Name:     s.Name,
-				HostPath: s.HostPath,
+				Name:        s.Name,
+				HostPath:    s.HostPath,
+				AllowedRoot: allowedRoot,
 			})
 	}
 	return nil
@@ -1126,10 +1126,18 @@ func SafePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
 		tmpReq.Annotations[constants.CubeAnnotationsInsUserData] = "*"
 	}
 	cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
+	redactSecretAnnotationsForLog(tmpReq.Annotations)
 
 	for _, v := range tmpReq.Containers {
-		if v.Image.Token != "" {
-			v.Image.Token = "*"
+		if v == nil {
+			continue
+		}
+		redactSecretAnnotationsForLog(v.Annotations)
+		if v.Image != nil {
+			if v.Image.Token != "" {
+				v.Image.Token = "*"
+			}
+			redactSecretAnnotationsForLog(v.Image.Annotations)
 		}
 	}
 
@@ -1149,6 +1157,17 @@ func SafePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
 		}
 	}
 	return utils.InterfaceToString(tmpReq)
+}
+
+func redactSecretAnnotationsForLog(annotations map[string]string) {
+	if annotations == nil {
+		return
+	}
+	for _, key := range constants.TemplateSecretAnnotationKeys {
+		if _, ok := annotations[key]; ok {
+			annotations[key] = "*"
+		}
+	}
 }
 
 // SafePrintDeleteCubeSandboxReq clones req, redacts any plugin private_data

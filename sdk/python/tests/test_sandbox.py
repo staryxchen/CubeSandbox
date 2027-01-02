@@ -1308,6 +1308,22 @@ class TestIsRunning:
         sb._client = httpx.Client(transport=httpx.MockTransport(handler))
         return sb
 
+    @pytest.mark.parametrize("request_timeout, expected", [(None, 7), (0.25, 0.25)])
+    def test_request_timeout_applies_to_both_probes(self, request_timeout, expected):
+        sb = Sandbox(SANDBOX_DATA, config=make_config(request_timeout=7))
+        seen = []
+
+        def handler(request):
+            seen.append(request.extensions["timeout"]["read"])
+            return httpx.Response(204)
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            sb._client = client
+            with patch.object(sb._session, "get", return_value=mock_response(SANDBOX_DATA)) as get:
+                assert sb.is_running(request_timeout=request_timeout) is True
+        assert get.call_args.kwargs["timeout"] == expected
+        assert seen == [expected]
+
     def test_running_state_probes_data_plane_true(self):
         sb = self._sandbox(lambda req: httpx.Response(204))
         with patch.object(sb, "get_info", return_value=self._info("running")):
@@ -1764,6 +1780,23 @@ class TestParseStream:
         ex = Execution()
         _parse_line(ex, "not json at all")
         assert ex.results == []
+
+    @pytest.mark.parametrize("line", ["null", "42", '"hello"', "[1, 2]", "true"])
+    def test_ignores_non_object_json(self, line):
+        ex = Execution()
+        _parse_line(ex, line)
+        _parse_line(ex, '{"type":"stdout","text":"after\\n"}')
+        assert ex.results == []
+        assert ex.error is None
+        assert ex.logs.stdout == ["after\n"]
+
+    def test_run_code_keeps_output_after_non_object_line(self):
+        body = b'null\n{"type":"stdout","text":"after\\n"}\n'
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+        sb = make_sandbox()
+        sb._client = httpx.Client(transport=transport)
+        execution = sb.run_code("print('after')")
+        assert execution.logs.stdout == ["after\n"]
 
     def test_ignores_empty_line(self):
         ex = Execution()

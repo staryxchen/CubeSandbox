@@ -34,6 +34,7 @@ fn nvme_attach_lists_and_detaches_the_namespace() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     local::create(&root, "disk", 8 * 1024 * 1024, 0, 4096).unwrap();
+    local::create(&root, "ro-disk", 8 * 1024 * 1024, 0, 4096).unwrap();
     let backend = LocalBackend::open(&root, false).unwrap();
     let server = NvmeServer::start(
         NvmeConfig {
@@ -137,6 +138,26 @@ fn nvme_attach_lists_and_detaches_the_namespace() {
         device.trim_start_matches("/dev/")
     ))
     .exists());
+    // A repeated selector must not trigger a second writeback or disconnect.
+    let _ro_disconnect = Disconnect(nqn_for_export("ro-disk").unwrap());
+    let rw = cubestorcli(&conf, &["attach", "--name", "disk"]);
+    let ro = cubestorcli(&conf, &["attach", "--name", "ro-disk", "--readonly"]);
+    assert!(rw.status.success(), "{rw:?}");
+    assert!(ro.status.success(), "{ro:?}");
+    let rw = parse_device(&String::from_utf8_lossy(&rw.stdout));
+    let ro = parse_device(&String::from_utf8_lossy(&ro.stdout));
+    let detached = cubestorcli(
+        &conf,
+        &["detach", "--device", &rw, "--device", &ro, "--device", &rw],
+    );
+    assert!(detached.status.success(), "{detached:?}");
+    let output = String::from_utf8_lossy(&detached.stdout);
+    for path in [&rw, &ro] {
+        assert_eq!(output.matches(&format!("detached {path}")).count(), 1);
+        assert!(!Path::new("/sys/class/block")
+            .join(path.trim_start_matches("/dev/"))
+            .exists());
+    }
     drop(server);
     let _ = fs::remove_dir_all(&root);
 }
@@ -1033,6 +1054,250 @@ impl Drop for TestAttachCleanup {
         }
         stop_cubestord(&mut self.daemon);
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+#[ignore = "requires root and kernel /dev/nbdN"]
+fn nbd_readonly_does_not_leak_across_device_reuse() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let vol = format!("nbd-reuse-{}", std::process::id());
+    let other = format!("{vol}-other");
+    let root = std::env::temp_dir().join(format!("cubestor-{vol}"));
+    fs::create_dir(&root).unwrap();
+    for name in [&vol, &other] {
+        local::create(&root, name, 1 << 20, 0, 4096).unwrap();
+    }
+    let conf = root.join("cubestord.conf");
+    let ctl = root.join("cubestord.ctl");
+    fs::write(
+        &conf,
+        format!(
+            "[common]\ncontrol-socket = {}\nmetrics-listen = off\nlog-level = warn\n\
+             [frontend]\ntype = nbd\nlisten = {}\n\
+             [backend]\ntype = local\ndir = {}\n",
+            ctl.display(),
+            reserve_loopback_port(),
+            root.display()
+        ),
+    )
+    .unwrap();
+    let mut guard = TestAttachCleanup {
+        conf: conf.clone(),
+        vol: vol.clone(),
+        attached: false,
+        ro_dev: None,
+        daemon: spawn_cubestord(&conf, &ctl),
+        root,
+    };
+    // Prefer a high idle slot so parallel auto-assigned attaches won't take
+    // the device between our detach and the next explicit attach.
+    let disk = (0..256)
+        .rev()
+        .map(|i| format!("nbd{i}"))
+        .find(|disk| {
+            let sys = Path::new("/sys/block").join(disk);
+            fs::read_to_string(sys.join("size")).is_ok_and(|s| s.trim() == "0")
+                && !sys.join("pid").exists()
+        })
+        .expect("free NBD device");
+    let dev = format!("/dev/{disk}");
+    let mut buf = Aligned4k::new(4096);
+    buf.as_mut_slice().fill(0x5a);
+    // Reuse the exact kernel device with both the same and a different volume.
+    for (name, readonly) in [(&vol, true), (&vol, false), (&vol, true), (&other, false)] {
+        let mut args = vec!["attach", "--name", name.as_str(), "--device", &dev];
+        if readonly {
+            args.push("--readonly");
+        }
+        let out = cubestorcli(&conf, &args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        guard.vol.clone_from(name);
+        guard.attached = true;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let expected = if readonly {
+            "readonly yes"
+        } else {
+            "readonly no"
+        };
+        assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+        assert_eq!(parse_device(&stdout), dev);
+        let ro = fs::read_to_string(format!("/sys/block/{disk}/ro")).unwrap();
+        assert_eq!(ro.trim(), if readonly { "1" } else { "0" }, "{stdout}");
+        let write = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&dev)
+            .and_then(|mut f| f.write_all(buf.as_slice()));
+        if readonly {
+            let err = write.expect_err("read-only NBD mapping accepted a write");
+            assert!(
+                matches!(
+                    err.raw_os_error(),
+                    Some(libc::EPERM | libc::EACCES | libc::EROFS)
+                ),
+                "{dev}: {err}"
+            );
+        } else {
+            write.unwrap();
+        }
+        let out = cubestorcli(&conf, &["detach", "--device", &dev]);
+        assert!(out.status.success(), "{out:?}");
+        guard.attached = false;
+    }
+}
+
+#[test]
+#[ignore = "requires root and kernel nbd, nvme-fabrics, and ublk_drv"]
+fn detach_writes_back_without_flushing_across_frontends() {
+    for frontend in ["nbd", "nvme", "ublk"] {
+        let vol = format!("detach-{frontend}-{}", std::process::id());
+        let root = std::env::temp_dir().join(format!("cubestor-{vol}"));
+        fs::create_dir(&root).unwrap();
+        local::create(&root, &vol, 1 << 20, 0, 4096).unwrap();
+        let conf = root.join("cubestord.conf");
+        let ctl = root.join("cubestord.ctl");
+        let metrics = reserve_loopback_port();
+        fs::write(
+            &conf,
+            format!(
+                "[common]\ncontrol-socket = {}\nmetrics = true\nmetrics-listen = {metrics}\nlog-level = warn\n\
+                 [frontend]\ntype = {frontend}\nlisten = {}\nio-queues = 1\n\
+                 [backend]\ntype = local\ndir = {}\n",
+                ctl.display(),
+                reserve_loopback_port(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        let mut guard = TestAttachCleanup {
+            conf: conf.clone(),
+            vol: vol.clone(),
+            attached: false,
+            ro_dev: None,
+            daemon: spawn_cubestord(&conf, &ctl),
+            root,
+        };
+        let ok = |args: &[&str]| {
+            let out = cubestorcli(&conf, args);
+            assert!(out.status.success(), "{frontend} {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let flushes = || read_prom_gauge(&metrics, "cubestor_backend_ops_total{op=\"flush\"}");
+        let dev = parse_device(&ok(&["attach", "--name", &vol]));
+        guard.attached = true;
+        // Positive control: explicit flush must reach the backend on this kernel.
+        let before = flushes();
+        ok(&["flush", "--device", &dev]);
+        assert!(flushes() > before, "{frontend}: missing explicit flush");
+
+        let mut file = fs::OpenOptions::new().write(true).open(&dev).unwrap();
+        file.write_all(&[0xa5; 4096]).unwrap();
+        drop(file);
+        let before = flushes();
+        ok(&["detach", "--name", &vol]);
+        guard.attached = false;
+        assert_eq!(flushes(), before, "{frontend}: detach issued FLUSH");
+
+        let ro = parse_device(&ok(&["attach", "--name", &vol, "--readonly"]));
+        guard.attached = true;
+        let mut buf = [0; 4096];
+        fs::File::open(&ro).unwrap().read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [0xa5; 4096], "{frontend}: lost buffered write");
+        let before = flushes();
+        ok(&["detach", "--device", &ro]);
+        guard.attached = false;
+        assert_eq!(
+            flushes(),
+            before,
+            "{frontend}: read-only detach issued FLUSH"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires root and kernel nbd, nvme-fabrics, and ublk_drv"]
+fn cubestor_export_rejects_writable_but_allows_readonly_attachments() {
+    for frontend in ["nbd", "nvme", "ublk"] {
+        let vol = format!("export-{frontend}-{}", std::process::id());
+        let root = std::env::temp_dir().join(format!("cubestor-{vol}"));
+        fs::create_dir(&root).unwrap();
+        local::create(&root, &vol, 1 << 20, 0, 4096).unwrap();
+        let conf = root.join("cubestord.conf");
+        let ctl = root.join("cubestord.ctl");
+        fs::write(
+            &conf,
+            format!(
+                "[common]\ncontrol-socket = {}\nmetrics-listen = off\nlog-level = warn\n\
+                 [frontend]\ntype = {frontend}\nlisten = {}\nio-queues = 1\n\
+                 [backend]\ntype = local\ndir = {}\n",
+                ctl.display(),
+                reserve_loopback_port(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        let mut guard = TestAttachCleanup {
+            conf: conf.clone(),
+            vol: vol.clone(),
+            attached: false,
+            ro_dev: None,
+            daemon: spawn_cubestord(&conf, &ctl),
+            root: root.clone(),
+        };
+        let dest = root.join("out.vol");
+        let export = [
+            "export",
+            "--format",
+            "cubestor",
+            &vol,
+            dest.to_str().unwrap(),
+        ];
+        let ok = |args: &[&str]| {
+            let out = cubestorcli(&conf, args);
+            assert!(out.status.success(), "{frontend} {args:?}: {out:?}");
+            out
+        };
+        ok(&["attach", "--name", &vol]);
+        guard.attached = true;
+        let mut args = vec!["--error-format=json"];
+        args.extend(export);
+        let out = cubestorcli(&conf, &args);
+        assert_eq!(out.status.code(), Some(libc::EBUSY), "{frontend}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("\"code\":\"VOLUME_MAPPED\""));
+        assert!(!dest.exists());
+        ok(&["export", &vol, root.join("recovery.raw").to_str().unwrap()]);
+        // A different local directory may contain an unrelated volume with the same name.
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        local::create(&other, &vol, 1 << 20, 0, 4096).unwrap();
+        ok(&[
+            "export",
+            "--format",
+            "cubestor",
+            "--dir",
+            other.to_str().unwrap(),
+            &vol,
+            root.join("other.vol").to_str().unwrap(),
+        ]);
+        ok(&["detach", "--name", &vol]);
+        guard.attached = false;
+
+        let ro = ok(&["attach", "--name", &vol, "--readonly"]);
+        guard.attached = true;
+        if frontend == "nbd" {
+            guard.ro_dev = Some(parse_device(&String::from_utf8_lossy(&ro.stdout)));
+            // The first mapping is read-only; a second mapping still blocks export.
+            let rw = ok(&["attach", "--name", &vol]);
+            let rw_dev = parse_device(&String::from_utf8_lossy(&rw.stdout));
+            let mixed = cubestorcli(&conf, &export);
+            ok(&["detach", "--device", &rw_dev]);
+            assert_eq!(mixed.status.code(), Some(libc::EBUSY), "{mixed:?}");
+            assert!(!dest.exists());
+        }
+        ok(&export);
+        assert!(dest.is_file());
     }
 }
 

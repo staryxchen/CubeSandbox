@@ -46,15 +46,19 @@ use cubestor::backend::overlay::format::{
     CubestorInfo as CubestorHeader, CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE, CUBESTOR_FROM_SHARED,
     CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN, CUBESTOR_L_F_DELTA,
     CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
-    CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC, CUBESTOR_MAX_BLOCK_SIZE,
-    CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY, CUBESTOR_OFF_LAST_SYNC_TIME,
-    CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED,
-    CUBESTOR_ZERO, IMPORT_PREFIX,
+    CUBESTOR_L_F_WRITE_ERROR_SEEN, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC,
+    CUBESTOR_MAX_BLOCK_SIZE, CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY,
+    CUBESTOR_OFF_LAST_SYNC_TIME, CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED,
+    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO, IMPORT_PREFIX,
 };
 use cubestor::backend::overlay::shared::{
     read_volume_header, volume_read, volume_write, DirectoryShared, SharedStore, SharedVolume,
 };
-use cubestor::backend::overlay::{LocalCacheOptions, LocalCachePolicy, WriteBehindConfig};
+use cubestor::backend::overlay::{
+    persist_write_error, LocalCacheOptions, LocalCachePolicy, LocalFlagsLock, WriteBehindConfig,
+};
+use cubestor::bindings::{self, DeviceBinding};
+use cubestor::core::WriteCheck;
 use cubestor::frontend::nbd::protocol::{
     read_msg_or_eof, write_all_intr, NBD_CMD_DISC, NBD_CMD_FLUSH, NBD_FLAG_CAN_MULTI_CONN,
     NBD_FLAG_C_FIXED_NEWSTYLE, NBD_FLAG_C_NO_ZEROES, NBD_FLAG_HAS_FLAGS, NBD_FLAG_READ_ONLY,
@@ -68,9 +72,9 @@ use cubestor::frontend::{
     MAX_FRONTEND_IO_QUEUES,
 };
 use cubestor::io_util::{
-    fdatasync_fd, fstat_fd, fsync_dir, ftruncate_fd, load_alloc_bitmap, load_delta, load_map_at,
-    lock_file_ex, lock_file_try, lock_file_try_shared, next_file_extent, open_path, pread_full,
-    punch_hole_or_zero, pwrite_full, read_header, store_map_at, FileExtentKind,
+    fdatasync_fd, fstat_fd, fsync_dir, fsync_fd, ftruncate_fd, load_alloc_bitmap, load_delta,
+    load_map_at, lock_file_ex, lock_file_try, lock_file_try_shared, next_file_extent, open_path,
+    pread_full, punch_hole_or_zero, pwrite_full, read_header, store_map_at, FileExtentKind,
 };
 use cubestor::ratelimit::DirectionLimit;
 use cubestor::{Error, ErrorCode};
@@ -547,13 +551,9 @@ fn mono_ns() -> u64 {
     }
 }
 
-/// How long a detach waits for one controller to finish tearing down.
-///
-/// Writing `1` to `delete_controller` is typically fast once the target
-/// responds (25-50ms end to end), so this bound only exists so a wedged target
-/// cannot hang the CLI forever -- it is not a pacing knob.
-/// Keeping it at the NBD path's 5s leaves a ~100x margin.
-const NVME_DISCONNECT_TIMEOUT_NS: u64 = 5_000_000_000;
+/// Bound polling after a delete request, not the sysfs write itself. A concurrent
+/// detach may still be removing namespaces. Match NBD's 30s wait_device_free.
+const NVME_DISCONNECT_TIMEOUT_NS: u64 = 30_000_000_000;
 
 #[inline]
 fn debug_start() -> u64 {
@@ -964,6 +964,19 @@ fn load_info(fd: RawFd, path: &str) -> CubestorHeader {
     }
 }
 
+fn check_publishable(info: &CubestorHeader, path: &str) -> cubestor::Result<()> {
+    if info.local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN != 0 {
+        return Err(Error::volume_write_error_seen(path));
+    }
+    Ok(())
+}
+
+fn load_publishable_info(fd: RawFd, path: &str) -> CubestorHeader {
+    let info = load_info(fd, path);
+    check_publishable(&info, path).unwrap_or_else(|e| die_error(e));
+    info
+}
+
 fn load_info_sink(shared: &dyn SharedSink, path: &str) -> CubestorHeader {
     decode_info_sink(shared, path).unwrap_or_else(|error| die_error(context(error, path)))
 }
@@ -1136,7 +1149,19 @@ fn load_alloc_or_die(fd: RawFd, info: &CubestorHeader, path: &str) -> Vec<u8> {
     alloc
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_FDATASYNC: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
 fn try_fsync_fd_timed(fd: RawFd, path: &str) -> cubestor::Result<()> {
+    #[cfg(test)]
+    if let Some(errno) = FAIL_FDATASYNC.take() {
+        return Err(io_error(
+            format!("fdatasync {path}"),
+            io::Error::from_raw_os_error(errno),
+        ));
+    }
     let t = debug_start();
     fdatasync_fd(fd).map_err(|e| io_error(format!("fdatasync {path}"), e))?;
     account(OP_FSYNC, t);
@@ -2964,7 +2989,26 @@ fn copy_range_timed(in_fd: RawFd, out_fd: RawFd, start: u64, len: u64) -> cubest
     Ok(())
 }
 
-struct CloneSide {
+// A retry on a newly opened fd may not see a previous writeback error.
+// Only a local source with device writes has authoritative data at risk.
+fn sync_local_source(
+    fd: &OwnedFd,
+    path: &str,
+    info: &CubestorHeader,
+    mark: impl FnOnce(u64) -> io::Result<()>,
+) -> cubestor::Result<()> {
+    try_fsync_fd_timed(fd.as_raw_fd(), path).map_err(|mut err| {
+        if info.last_dev_write_time != 0 {
+            if let Err(marker) = mark(info.local_header_begin) {
+                err.message
+                    .push_str(&format!("; cannot persist WRITE_ERROR_SEEN: {marker}"));
+            }
+        }
+        err
+    })
+}
+
+struct CloneSide<'a> {
     dir: String,
     src_path: String,
     dst_path: String,
@@ -2975,7 +3019,7 @@ struct CloneSide {
     uuid: [u8; CUBESTOR_ID_HASH_LEN],
     base_uuid: [u8; CUBESTOR_ID_HASH_LEN],
     priority: u32,
-    is_local: bool,
+    local_source: Option<&'a CubestorHeader>,
     follow: bool,
     /// The local source was already `SYNCED` and its shared file is `FULL`.
     /// Only the cloned local image uses this. An unsynced source stays
@@ -2985,7 +3029,7 @@ struct CloneSide {
     dst_fd: Option<OwnedFd>,
 }
 
-impl CloneSide {
+impl<'a> CloneSide<'a> {
     fn cleanup(&self) {
         let _ = fs::remove_file(&self.dst_path);
         let _ = fsync_dir(Path::new(&self.dir));
@@ -3003,13 +3047,13 @@ impl CloneSide {
         uuid: [u8; CUBESTOR_ID_HASH_LEN],
         base_uuid: [u8; CUBESTOR_ID_HASH_LEN],
         priority: u32,
-        is_local: bool,
+        local_source: Option<&'a CubestorHeader>,
         follow: bool,
         delta: bool,
         extra_local_flags: u64,
-        cleanup_other: Option<&mut CloneSide>,
+        cleanup_other: Option<&mut CloneSide<'_>>,
     ) -> Self {
-        let fail_with = |cleanup: Option<&mut CloneSide>, msg: Error| -> ! {
+        let fail_with = |cleanup: Option<&mut CloneSide<'_>>, msg: Error| -> ! {
             if let Some(c) = cleanup {
                 c.cleanup();
             }
@@ -3039,7 +3083,7 @@ impl CloneSide {
         // sync, and reclaim. Taking LOCK_EX on a newly O_CREAT|O_EXCL shared
         // file adds a remote distributed flock round trip on FUSE backends
         // without protecting against any reader or reclaim worker.
-        if is_local {
+        if local_source.is_some() {
             if let Err(e) = lock_file_ex(dst_fd.as_raw_fd()) {
                 drop(dst_fd);
                 let _ = fs::remove_file(&dst_path);
@@ -3059,7 +3103,7 @@ impl CloneSide {
             uuid,
             base_uuid,
             priority,
-            is_local,
+            local_source,
             follow,
             delta,
             extra_local_flags,
@@ -3073,8 +3117,16 @@ impl CloneSide {
     /// set only when that parent was already a synced baseline.
     fn copy_in_place(&self, template: Option<CacheTemplate>) -> cubestor::Result<()> {
         let src_fd = self.src_fd.as_raw_fd();
-        let copy_size = if self.is_local {
-            fdatasync_fd(src_fd).map_err(|e| context(e, format!("fdatasync {}", self.src_path)))?;
+        let copy_size = if let Some(parent) = self.local_source {
+            sync_local_source(&self.src_fd, &self.src_path, parent, |begin| {
+                // Cloning only requires read access. On failure, reopen the
+                // pinned inode for marking, never a replacement at src_path.
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(format!("/proc/self/fd/{src_fd}"))?;
+                persist_write_error(&file.into(), begin)
+            })?;
             let st =
                 fstat_fd(src_fd).map_err(|e| context(e, format!("fstat {}", self.src_path)))?;
             st.st_size.max(0) as u64
@@ -3099,7 +3151,7 @@ impl CloneSide {
         if copy_size > 0 {
             copy_range_timed(src_fd, dst_fd.as_raw_fd(), 0, copy_size)?;
         }
-        if !self.is_local {
+        if self.local_source.is_none() {
             if let Some(template) = template {
                 pwrite_full(
                     dst_fd.as_raw_fd(),
@@ -3112,6 +3164,8 @@ impl CloneSide {
         }
 
         let mut info = read_header(src_fd).map_err(|e| context(e, &self.src_path))?;
+        // A live parent can latch a write error while the copy is in progress.
+        check_publishable(&info, &self.src_path)?;
 
         set_name(&mut info.name, &self.name);
         set_name(&mut info.base_name, &self.base_name);
@@ -3205,6 +3259,7 @@ fn clone_through_store(
     });
     let src_info = read_volume_header(src.as_ref())
         .unwrap_or_else(|error| die_error(context(error, format!("{label}/{src_name}"))));
+    check_publishable(&src_info, &format!("{label}/{src_name}")).unwrap_or_else(|e| die_error(e));
     drop(src);
 
     let local_src = path_join_str(local_dir, src_name);
@@ -3248,7 +3303,7 @@ fn clone_through_store(
         Ok(_) => {}
         Err(error) => die_io(format!("flock {local_src}"), error),
     }
-    let parent = load_info(parent_fd.as_raw_fd(), &local_src);
+    let parent = load_publishable_info(parent_fd.as_raw_fd(), &local_src);
     check_overlay_pair_metadata(
         &parent,
         &src_info,
@@ -3271,7 +3326,7 @@ fn clone_through_store(
         uuid,
         parent.uuid,
         priority,
-        true,
+        Some(&parent),
         follow,
         delta,
         extra_local_flags,
@@ -3392,7 +3447,7 @@ fn cmd_clone(args: &[String]) {
         die(format!("{shared_src} is not a regular file"));
     }
     let shared_size = shared_st.st_size.max(0) as u64;
-    let src_info = load_info(sfd.as_raw_fd(), &shared_src);
+    let src_info = load_publishable_info(sfd.as_raw_fd(), &shared_src);
 
     let local_src = path_join_str(local_dir, src_name);
     let uuid = new_volume_uuid().unwrap_or_else(|e| die_io("uuid", e));
@@ -3434,7 +3489,7 @@ fn cmd_clone(args: &[String]) {
             uuid,
             base_uuid,
             priority,
-            false,
+            None,
             follow,
             false,
             0,
@@ -3462,7 +3517,7 @@ fn cmd_clone(args: &[String]) {
         Ok(_) => {}
         Err(e) => die_io(format!("flock {local_src}"), e),
     }
-    let parent = load_info(parent_fd.as_raw_fd(), &local_src);
+    let parent = load_publishable_info(parent_fd.as_raw_fd(), &local_src);
     check_overlay_pair_metadata(&parent, &src_info, &local_src, &shared_src);
     let template = clone_template(cache, &parent);
     let patch = (template != src_info.cache_template()).then_some(template);
@@ -3488,7 +3543,7 @@ fn cmd_clone(args: &[String]) {
         uuid,
         base_uuid,
         priority,
-        true,
+        Some(&parent),
         follow,
         delta,
         extra_local_flags,
@@ -3505,7 +3560,7 @@ fn cmd_clone(args: &[String]) {
         uuid,
         base_uuid,
         priority,
-        false,
+        None,
         follow,
         false,
         0,
@@ -4787,7 +4842,7 @@ fn sync_images(
             Err(error) => die_io(format!("flock {shared_path}"), error),
         }
     }
-    let local_info = load_info(local_fd.as_raw_fd(), local_path);
+    let local_info = load_publishable_info(local_fd.as_raw_fd(), local_path);
     let shared_info = load_info_sink(shared_io, shared_path);
 
     check_overlay_pair_metadata(&local_info, &shared_info, local_path, shared_path);
@@ -4824,7 +4879,10 @@ fn sync_images(
     }
 
     // Persist local data and metadata before any byte is published to shared.
-    fsync_fd_timed(local_fd.as_raw_fd(), local_path);
+    sync_local_source(local_fd, local_path, &local_info, |begin| {
+        persist_write_error(local_fd, begin)
+    })
+    .unwrap_or_else(|err| die_error(err));
 
     let local_map = load_map_or_die(local_fd.as_raw_fd(), &local_info, local_path);
     let mut shared_map = load_map_sink(shared_io, &shared_info, shared_path);
@@ -5098,6 +5156,9 @@ fn sync_images(
     set_global_flag(&mut raw, CUBESTOR_G_F_FULL, true);
     patch_u64(&mut raw, CUBESTOR_OFF_LAST_SYNC_TIME, published_at);
     patch_u32(&mut raw, CUBESTOR_OFF_PRIORITY, local_info.priority);
+    // Live sync does not own the daemon's lock. Recheck after the potentially
+    // long data copy, then again on the page used to mark the local synced.
+    load_publishable_info(local_fd.as_raw_fd(), local_path);
     if let Err(e) = shared_io.write_exact(0, &raw) {
         die_io(format!("write header {shared_path}"), e);
     }
@@ -5105,27 +5166,26 @@ fn sync_images(
         die_io(format!("fdatasync {shared_path}"), e);
     }
     crash_at("sync-after-shared-header");
-    let mut synced_local = local_info.clone();
-    synced_local.sync_state = CUBESTOR_SYNC_SYNCED;
-    synced_local.local_flags &= !CUBESTOR_L_F_FALLBACK;
-    synced_local.local_flags |= CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
-    synced_local.last_meta_write_time = published_at;
+    let flags_lock = LocalFlagsLock::acquire(local_fd, local_info.local_header_begin)
+        .unwrap_or_else(|e| die_io(format!("lock local flags {local_path}"), e));
     let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
     if let Err(e) = pread_full(
         local_fd.as_raw_fd(),
         &mut local_raw,
-        synced_local.local_header_begin,
+        local_info.local_header_begin,
     ) {
         die_io(format!("read local header {local_path}"), e);
     }
-    local_header_update(&mut local_raw, &synced_local);
+    prepare_synced_header(&local_info, &mut local_raw, published_at, local_path)
+        .unwrap_or_else(|e| die_error(e));
     if let Err(e) = pwrite_full(
         local_fd.as_raw_fd(),
         &local_raw,
-        synced_local.local_header_begin,
+        local_info.local_header_begin,
     ) {
         die_io(format!("write local header {local_path}"), e);
     }
+    drop(flags_lock);
     fsync_fd_timed(local_fd.as_raw_fd(), local_path);
     // Clone leaves both files and their directory entries unsynced. Shared is
     // durable before the local image is marked synced, so a failed publish can
@@ -5138,6 +5198,25 @@ fn sync_images(
         local_info.name_str(),
         local_info.block_count
     );
+}
+
+fn prepare_synced_header(
+    info: &CubestorHeader,
+    raw: &mut [u8; CUBESTOR_HEADER_SIZE],
+    published_at: u64,
+    path: &str,
+) -> cubestor::Result<()> {
+    let mut current = info.clone();
+    if local_header_written(raw) {
+        apply_local_header(&mut current, raw).map_err(|e| context(e, path))?;
+    }
+    check_publishable(&current, path)?;
+    current.sync_state = CUBESTOR_SYNC_SYNCED;
+    current.local_flags &= !CUBESTOR_L_F_FALLBACK;
+    current.local_flags |= CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
+    current.last_meta_write_time = published_at;
+    local_header_update(raw, &current);
+    Ok(())
 }
 
 fn parse_sync_iops(value: &str) -> u64 {
@@ -5864,19 +5943,17 @@ fn cmd_reclaim(args: &[String]) {
     let Some(local_dir) = local_dir else {
         die("reclaim needs --local-dir");
     };
-    let mut settings = tool_config()
+    let settings = tool_config()
         .map(|config| config.reclaim.clone())
         .unwrap_or_default();
-    settings.level = level;
-    if low_override.is_some() {
-        settings.low_bytes = low_override;
-    }
-    if high_override.is_some() {
-        settings.high_bytes = high_override;
-    }
     let total = cubestor::backend::overlay::reclaim::filesystem_total_bytes(Path::new(local_dir))
         .unwrap_or_else(|e| die_io(format!("statvfs {local_dir}"), e));
-    let effective = settings.resolve(total).unwrap_or_else(|e| die(e));
+    let (low_bytes, high_bytes) = cubestor::backend::overlay::reclaim::resolve_watermarks(
+        total,
+        low_override.or(settings.low_bytes),
+        high_override.or(settings.high_bytes),
+    )
+    .unwrap_or_else(|e| die(e));
     let plugin = if shared_from_flag.is_none() {
         configured_shared_plugin()
     } else {
@@ -5925,8 +6002,8 @@ fn cmd_reclaim(args: &[String]) {
         orphan_grace: std::time::Duration::ZERO,
         level,
         dry_run: level == 0,
-        low_bytes: effective.low_bytes,
-        high_bytes: effective.high_bytes,
+        low_bytes,
+        high_bytes,
         role: cubestor::backend::overlay::reclaim::ReclaimRole::Cli,
         stop: &stop,
         mapped: &mapped,
@@ -6358,8 +6435,8 @@ fn diff_two_files(left: &str, right: &str) {
 fn diff_overlay_layer(name: &str, local_dir: &str, end: &SharedEnd) {
     check_valid_name(name);
     let local_path = path_join_str(local_dir, name);
-    let local = open_export_image(&local_path);
-    let shared = open_shared_image(end, name);
+    let local = open_export_image(&local_path, false);
+    let shared = open_shared_image(end, name, false);
     let local_info = &local.info;
     let shared_info = &shared.info;
     let overlap = local_info.virtual_size.min(shared_info.virtual_size);
@@ -7047,9 +7124,26 @@ impl ExportImage {
             path: path.to_string(),
         }
     }
+
+    fn recheck_publishable(&self) -> cubestor::Result<()> {
+        let current = match &self.data {
+            ImageData::File(file) => {
+                read_header(file.as_raw_fd()).map_err(|e| context(e, &self.path))?
+            }
+            ImageData::Volume(volume) => {
+                try_decode_info_sink(&VolSink(volume.as_ref()), &self.path).map_err(
+                    |err| match err {
+                        StageSharedError::Header(e) => context(e, &self.path),
+                        StageSharedError::Fatal(e) => e,
+                    },
+                )?
+            }
+        };
+        check_publishable(&current, &self.path)
+    }
 }
 
-fn open_export_image(path: &str) -> ExportImage {
+fn open_export_image(path: &str, require_publishable: bool) -> ExportImage {
     let p = Path::new(path);
     let fd = open_path(p, libc::O_RDONLY | libc::O_CLOEXEC, 0).unwrap_or_else(|e| {
         die_io_volume(
@@ -7058,20 +7152,30 @@ fn open_export_image(path: &str) -> ExportImage {
             e,
         )
     });
-    let info = load_info(fd.as_raw_fd(), path);
+    let info = if require_publishable {
+        load_publishable_info(fd.as_raw_fd(), path)
+    } else {
+        load_info(fd.as_raw_fd(), path)
+    };
     ExportImage::from_file(fd, info, path)
 }
 
-fn open_shared_image(end: &SharedEnd, name: &str) -> ExportImage {
+fn open_shared_image(end: &SharedEnd, name: &str, require_publishable: bool) -> ExportImage {
     let path = path_join_str(shared_label(end), name);
     match end {
-        SharedEnd::Directory(_) => open_export_image(&path),
+        SharedEnd::Directory(_) => open_export_image(&path, require_publishable),
         SharedEnd::Store(store, _) => {
             // Read only selected ranges, without staging a full remote image.
             let volume = store
                 .open_volume(name, false)
                 .unwrap_or_else(|e| die_error(store_open_error(&format!("open shared {name}"), e)));
             let info = load_info_sink(&VolSink(volume.as_ref()), &path);
+            if require_publishable {
+                if let Err(err) = check_publishable(&info, &path) {
+                    drop(volume);
+                    die_error(err);
+                }
+            }
             ExportImage::new(ImageData::Volume(volume), info, &path)
         }
     }
@@ -7101,7 +7205,9 @@ fn open_follow_parent(dir: &str, child: &ExportImage, follow_enabled: bool) -> O
         Ok(info) => info,
         Err(_) => return None,
     };
-    if info.name_str() != base_name
+    // FOLLOW is optional: use the child's own copy if the parent is suspect.
+    if info.local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN != 0
+        || info.name_str() != base_name
         || info.virtual_size < child.info.virtual_size
         || info.chunk_blocks != child.info.chunk_blocks
         || info.chunk_meta_offset != child.info.chunk_meta_offset
@@ -7322,6 +7428,15 @@ fn write_exported_cubestor(
         |offset, buf| pwrite_full(fd, buf, offset).map_err(|e| context(e, format!("write {dest}"))),
     )?;
     fdatasync_fd(fd).map_err(|e| context(e, format!("fdatasync {dest}")))?;
+    // Catch delayed write errors before publishing a valid FULL header.
+    // Finish any remote reads before the final local header check.
+    if let Some(shared) = src.shared {
+        shared.recheck_publishable()?;
+    }
+    if let Some(parent) = src.parent {
+        parent.recheck_publishable()?;
+    }
+    src.local.recheck_publishable()?;
     mark_alloc_loaded(&mut info);
     write_headers(fd, &info, dest, true)?;
     Ok(blocks)
@@ -7350,6 +7465,17 @@ fn finish_export(format: ExportFormat, src: &ExportSources<'_>, name: &str, dest
         let t = debug_start();
         fdatasync_fd(fd).map_err(|e| context(e, format!("fdatasync {dest}")))?;
         account(OP_FSYNC, t);
+        if format == ExportFormat::Cubestor {
+            // A delayed write error can surface during the copy. Recheck the
+            // pinned local files while the destination is still guarded.
+            for image in std::iter::once(src.local).chain(src.parent) {
+                if let ImageData::File(file) = &image.data {
+                    let info =
+                        read_header(file.as_raw_fd()).map_err(|e| context(e, &image.path))?;
+                    check_publishable(&info, &image.path)?;
+                }
+            }
+        }
         Ok(count)
     }) {
         Ok(count) => count,
@@ -7370,6 +7496,68 @@ fn finish_export(format: ExportFormat, src: &ExportSources<'_>, name: &str, dest
     }
     unlink_guard.0 = None;
     say!("exported {name} -> {dest} size {size} {unit} {count}");
+}
+
+// Prefer the actual backing directory when available: two daemons can serve
+// identically named volumes, and an explicit --dir can override the config.
+fn export_owner_matches(local_dir: &str, endpoint: &str) -> bool {
+    if let Some((_, argv)) = find_registered_server(endpoint) {
+        let (_, _, _, dir) = parse_server_argv(&argv);
+        if !dir.is_empty() {
+            return same_directory(local_dir, &dir);
+        }
+    }
+    default_frontend_listen().is_none_or(|owner| recorded_endpoint_matches(endpoint, owner))
+}
+
+// Point-in-time guard only. Do not open block devices or contact the daemon.
+// A read-only mapping does not rule out a second writable mapping.
+fn check_export_attachments(local_dir: &str, name: &str) -> cubestor::Result<()> {
+    use cubestor::frontend::ublk;
+
+    let busy = |dev: &str| {
+        Error::ebusy(format!(
+            "{name} is mapped to {dev}; detach writable devices before export --format cubestor"
+        ))
+        .with_code(ErrorCode::VolumeMapped)
+    };
+    for ns in cubestor_nvme_namespaces_for(None) {
+        if ns.name != name || ns.readonly {
+            continue;
+        }
+        let endpoint = fs::read_to_string(format!("/sys/class/nvme/{}/address", ns.controller))
+            .ok()
+            .and_then(|address| nvme_flush_endpoint(&address));
+        if endpoint.is_none_or(|addr| export_owner_matches(local_dir, &addr.to_string())) {
+            return Err(busy(&ns.device));
+        }
+    }
+    for binding in ublk::list_bindings(Path::new(ublk::BIND_DIR)) {
+        if binding.export == name
+            && ublk_binding_matches_kernel(&binding)
+            && export_owner_matches(local_dir, &binding.listen)
+            && read_small_sysfs_u64(&format!("/sys/block/ublkb{}/ro", binding.dev_id)) != Some(1)
+        {
+            return Err(busy(&binding.device_path()));
+        }
+    }
+    for (dev, _) in list_active_nbd_disks() {
+        let Some(binding) = device_client_info(&dev) else {
+            continue;
+        };
+        if binding.name != name {
+            continue;
+        }
+        let matches = if binding.local_dir.is_empty() {
+            export_owner_matches(local_dir, &binding.socket)
+        } else {
+            same_directory(local_dir, &binding.local_dir)
+        };
+        if matches && read_small_sysfs_u64(&format!("/sys/block/{dev}/ro")) != Some(1) {
+            return Err(busy(&format!("/dev/{dev}")));
+        }
+    }
+    Ok(())
 }
 
 fn cmd_export(args: &[String], overlay: bool) {
@@ -7431,10 +7619,14 @@ fn cmd_export(args: &[String], overlay: bool) {
             pick(dir, default_local_backend_dir()).unwrap_or_else(|| die("export needs --dir"));
         (dir, None)
     };
+    let require_publishable = format == ExportFormat::Cubestor;
+    if require_publishable {
+        check_export_attachments(local_dir, name).unwrap_or_else(|e| die_error(e));
+    }
     let local_path = path_join_str(local_dir, name);
-    let local = open_export_image(&local_path);
+    let local = open_export_image(&local_path, require_publishable);
     let shared = shared_end.as_ref().map(|end| {
-        let shared = open_shared_image(end, name);
+        let shared = open_shared_image(end, name, require_publishable);
         check_overlay_pair_metadata(&local.info, &shared.info, &local_path, &shared.path);
         shared
     });
@@ -7654,27 +7846,285 @@ fn set_nbd_max_sectors_kb(nbd_name: &str, max_io_bytes: u32) -> Result<(), (Stri
     fs::write(&path, format!("{kb}\n")).map_err(|err| (path, err))
 }
 
-fn flush_device_try(path: &str, light: bool) -> Result<(), io::Error> {
-    let flags = if light {
-        libc::O_RDWR | libc::O_CLOEXEC
-    } else {
-        libc::O_RDONLY | libc::O_CLOEXEC
-    };
-    let fd = open_path(Path::new(path), flags, 0)?;
-    if light {
-        // Write back the block device's dirty pages and wait for those writes.
-        // This does not issue a cache flush, so it stops at the device's
-        // page cache rather than forcing stable storage.
-        let mode = libc::SYNC_FILE_RANGE_WAIT_BEFORE
-            | libc::SYNC_FILE_RANGE_WRITE
-            | libc::SYNC_FILE_RANGE_WAIT_AFTER;
-        // SAFETY: `fd` is a valid open block device descriptor.
-        if unsafe { libc::sync_file_range(fd.as_raw_fd(), 0, 0, mode) } < 0 {
-            return Err(io::Error::last_os_error());
+fn flush_device(path: &str) -> io::Result<()> {
+    let fd = open_path(Path::new(path), libc::O_RDONLY | libc::O_CLOEXEC, 0)?;
+    fsync_fd(fd.as_raw_fd())
+}
+
+// Detach drains the device page cache, not the backend's local image.
+// Only a confirmed read-only mapping can skip writeback.
+fn writeback_before_detach(path: &str) -> io::Result<()> {
+    if read_small_sysfs_u64(&format!("/sys/class/block/{}/ro", device_base(path))) == Some(1) {
+        return Ok(());
+    }
+    writeback_writable_device(path)
+}
+
+fn writeback_writable_device(path: &str) -> io::Result<()> {
+    let fd = open_path(Path::new(path), libc::O_RDWR | libc::O_CLOEXEC, 0)?;
+    writeback_device(&fd)
+}
+
+fn writeback_device(fd: &OwnedFd) -> io::Result<()> {
+    let mode = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+        | libc::SYNC_FILE_RANGE_WRITE
+        | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    loop {
+        // SAFETY: `fd` is open; zero length deliberately covers the whole device.
+        if unsafe { libc::sync_file_range(fd.as_raw_fd(), 0, 0, mode) } == 0 {
+            return Ok(());
         }
-    // SAFETY: `fd` is a valid open block device descriptor.
-    } else if unsafe { libc::fsync(fd.as_raw_fd()) } < 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+// Only a missing record permits fallback. An unreadable or damaged binding
+// must not turn a managed device into an unchecked plain block device.
+fn read_flush_binding<T>(
+    path: impl AsRef<Path>,
+    decode: impl FnOnce(&str) -> Option<T>,
+) -> cubestor::Result<Option<T>> {
+    let path = path.as_ref();
+    match fs::read_to_string(path) {
+        Ok(text) => decode(&text)
+            .map(Some)
+            .ok_or_else(|| Error::eio(format!("invalid binding {}", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_error(format!("read {}", path.display()), e)),
+    }
+}
+
+fn nvme_flush_endpoint(address: &str) -> Option<SocketAddr> {
+    let field = |key: &str| {
+        address
+            .split(',')
+            .find_map(|part| part.trim().strip_prefix(key))
+    };
+    let ip = field("traddr=")?.parse().ok()?;
+    let port = field("trsvcid=")?.parse().ok()?;
+    let addr = SocketAddr::new(ip, port);
+    addr.ip().is_loopback().then_some(addr)
+}
+
+fn flush_binding(fd: &OwnedFd, path: &str) -> cubestor::Result<Option<DeviceBinding>> {
+    use cubestor::frontend::ublk;
+
+    let st = fstat_fd(fd.as_raw_fd())?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFBLK {
+        return Ok(None);
+    }
+    let (major, minor) = (libc::major(st.st_rdev), libc::minor(st.st_rdev));
+    let sys = fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok();
+    let dev = sys
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .unwrap_or_else(|| device_base(path));
+    let Some(kind) = kernel_device_kind(dev) else {
+        return Ok(None);
+    };
+    let stale = || Error::new(libc::ESTALE, format!("{path}: stale device binding"));
+    let unified = read_flush_binding(
+        bindings::binding_path(Path::new(bindings::BINDINGS_DIR), major, minor),
+        |text| DeviceBinding::decode(text, major, minor),
+    )?;
+    // Unified registration is best effort. Older attaches have only frontend
+    // records (or the controller NQN and address for an NVMe namespace).
+    let (frontend, owner) = match kind {
+        KernelDevice::Nbd => {
+            let b = read_flush_binding(binding_path(dev), parse_binding)?;
+            ("nbd", b.map(|b| (b.socket, b.name, b.pid)))
+        }
+        KernelDevice::Ublk => {
+            let id = ublk::parse_ublk_dev_id(dev).ok_or_else(stale)?;
+            let b = read_flush_binding(
+                ublk::binding_file_path(Path::new(ublk::BIND_DIR), id),
+                ublk::UblkBinding::decode,
+            )?;
+            if let Some(b) = &b {
+                if b.dev_id != id || !ublk_binding_matches_kernel(b) {
+                    return Err(stale());
+                }
+                if b.sysfs_ino == 0 && unified.is_none() {
+                    let live = ublk::rpc_lookup_dev(&b.listen, id).map_err(Error::eio)?;
+                    if live.as_deref() != Some(&b.export) {
+                        return Err(stale());
+                    }
+                }
+            }
+            ("ublk", b.map(|b| (b.listen, b.export, b.pid)))
+        }
+        KernelDevice::Nvme => {
+            let Some(ns) = nvme_namespace_by_device(dev, None) else {
+                return if unified.is_some() {
+                    Err(stale())
+                } else {
+                    Ok(None)
+                };
+            };
+            let address = fs::read_to_string(format!("/sys/class/nvme/{}/address", ns.controller))?;
+            let listen = nvme_flush_endpoint(&address).ok_or_else(stale)?;
+            ("nvme", Some((listen.to_string(), ns.name, 0)))
+        }
+    };
+    let binding = if let Some(mut b) = unified {
+        if b.dev != dev || b.frontend != frontend {
+            return Err(stale());
+        }
+        if let Some((listen, export, pid)) = owner {
+            if b.export != export
+                || !recorded_endpoint_matches(&b.instance, &listen)
+                || (pid != 0 && b.pid != 0 && pid != b.pid)
+            {
+                return Err(stale());
+            }
+            if b.pid == 0 {
+                b.pid = pid;
+            }
+        }
+        b
+    } else if let Some((instance, export, pid)) = owner {
+        DeviceBinding {
+            major,
+            minor,
+            frontend: frontend.into(),
+            dev: dev.into(),
+            sysfs_ino: bindings::sysfs_block_ino(major, minor)?,
+            export,
+            instance,
+            control: String::new(),
+            pid,
+            gen: 0,
+        }
+    } else {
+        return Ok(None);
+    };
+    if binding.instance.is_empty() || !bindings::verify_binding(&binding) {
+        return Err(stale());
+    }
+    Ok(Some(binding))
+}
+
+fn check_write_socket(path: &Path) -> io::Result<UnixStream> {
+    use cubestor::control::CONTROL_IO_TIMEOUT;
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    let sock = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    // On Linux SO_SNDTIMEO also bounds connect when the Unix backlog is full.
+    sock.set_write_timeout(Some(CONTROL_IO_TIMEOUT))?;
+    sock.set_read_timeout(Some(CONTROL_IO_TIMEOUT))?;
+    sock.connect(&SockAddr::unix(path)?)?;
+    Ok(sock.into())
+}
+
+fn try_check_write(control: &str, export: &str, pid: u32) -> Result<(WriteCheck, u32), CliFailure> {
+    if !valid_name(export) || export.contains(['\r', '\n']) || export.trim() != export {
+        return Err((None, libc::EINVAL, "invalid CHECK_WRITE export".into()));
+    }
+    let Ok(cubestor::control::ListenAddr::Unix(path)) = cubestor::control::parse_endpoint(control)
+    else {
+        return Err((
+            None,
+            libc::EACCES,
+            "CHECK_WRITE requires a Unix control socket".into(),
+        ));
+    };
+    let sock = check_write_socket(&path).map_err(|err| {
+        let (errno, msg) = control_io_error(format!("connect {control}"), &err);
+        (Some(ErrorCode::DaemonUnavailable), errno, msg)
+    })?;
+    // Pin the peer across both checks even for bindings without a recorded PID.
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
+    // SAFETY: `cred` is writable for `len` bytes and `sock` is live.
+    if unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    } < 0
+    {
+        let (errno, msg) = format_io_error("SO_PEERCRED", &io::Error::last_os_error());
+        return Err((None, errno, msg));
+    }
+    if cred.pid <= 0 || (pid != 0 && cred.pid as u32 != pid) {
+        return Err((None, libc::ESTALE, format!("{control}: daemon pid changed")));
+    }
+    let reply = exchange_control(
+        IoStream::Unix(sock),
+        control,
+        &format!("CHECK_WRITE {export}\n"),
+    )?;
+    match reply.as_str() {
+        "ok\nend\n" => Ok((WriteCheck::Ready, cred.pid as u32)),
+        "ok\nneed_flush 1\nend\n" => Ok((WriteCheck::NeedFlush, cred.pid as u32)),
+        _ => Err((
+            None,
+            libc::EPROTO,
+            format!("{control}: unexpected CHECK_WRITE reply"),
+        )),
+    }
+}
+
+fn flush_light(path: &str) -> cubestor::Result<()> {
+    let fd = open_path(Path::new(path), libc::O_RDWR | libc::O_CLOEXEC, 0)?;
+    let before = flush_binding(&fd, path)?;
+    writeback_device(&fd).map_err(|err| io_error("device writeback failed", err))?;
+    finish_light_flush(
+        before.as_ref(),
+        || flush_binding(&fd, path),
+        || fsync_fd(fd.as_raw_fd()),
+    )
+}
+
+fn finish_light_flush(
+    before: Option<&DeviceBinding>,
+    mut current: impl FnMut() -> cubestor::Result<Option<DeviceBinding>>,
+    sync: impl FnOnce() -> io::Result<()>,
+) -> cubestor::Result<()> {
+    // Compare the whole record, including gen: NBD can reuse the same
+    // major:minor and sysfs inode across disconnect/reconnect.
+    let mut verify_binding = || {
+        if before != current()?.as_ref() {
+            return Err(Error::new(
+                libc::ESTALE,
+                "device binding changed during flush",
+            ));
+        }
+        Ok(())
+    };
+    verify_binding()?;
+    let Some(binding) = before else { return Ok(()) };
+    let control = resolve_attach_control(Some(&binding.control), &binding.instance)
+        .ok_or_else(|| Error::eio("missing CHECK_WRITE control socket"))?;
+    let pid = if binding.pid == 0 {
+        find_registered_server(&binding.instance).map_or(0, |(pid, _)| pid as u32)
+    } else {
+        binding.pid
+    };
+    let check = |pid| {
+        try_check_write(&control, &binding.export, pid).map_err(|(code, errno, message)| {
+            let mut error = Error::new(errno, message);
+            error.code = code;
+            error
+        })
+    };
+    let (status, owner) = check(pid)?;
+    if status == WriteCheck::NeedFlush {
+        sync().map_err(|err| io_error("device fsync failed", err))?;
+        verify_binding()?;
+        // Only check for delayed errors. Persistent Emergency is not a retry.
+        check(owner)?;
     }
     Ok(())
 }
@@ -7712,7 +8162,11 @@ fn cmd_flush(args: &[String]) {
 
     if let Some(dev) = device {
         let path = normalize_block_device(dev);
-        flush_device_try(&path, light).unwrap_or_else(|e| die_io(format!("flush {path}"), e));
+        if light {
+            flush_light(&path).unwrap_or_else(|e| die_error(context(e, format!("flush {path}"))));
+        } else {
+            flush_device(&path).unwrap_or_else(|e| die_io(format!("flush {path}"), e));
+        }
         say!("flushed {path}");
         return;
     }
@@ -8966,10 +9420,19 @@ fn cubestor_nvme_namespaces() -> Vec<NvmeNamespace> {
 }
 
 fn cubestor_nvme_namespaces_for(listen: Option<&str>) -> Vec<NvmeNamespace> {
+    scan_nvme_namespaces(Path::new("/sys/class"), listen, None)
+}
+
+fn scan_nvme_namespaces(
+    sys_class: &Path,
+    listen: Option<&str>,
+    wanted: Option<&str>,
+) -> Vec<NvmeNamespace> {
     let mut found = Vec::new();
-    let Ok(controllers) = fs::read_dir("/sys/class/nvme") else {
+    let Ok(controllers) = fs::read_dir(sys_class.join("nvme")) else {
         return found;
     };
+    let blocks = sys_class.join("block");
     for controller in controllers.flatten() {
         let dir = controller.path();
         let Some(ctrl_name) = dir.file_name().and_then(|name| name.to_str()) else {
@@ -8985,6 +9448,10 @@ fn cubestor_nvme_namespaces_for(listen: Option<&str>) -> Vec<NvmeNamespace> {
         let Some(export) = cubestor::frontend::nvme::export_from_nqn(nqn) else {
             continue;
         };
+        // Avoid reading address and namespace attributes of unrelated controllers.
+        if wanted.is_some_and(|name| name != export) {
+            continue;
+        }
         if let Some(listen) = listen {
             let Ok(address) = fs::read_to_string(dir.join("address")) else {
                 continue;
@@ -9004,7 +9471,7 @@ fn cubestor_nvme_namespaces_for(listen: Option<&str>) -> Vec<NvmeNamespace> {
             if !is_nvme_namespace(devname) {
                 continue;
             }
-            let block = Path::new("/sys/class/block").join(devname);
+            let block = blocks.join(devname);
             let sectors = read_sysfs_u64(&block.join("size")).unwrap_or(0);
             let blocksize = read_sysfs_u64(&block.join("queue/logical_block_size")).unwrap_or(512);
             let readonly = read_sysfs_u64(&block.join("ro")).unwrap_or(0) != 0;
@@ -9025,6 +9492,9 @@ fn cubestor_nvme_namespaces_for(listen: Option<&str>) -> Vec<NvmeNamespace> {
 }
 
 const NVME_FABRICS_DEV: &str = "/dev/nvme-fabrics";
+// Linux stops keep-alives before removing namespaces. Leave time for concurrent
+// detaches to finish device removal and send the final shutdown command.
+const DEFAULT_NVME_KEEP_ALIVE_TMO_SECS: u32 = 120;
 
 struct NvmeConnectOpts<'a> {
     traddr: &'a str,
@@ -9057,9 +9527,10 @@ fn format_nvme_fabrics_connect(opts: &NvmeConnectOpts<'_>) -> String {
     if let Some(tmo) = opts.ctrl_loss_tmo {
         s.push_str(&format!(",ctrl_loss_tmo={tmo}"));
     }
-    if let Some(kato) = opts.keep_alive_tmo {
-        s.push_str(&format!(",keep_alive_tmo={kato}"));
-    }
+    let kato = opts
+        .keep_alive_tmo
+        .unwrap_or(DEFAULT_NVME_KEEP_ALIVE_TMO_SECS);
+    s.push_str(&format!(",keep_alive_tmo={kato}"));
     if let Some(queues) = opts.nr_io_queues {
         s.push_str(&format!(",nr_io_queues={queues}"));
     }
@@ -9174,36 +9645,36 @@ fn try_nvme_fabrics_connect(opts: &NvmeConnectOpts<'_>) -> Result<Option<u32>, C
     Ok(parse_nvme_fabrics_instance(&text))
 }
 
-fn nvme_delete_controller(controller: &str) {
-    let path = Path::new("/sys/class/nvme")
-        .join(controller)
-        .join("delete_controller");
-    let fd = match open_path(&path, libc::O_WRONLY | libc::O_CLOEXEC, 0) {
-        Ok(fd) => fd,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
-        Err(err) => die_io(format!("open {}", path.display()), err),
+fn nvme_delete_raced(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOENT | libc::ENODEV | libc::ESHUTDOWN)
+    )
+}
+
+fn nvme_delete_controller(
+    dir: &Path,
+    nqn: &str,
+    before_delete: impl FnOnce(),
+) -> cubestor::Result<()> {
+    let path = dir.join("delete_controller");
+    let mut attr = match fs::OpenOptions::new().write(true).open(&path) {
+        Ok(attr) => attr,
+        Err(err) if nvme_delete_raced(&err) => return Ok(()),
+        Err(err) => return Err(io_error(format!("open {}", path.display()), err)),
     };
-    let one = b"1";
-    loop {
-        // SAFETY: `fd` is an open sysfs fd and `one` is a valid 1-byte slice.
-        let rc = unsafe {
-            libc::write(
-                fd.as_raw_fd(),
-                one.as_ptr().cast::<libc::c_void>(),
-                one.len(),
-            )
-        };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if err.kind() == io::ErrorKind::NotFound {
-                return;
-            }
-            die_io(format!("write {}", path.display()), err);
-        }
-        break;
+    // Pin the delete attribute before a potentially slow writeback. Never reopen
+    // it by controller number after the kernel may have reused that number.
+    if !nvme_controller_present(dir, nqn)? {
+        return Ok(());
+    }
+    before_delete();
+    // Another detach can deactivate the pinned attribute during writeback.
+    // The detach caller still verifies disappearance before removing bindings.
+    match attr.write_all(b"1") {
+        Ok(()) => Ok(()),
+        Err(err) if nvme_delete_raced(&err) => Ok(()),
+        Err(err) => Err(io_error(format!("write {}", path.display()), err)),
     }
 }
 
@@ -9295,11 +9766,17 @@ fn nvme_namespace_by_device(device: &str, listen: Option<&str>) -> Option<NvmeNa
     })
 }
 
+// Keep fast attach/detach responsive, then reduce concurrent sysfs traffic.
+fn nvme_poll_delay(polls: u32) -> Duration {
+    Duration::from_millis(if polls < 20 { 1 } else { 5 })
+}
+
 fn wait_nvme_namespace(nqn: &str, listen: &str, instance: Option<u32>) -> NvmeNamespace {
     let ctrl = instance.map(|n| format!("nvme{n}"));
     let started = mono_ns();
     let dev_node_grace = started + 500_000_000;
     let deadline = started + 5_000_000_000;
+    let mut polls = 0;
     loop {
         let now = mono_ns();
         let require_dev = now < dev_node_grace;
@@ -9321,7 +9798,8 @@ fn wait_nvme_namespace(nqn: &str, listen: &str, instance: Option<u32>) -> NvmeNa
                 format!("nvme namespace for {nqn} did not appear"),
             );
         }
-        thread::sleep(Duration::from_millis(1));
+        thread::sleep(nvme_poll_delay(polls));
+        polls += 1;
     }
 }
 
@@ -9331,13 +9809,12 @@ fn wait_nvme_namespace(nqn: &str, listen: &str, instance: Option<u32>) -> NvmeNa
 /// recycled as soon as a controller is removed. Checking both controller name
 /// and `subsysnqn` prevents a concurrent attach reusing `nvme<N>` for another
 /// export from making a detach hang until timeout.
-fn nvme_controller_present(controller: &str, nqn: &str) -> bool {
-    let path = Path::new("/sys/class/nvme")
-        .join(controller)
-        .join("subsysnqn");
+fn nvme_controller_present(dir: &Path, nqn: &str) -> cubestor::Result<bool> {
+    let path = dir.join("subsysnqn");
     match fs::read_to_string(&path) {
-        Ok(raw) => raw.trim() == nqn,
-        Err(_) => false,
+        Ok(raw) => Ok(raw.trim() == nqn),
+        Err(err) if nvme_delete_raced(&err) => Ok(false),
+        Err(err) => Err(io_error(format!("read {}", path.display()), err)),
     }
 }
 
@@ -9346,20 +9823,20 @@ fn nvme_controller_present(controller: &str, nqn: &str) -> bool {
 /// Teardown order is namespace (gendisk) first, controller last, so the
 /// controller disappearing implies both are gone. Poll tightly at 1ms first so
 /// fast teardowns do not pay a 20ms tail sleep.
-fn wait_nvme_gone(controller: &str, nqn: &str, device: &str) {
+fn wait_nvme_gone(dir: &Path, nqn: &str, device: &str) -> cubestor::Result<()> {
     let deadline = mono_ns() + NVME_DISCONNECT_TIMEOUT_NS;
     let mut polls = 0u32;
-    while nvme_controller_present(controller, nqn) {
+    while nvme_controller_present(dir, nqn)? {
         if mono_ns() >= deadline {
-            die_errno(
+            return Err(Error::new(
                 libc::ETIMEDOUT,
                 format!("{device} ({nqn}) did not disconnect"),
-            );
+            ));
         }
-        let step_ms = if polls < 20 { 1 } else { 5 };
-        polls = polls.saturating_add(1);
-        thread::sleep(Duration::from_millis(step_ms));
+        thread::sleep(nvme_poll_delay(polls));
+        polls += 1;
     }
+    Ok(())
 }
 fn set_block_readonly(path: &str) {
     let fd = open_path(Path::new(path), libc::O_RDWR | libc::O_CLOEXEC, 0)
@@ -9372,19 +9849,21 @@ fn set_block_readonly(path: &str) {
 }
 
 fn fence_volume(dir: Option<&str>, name: &str) {
+    try_fence_volume(dir, name).unwrap_or_else(|e| die_error(e));
+}
+
+fn try_fence_volume(dir: Option<&str>, name: &str) -> cubestor::Result<()> {
     let Some(dir) = (match dir {
         Some(dir) => Some(dir),
         None => default_data_dir(),
     }) else {
-        return;
+        return Ok(());
     };
     let path = path_join_str(dir, name);
     let Ok(fd) = open_path(Path::new(&path), libc::O_RDONLY | libc::O_CLOEXEC, 0) else {
-        return;
+        return Ok(());
     };
-    if let Err(err) = lock_file_ex(fd.as_raw_fd()) {
-        die_io(format!("detach {name}"), err);
-    }
+    lock_file_ex(fd.as_raw_fd()).map_err(|err| io_error(format!("detach {name}"), err))
 }
 
 fn nvme_listen_addr(given: Option<&str>) -> String {
@@ -9557,7 +10036,8 @@ fn cmd_nvme_attach(args: &[String]) {
     let ns = wait_nvme_namespace(&nqn, &listen, instance);
     if let Some(ref ctl) = reclaim_control {
         if let Err((code, errno, msg)) = try_set_attached_reclaimable(ctl, name) {
-            nvme_delete_controller(&ns.controller);
+            let dir = Path::new("/sys/class/nvme").join(&ns.controller);
+            nvme_delete_controller(&dir, &ns.nqn, || {}).unwrap_or_else(|e| die_error(e));
             match code {
                 Some(code) => die_coded(code, errno, msg),
                 None => die_errno(errno, msg),
@@ -9616,8 +10096,38 @@ struct UnifiedBindingSnap {
     gen: Option<u64>,
 }
 
-fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&str>) {
-    let bindings_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
+fn writeback_nvme_before_detach(ns: &NvmeNamespace, dir: &Path) -> io::Result<()> {
+    // Namespace discovery already read the kernel's block device ro attribute.
+    if ns.readonly {
+        return Ok(());
+    }
+    // I/O can queue indefinitely while an NVMe/TCP controller reconnects.
+    if fs::read_to_string(dir.join("state"))?.trim() != "live" {
+        return Err(io::Error::from_raw_os_error(libc::ENOTCONN));
+    }
+    writeback_writable_device(&ns.device)
+}
+
+fn disconnect_nvme_namespaces(
+    selected: &[&NvmeNamespace],
+    local_dir: Option<&str>,
+) -> cubestor::Result<()> {
+    disconnect_nvme_namespaces_at(
+        selected,
+        local_dir,
+        Path::new("/sys/class/nvme"),
+        Path::new(cubestor::bindings::BINDINGS_DIR),
+    )
+}
+
+fn disconnect_nvme_namespaces_at(
+    selected: &[&NvmeNamespace],
+    local_dir: Option<&str>,
+    controllers: &Path,
+    bindings_dir: &Path,
+) -> cubestor::Result<()> {
+    let mut first_error = None;
+    let mut failed_exports = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::with_capacity(selected.len());
     let mut unique: Vec<(&NvmeNamespace, Option<UnifiedBindingSnap>)> =
         Vec::with_capacity(selected.len());
@@ -9637,12 +10147,28 @@ fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&st
                         gen,
                     }
                 });
-            nvme_delete_controller(&ns.controller);
+            let dir = controllers.join(&ns.controller);
+            let result = nvme_delete_controller(&dir, &ns.nqn, || {
+                // Finish the entire batch and release bindings even on writeback failure.
+                if let Err(err) = writeback_nvme_before_detach(ns, &dir) {
+                    first_error
+                        .get_or_insert_with(|| io_error(format!("detach {}", ns.device), err));
+                }
+            });
+            if let Err(err) = result {
+                first_error.get_or_insert(err);
+                failed_exports.insert(ns.name.as_str());
+                continue;
+            }
             unique.push((ns, snap));
         }
     }
     for (ns, snap) in unique {
-        wait_nvme_gone(&ns.controller, &ns.nqn, &ns.device);
+        if let Err(err) = wait_nvme_gone(&controllers.join(&ns.controller), &ns.nqn, &ns.device) {
+            first_error.get_or_insert(err);
+            failed_exports.insert(ns.name.as_str());
+            continue;
+        }
         if let Some(s) = snap {
             if s.ino != 0 || s.gen.is_some() {
                 cubestor::bindings::remove_if_matches(bindings_dir, s.major, s.minor, s.ino, s.gen);
@@ -9665,9 +10191,16 @@ fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&st
                 }
             }
         }
-        fence_volume(local_dir, &ns.name);
+        // A failed sibling controller may still hold this export's flock.
+        if !failed_exports.contains(ns.name.as_str()) {
+            if let Err(err) = try_fence_volume(local_dir, &ns.name) {
+                first_error.get_or_insert(err);
+                continue;
+            }
+        }
         say!("detached {}", ns.device);
     }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn ublk_listen_addr(given: Option<&str>) -> String {
@@ -9976,7 +10509,7 @@ fn should_handle_ublk_listen(listen: Option<&str>) -> bool {
     find_registered_server(endpoint).is_some_and(|(pid, argv)| daemon_argv_is_ublk(pid, &argv))
 }
 
-fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, light: bool) {
+fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>) {
     let dev_id = cubestor::frontend::ublk::parse_ublk_dev_id(dev)
         .unwrap_or_else(|| die(format!("device must be /dev/ublkbN, not '{dev}'")));
     let bind_dir = Path::new(cubestor::frontend::ublk::BIND_DIR);
@@ -9990,8 +10523,8 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
     let mutate_endpoint = ublk_mutate_endpoint(&endpoint, explicit_listen);
     let path = format!("/dev/ublkb{dev_id}");
 
-    // Only flush and send RPC detach if the live daemon actually owns `dev_id`.
-    // Calling `fsync` on a QUIESCED orphan while the daemon is live (e.g. after
+    // Only write back and send RPC detach if the live daemon actually owns `dev_id`.
+    // Waiting for writeback on a QUIESCED orphan while the daemon is live (e.g. after
     // recovery failed for that single volume) would block indefinitely in D state.
     let (daemon_live, owned_by_daemon) =
         match cubestor::frontend::ublk::rpc_lookup_dev(&endpoint, dev_id) {
@@ -10009,7 +10542,7 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
     if owned_by_daemon {
         let mut flush_err: Option<io::Error> = None;
         if Path::new(&path).exists() {
-            if let Err(err) = flush_device_try(&path, light) {
+            if let Err(err) = writeback_before_detach(&path) {
                 flush_err = Some(err);
             }
         }
@@ -10132,7 +10665,7 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
     say!("detached {path}");
 }
 
-fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
+fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>) {
     let explicit_listen = listen.is_some();
     let target = listen.map(str::to_string).or_else(default_ublk_listen);
     let mut flush_err: Option<(String, io::Error)> = None;
@@ -10143,7 +10676,7 @@ fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
                 for item in &items {
                     let path = format!("/dev/ublkb{}", item.dev_id);
                     if Path::new(&path).exists() {
-                        if let Err(err) = flush_device_try(&path, light) {
+                        if let Err(err) = writeback_before_detach(&path) {
                             if flush_err.is_none() {
                                 flush_err = Some((path, err));
                             }
@@ -10189,7 +10722,6 @@ fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
             &format!("/dev/ublkb{}", binding.dev_id),
             Some(&binding.listen),
             local_dir,
-            light,
         );
     }
     if let Some((path, err)) = flush_err {
@@ -10197,12 +10729,7 @@ fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
     }
 }
 
-fn detach_ublk_by_name(
-    want: &str,
-    listen: Option<&str>,
-    local_dir: Option<&str>,
-    light: bool,
-) -> bool {
+fn detach_ublk_by_name(want: &str, listen: Option<&str>, local_dir: Option<&str>) -> bool {
     let explicit_listen = listen.is_some();
     let target = listen.map(str::to_string).or_else(default_ublk_listen);
     if let Some(ref endpoint) = target {
@@ -10210,7 +10737,7 @@ fn detach_ublk_by_name(
             let path = format!("/dev/ublkb{dev_id}");
             let mut flush_err: Option<io::Error> = None;
             if Path::new(&path).exists() {
-                if let Err(err) = flush_device_try(&path, light) {
+                if let Err(err) = writeback_before_detach(&path) {
                     flush_err = Some(err);
                 }
             }
@@ -10251,7 +10778,6 @@ fn detach_ublk_by_name(
             &format!("/dev/ublkb{}", binding.dev_id),
             Some(&binding.listen),
             local_dir,
-            light,
         );
         matched = true;
     }
@@ -10381,6 +10907,8 @@ fn cmd_attach(args: &[String]) {
 
     let requested = device.map(|dev| nbd_index(device_base(&normalize_device_path(dev))));
     let mut flags = (eflags as u64) | (NBD_FLAG_HAS_FLAGS as u64);
+    // The NBD driver applies this flag on each connection. An extra BLKROSET
+    // can leave the block device read-only across disconnect and reuse.
     if readonly {
         flags |= NBD_FLAG_READ_ONLY as u64;
     }
@@ -10427,15 +10955,6 @@ fn cmd_attach(args: &[String]) {
         &control,
         binding.pid,
     );
-    if readonly {
-        let fd = open_path(Path::new(&path), libc::O_RDWR | libc::O_CLOEXEC, 0)
-            .unwrap_or_else(|err| die_io(format!("open {path}"), err));
-        let ro: libc::c_int = 1;
-        // SAFETY: `BLKROSET` expects a pointer to `libc::c_int` and `fd` is an open block device.
-        if unsafe { libc::ioctl(fd.as_raw_fd(), BLKROSET, &ro) } == -1 {
-            die_io("BLKROSET", io::Error::last_os_error());
-        }
-    }
 
     println!("name {}", if !export.is_empty() { export } else { "-" });
     println!("device {path}");
@@ -11151,7 +11670,6 @@ struct DetachHints<'a> {
     local_dir: Option<&'a str>,
     unix: Option<&'a str>,
     export: Option<&'a str>,
-    light: bool,
 }
 
 fn find_server_local_dir(socket: &str) -> String {
@@ -11299,7 +11817,7 @@ fn detach_path(path: &str, hints: &DetachHints<'_>) {
 
     let mut flush_err: Option<io::Error> = None;
     if nbd_size_sectors(nbd) > 0 {
-        if let Err(e) = flush_device_try(path, hints.light) {
+        if let Err(e) = writeback_before_detach(path) {
             flush_err = Some(e);
         }
     }
@@ -11348,14 +11866,13 @@ fn detach_path(path: &str, hints: &DetachHints<'_>) {
     say!("detached {path}");
 }
 
-fn cmd_detach(args: &[String]) {
+fn cmd_detach(args: &[String]) -> cubestor::Result<()> {
     let mut devices: Vec<&str> = Vec::new();
     let mut name: Option<&str> = None;
     let mut all = false;
     let mut local_dir: Option<&str> = None;
     let mut unix: Option<&str> = None;
     let mut export: Option<&str> = None;
-    let mut light = false;
 
     if args.len() == 1 && !args[0].starts_with('-') {
         let a = args[0].as_str();
@@ -11374,7 +11891,6 @@ fn cmd_detach(args: &[String]) {
                 "--local-dir" => local_dir = Some(need(args, &mut i)),
                 "--listen" => unix = Some(need(args, &mut i)),
                 "--export" => export = Some(need(args, &mut i)),
-                "--light" => light = true,
                 other => die(format!("unknown option '{other}'")),
             }
             i += 1;
@@ -11393,17 +11909,17 @@ fn cmd_detach(args: &[String]) {
         local_dir,
         unix,
         export,
-        light,
     };
 
+    let mut nvme_result = Ok(());
     if all {
         if unix.is_none() {
             let namespaces = cubestor_nvme_namespaces();
             let selected: Vec<&NvmeNamespace> = namespaces.iter().collect();
-            disconnect_nvme_namespaces(&selected, local_dir);
+            nvme_result = disconnect_nvme_namespaces(&selected, local_dir);
         }
         if should_handle_ublk_listen(unix) {
-            detach_ublk_all(unix, local_dir, light);
+            detach_ublk_all(unix, local_dir);
         }
         if include_nbd_kernel_devices(unix) && resolve_frontend() != FrontendKind::Ublk {
             let owner = match hints.unix {
@@ -11422,7 +11938,7 @@ fn cmd_detach(args: &[String]) {
                 detach_path(&format!("/dev/{nbd_name}"), &hints);
             }
         }
-        return;
+        return nvme_result;
     }
 
     if !devices.is_empty() {
@@ -11460,7 +11976,7 @@ fn cmd_detach(args: &[String]) {
             }
             if !need_full_scan {
                 let selected: Vec<&NvmeNamespace> = direct.iter().collect();
-                disconnect_nvme_namespaces(&selected, local_dir);
+                nvme_result = disconnect_nvme_namespaces(&selected, local_dir);
             } else {
                 let namespaces = cubestor_nvme_namespaces();
                 let selected: Vec<&NvmeNamespace> = namespaces
@@ -11478,16 +11994,16 @@ fn cmd_detach(args: &[String]) {
                         "no attached nvme device matched",
                     );
                 }
-                disconnect_nvme_namespaces(&selected, local_dir);
+                nvme_result = disconnect_nvme_namespaces(&selected, local_dir);
             }
         }
         for dev in ublk_devs {
-            detach_ublk_dev(dev, unix, local_dir, light);
+            detach_ublk_dev(dev, unix, local_dir);
         }
         for dev in nbd_devs {
             detach_path(&normalize_device_path(dev), &hints);
         }
-        return;
+        return nvme_result;
     }
 
     let want = name.unwrap();
@@ -11510,14 +12026,18 @@ fn cmd_detach(args: &[String]) {
             }
         }
     }
-    let namespaces = cubestor_nvme_namespaces();
-    let selected: Vec<&NvmeNamespace> = if unix.is_none() {
-        namespaces.iter().filter(|ns| ns.name == want).collect()
+    let namespaces = if unix.is_none() {
+        scan_nvme_namespaces(
+            Path::new("/sys/class"),
+            default_nvme_listen().as_deref(),
+            Some(want),
+        )
     } else {
         Vec::new()
     };
+    let selected: Vec<_> = namespaces.iter().collect();
     let ublk_detached = if should_handle_ublk_listen(unix) {
-        detach_ublk_by_name(want, unix, local_dir, light)
+        detach_ublk_by_name(want, unix, local_dir)
     } else {
         false
     };
@@ -11528,10 +12048,11 @@ fn cmd_detach(args: &[String]) {
             format!("no attached device for export '{want}'"),
         );
     }
-    disconnect_nvme_namespaces(&selected, local_dir);
+    let nvme_result = disconnect_nvme_namespaces(&selected, local_dir);
     for p in paths {
         detach_path(&p, &hints);
     }
+    nvme_result
 }
 
 fn usage() {
@@ -11902,7 +12423,7 @@ NVMe:
   --reclaimable         Mark the attached overlay volume READONLY | RECLAIMABLE via the daemon control socket (requires --readonly).
   --reconnect-delay SEC
   --ctrl-loss-tmo SEC
-  --keep-alive-tmo SEC
+  --keep-alive-tmo SEC  NVMe keep-alive timeout in seconds (default 120).
   --io-queues N         Number of I/O queues (1..=128; default from config, else 4; capped at runtime to min(online CPUs, threads)). --nr-io-queues is the same flag.
 
 ublk:
@@ -11917,15 +12438,15 @@ ublk:
 ";
 
 const DETACH_HELP: &str = "\
-Usage: cubestorcli detach {--all | --device PATH | --name NAME} [--light]
+Usage: cubestorcli detach {--all | --device PATH | --name NAME}
 
 Disconnect a kernel device and wait until the daemon releases it.
 A device path selects the handler: /dev/nbdN uses NBD, /dev/nvmeXnY uses
 NVMe, and /dev/ublkbN uses ublk. --name and --all cover all active frontends
 unless --listen pins a specific daemon.
-NBD and ublk fsync the device before disconnect. --light writes dirty
-pages back with sync_file_range and does not call fsync. NVMe disconnect
-does not fsync; --light is accepted and changes nothing.
+Detach waits for dirty device pages to be written back via sync_file_range.
+It skips read-only devices during writeback and does not call device fsync.
+For local durability, stop writers and run flush --device PATH first.
 
   --all                 Detach matching NBD, NVMe, and ublk devices.
   --device PATH         One NBD, NVMe, or ublk device. May be repeated.
@@ -11933,7 +12454,6 @@ does not fsync; --light is accepted and changes nothing.
   --local-dir DIR       Hint used while finding the daemon.
   --listen ADDR:PORT    Daemon address. Default is the listen address in --config.
   --export NAME         NBD only, with one --device.
-  --light               Do not fsync the device before disconnect.
 ";
 
 const DEVICES_HELP: &str = "\
@@ -11948,11 +12468,13 @@ NVMe is listed. The command takes no options.
 const FLUSH_HELP: &str = "\
 Usage: cubestorcli flush --device PATH [--light]
 
-Flush a kernel block device. The frontend comes from --config or --frontend.
+Flush a kernel block device.
 Without --device, NBD flushes one export through the listen address in --config.
 
   --device PATH         Block device.
-  --light               NBD only. Do not flush the backend.
+  --light               Wait for device writeback. On Cubestor devices, check
+                        write errors over Unix control. In Emergency, fsync
+                        the device once and check for write errors again.
   --listen ADDR:PORT    NBD TCP address, with --name. Default is the listen address in --config.
   --name NAME           NBD export name for a socket flush.
 ";
@@ -11989,6 +12511,9 @@ Usage: cubestorcli export NAME DEST
 
 Copy a volume by reading the image files. The command does not use NBD or
 NVMe. Overlay reads local, then shared, then a follow parent.
+Stop writers for the entire export. The cubestor format rejects writable
+device mappings and sources marked WRITE_ERROR_SEEN. Raw remains available
+for recovery.
 
   NAME                  Volume name. --name NAME is the same.
   DEST                  Destination file. It must not already exist.
@@ -12194,6 +12719,7 @@ fn cmd_local_sync(args: &[String]) {
     let path = path_join_str(dir, name);
     let fd = open_path(Path::new(&path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
         .unwrap_or_else(|e| die_io_volume(Path::new(dir), format!("open {path}"), e));
+    load_publishable_info(fd.as_raw_fd(), &path);
     drop(fd);
     say!("synced {name}");
 }
@@ -12544,41 +13070,72 @@ fn cmd_stats(args: &[String]) {
     }
 }
 
-fn validate_control_response(unix: &str, text: &str) -> Result<(), (i32, String)> {
-    if let Some(rest) = text.strip_prefix("error ") {
-        let rest = rest.trim();
-        if let Some(after) = rest.strip_prefix("errno=") {
-            if let Some((code_str, msg)) = after.split_once(' ') {
-                if let Ok(errno) = code_str.parse::<i32>() {
-                    if errno > 0 {
-                        return Err((errno, msg.trim().to_string()));
-                    }
-                }
-            }
+// Parse only the leading fields. A message or volume name may itself contain
+// "code=" or "errno=". Unknown wire names still carry a useful errno.
+fn parse_control_error(line: &str) -> Option<CliFailure> {
+    let (code, rest) = if let Some(fields) = line.strip_prefix("code=") {
+        let (name, rest) = fields.split_once(' ')?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return None;
         }
-        return Err((libc::EIO, rest.to_string()));
+        (ErrorCode::from_wire_name(name), rest)
+    } else {
+        (None, line)
+    };
+    let (number, message) = rest.strip_prefix("errno=")?.split_once(' ')?;
+    let errno = number.parse::<i32>().ok()?;
+    (errno > 0).then(|| (code, errno, message.trim().to_string()))
+}
+
+fn validate_control_response(unix: &str, text: &str) -> Result<(), CliFailure> {
+    if let Some(rest) = text.strip_prefix("error ") {
+        let line = rest.trim();
+        return Err(
+            parse_control_error(line).unwrap_or_else(|| (None, libc::EIO, line.to_string()))
+        );
     }
     if !text.starts_with("ok\n") {
         return Err((
+            None,
             libc::EPROTO,
             format!("{unix}: not a cubestor control socket"),
         ));
     }
     if !text.ends_with("\nend\n") {
-        return Err((libc::EPROTO, format!("{unix}: truncated control response")));
+        return Err((
+            None,
+            libc::EPROTO,
+            format!("{unix}: truncated control response"),
+        ));
     }
     Ok(())
 }
 
 fn try_fetch_control(unix: &str, cmd: &str) -> Result<String, CliFailure> {
-    let mut sock = try_connect_endpoint(unix).map_err(|(c, e, m)| (Some(c), e, m))?;
+    let sock = try_connect_endpoint(unix).map_err(|(c, e, m)| (Some(c), e, m))?;
+    exchange_control(sock, unix, cmd)
+}
+
+fn control_io_error(ctx: String, err: &io::Error) -> (i32, String) {
+    // Blocking Linux sockets report SO_RCVTIMEO/SO_SNDTIMEO as EAGAIN.
+    if err.kind() == io::ErrorKind::WouldBlock {
+        return (libc::ETIMEDOUT, format!("{ctx}: timed out"));
+    }
+    format_io_error(ctx, err)
+}
+
+fn exchange_control(mut sock: IoStream, unix: &str, cmd: &str) -> Result<String, CliFailure> {
     let write_err = sock.write_all(cmd.as_bytes()).err();
     if let Some(ref e) = write_err {
         if !matches!(
             e.kind(),
             io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
         ) {
-            let (errno, msg) = format_io_error(format!("write {unix}"), e);
+            let (errno, msg) = control_io_error(format!("write {unix}"), e);
             return Err((None, errno, msg));
         }
     }
@@ -12592,16 +13149,16 @@ fn try_fetch_control(unix: &str, cmd: &str) -> Result<String, CliFailure> {
                 Some(we) => (format!("write {unix}"), we),
                 None => (format!("read {unix}"), &e),
             };
-            let (errno, msg) = format_io_error(ctx, err);
+            let (errno, msg) = control_io_error(ctx, err);
             return Err((None, errno, msg));
         }
     } else if text.is_empty() {
         if let Some(ref e) = write_err {
-            let (errno, msg) = format_io_error(format!("write {unix}"), e);
+            let (errno, msg) = control_io_error(format!("write {unix}"), e);
             return Err((None, errno, msg));
         }
     }
-    validate_control_response(unix, &text).map_err(|(errno, msg)| (None, errno, msg))?;
+    validate_control_response(unix, &text)?;
     Ok(text)
 }
 
@@ -12999,6 +13556,13 @@ fn render_stats(
             out.push_str(&format_stats_row(&row, prev.is_some(), elapsed));
             out.push('\n');
         }
+        if *prefix == "backend" {
+            if let Some((_, global)) = sample.scopes.iter().find(|(scope, _)| scope == "global") {
+                for (key, value) in global.iter().filter(|(key, _)| key.starts_with("local_")) {
+                    out.push_str(&format!("{key} {value}\n"));
+                }
+            }
+        }
         out.push('\n');
     }
     out
@@ -13162,7 +13726,7 @@ fn dispatch_unified(cmd: &str, args: &[String]) {
             FrontendKind::Nvme => cmd_nvme_attach(args),
             FrontendKind::Ublk => cmd_ublk_attach(args),
         },
-        "detach" => cmd_detach(args),
+        "detach" => cmd_detach(args).unwrap_or_else(|err| die_error(err)),
         "devices" => cmd_devices_unified(args),
         "flush" => {
             let protocol = args.iter().any(|arg| arg == "--listen");
@@ -14507,6 +15071,15 @@ mod tests {
     }
 
     #[test]
+    fn space_stats_are_global_backend_gauges() {
+        let sample = parse_sample("ok\nscope global\nbackend.read.ops 0\nlocal_space_emergency_active 1\nscope export vol\nbackend.read.ops 0\nend\n");
+        let gauge = "local_space_emergency_active 1";
+        let table = render_stats(&sample, None, 0.0, StatsSource::All, None);
+        assert_eq!(table.matches(gauge).count(), 1);
+        assert!(!render_stats(&sample, None, 0.0, StatsSource::Frontend, None).contains(gauge));
+    }
+
+    #[test]
     fn stats_table_prints_cumulative_and_interval_columns() {
         let text = "\
 ok
@@ -14620,18 +15193,346 @@ end
     }
 
     #[test]
+    fn clone_source_sync_failure_marks_only_the_original_device_written_inode() {
+        let dir = env::temp_dir().join(format!("cubestor-clone-sync-{}", process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("parent");
+        let original = dir.join("original");
+        for written in [false, true] {
+            cubestor::backend::local::create(&dir, "parent", 1 << 20, 0, 4096).unwrap();
+            let src = fs::File::open(&path).unwrap();
+            let mut info = read_header(src.as_raw_fd()).unwrap();
+            if written {
+                info.last_dev_write_time = 123;
+                let mut raw = [0; CUBESTOR_HEADER_SIZE];
+                info.store_local(&mut raw);
+                let fd = fs::OpenOptions::new().write(true).open(&path).unwrap();
+                pwrite_full(fd.as_raw_fd(), &raw, info.local_header_begin).unwrap();
+            }
+            let mut side = CloneSide::prepare(
+                dir.to_str().unwrap(),
+                "parent",
+                "child",
+                src.into(),
+                0,
+                "child",
+                "parent",
+                new_volume_uuid().unwrap(),
+                info.uuid,
+                0,
+                Some(&info),
+                false,
+                false,
+                0,
+                None,
+            );
+            let reopen =
+                |path: &Path| read_header(fs::File::open(path).unwrap().as_raw_fd()).unwrap();
+            if written {
+                // A destination failure alone must not poison the parent.
+                let full = fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap();
+                let dst = side.dst_fd.replace(full.into());
+                assert!(side.copy_in_place(None).is_err());
+                assert!(check_publishable(&reopen(&path), "parent").is_ok());
+                side.dst_fd = dst;
+            }
+            // A replacement at the old path must never receive the marker.
+            fs::rename(&path, &original).unwrap();
+            cubestor::backend::local::create(&dir, "parent", 1 << 20, 0, 4096).unwrap();
+            FAIL_FDATASYNC.set(Some(libc::ENOSPC));
+            let err = side.copy_in_place(None).unwrap_err();
+            assert_eq!(err.errno, libc::ENOSPC);
+            assert!(!err.message.contains("cannot persist"), "{err}");
+            assert!(check_publishable(&reopen(&path), "parent").is_ok());
+            assert_eq!(
+                check_publishable(&reopen(&original), "original").is_err(),
+                written
+            );
+            side.cleanup();
+            fs::remove_file(&original).unwrap();
+
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_rechecks_write_error_before_publishing_header() {
+        let dir = env::temp_dir().join(format!("cubestor-export-recheck-{}", process::id()));
+        fs::create_dir(&dir).unwrap();
+        let root = StagedShared { dir };
+        cubestor::backend::local::create(&root.dir, "vol", 1 << 20, 0, 4096).unwrap();
+        let path = root.dir.join("vol");
+        let src = open_export_image(path.to_str().unwrap(), true);
+        let writer = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
+        persist_write_error(&writer, src.info.local_header_begin).unwrap();
+        let out = fs::File::create_new(root.dir.join("dest")).unwrap();
+        let err =
+            write_exported_cubestor(&ExportSources::single(&src), out.as_raw_fd(), "vol", "dest")
+                .unwrap_err();
+        assert_eq!(err.errno, libc::EIO);
+        assert_eq!(err.code, Some(ErrorCode::VolumeWriteErrorSeen));
+        assert!(!peek_cubestor_magic(out.as_raw_fd()));
+    }
+
+    #[test]
+    fn write_error_rejects_synced_sources_and_late_publication() {
+        let initial = CubestorHeader::new_empty(1 << 20, "vol", "").unwrap();
+        let mut current = initial.clone();
+        current.local_flags |= CUBESTOR_L_F_WRITE_ERROR_SEEN;
+        for state in [CUBESTOR_SYNC_UNSYNCED, CUBESTOR_SYNC_SYNCED] {
+            current.sync_state = state;
+            let err = check_publishable(&current, "vol").unwrap_err();
+            assert_eq!(err.errno, libc::EIO);
+            assert_eq!(err.code, Some(ErrorCode::VolumeWriteErrorSeen));
+            assert!(err.message.contains("WRITE_ERROR_SEEN"));
+            let mut raw = [0; CUBESTOR_HEADER_SIZE];
+            current.store_local(&mut raw);
+            let before = raw;
+            let err = prepare_synced_header(&initial, &mut raw, 123, "vol").unwrap_err();
+            assert_eq!(err.errno, libc::EIO);
+            assert_eq!(err.code, Some(ErrorCode::VolumeWriteErrorSeen));
+            assert_eq!(raw, before);
+        }
+    }
+
+    fn light_flush_binding(control: &str) -> DeviceBinding {
+        DeviceBinding {
+            major: 43,
+            minor: 0,
+            frontend: "nbd".into(),
+            dev: "nbd0".into(),
+            sysfs_ino: 10,
+            export: "vol".into(),
+            instance: "127.0.0.1:10809".into(),
+            control: control.into(),
+            pid: process::id(),
+            gen: 1,
+        }
+    }
+
+    #[test]
+    fn light_flush_checks_only_the_original_attachment() {
+        let binding = light_flush_binding("127.0.0.1:10810");
+        let mut reused = binding.clone();
+        reused.gen += 1;
+        let no_sync = || panic!("unexpected device fsync");
+        finish_light_flush(None, || Ok(None), no_sync).unwrap();
+        for after in [None, Some(&reused)] {
+            assert_eq!(
+                finish_light_flush(Some(&binding), || Ok(after.cloned()), no_sync)
+                    .unwrap_err()
+                    .errno,
+                libc::ESTALE
+            );
+        }
+        assert_eq!(
+            finish_light_flush(Some(&binding), || Ok(Some(binding.clone())), no_sync)
+                .unwrap_err()
+                .errno,
+            libc::EACCES
+        );
+        assert_eq!(
+            try_check_write("/tmp/unused", "vol\nSTATS", 0)
+                .unwrap_err()
+                .1,
+            libc::EINVAL
+        );
+        assert_eq!(
+            nvme_flush_endpoint("traddr=::1,trsvcid=4420,src_addr=::1\n"),
+            Some("[::1]:4420".parse().unwrap()),
+        );
+    }
+
+    #[test]
+    fn light_flush_syncs_once_then_rechecks_binding_and_write_errors() {
+        let path = env::temp_dir().join(format!("lf-{}-{}.ctl", process::id(), mono_ns()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let binding = light_flush_binding(path.to_str().unwrap());
+        let server = thread::spawn(move || {
+            let ready = "ok\nend\n";
+            let emergency = "ok\nneed_flush 1\nend\n";
+            let failed = "error code=VOLUME_WRITE_ERROR_SEEN errno=5 vol: previous write failure recorded (WRITE_ERROR_SEEN)\n";
+            for reply in [
+                ready, failed, // no device fsync
+                emergency, emergency, // still in Emergency after fsync
+                emergency, failed,    // delayed error during fsync
+                emergency, // fsync fails
+                emergency, // device reused during fsync
+                emergency, // daemon disappears before recheck
+            ] {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut command = [0; b"CHECK_WRITE vol\n".len()];
+                sock.read_exact(&mut command).unwrap();
+                assert_eq!(&command, b"CHECK_WRITE vol\n");
+                sock.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let current = || Ok(Some(binding.clone()));
+        let no_sync = || panic!("unexpected device fsync");
+        finish_light_flush(Some(&binding), current, no_sync).unwrap();
+        let marked = finish_light_flush(Some(&binding), current, no_sync).unwrap_err();
+        assert_eq!(marked.errno, libc::EIO);
+        assert_eq!(marked.code, Some(ErrorCode::VolumeWriteErrorSeen));
+
+        let mut syncs = 0;
+        finish_light_flush(Some(&binding), current, || {
+            syncs += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(syncs, 1);
+        let err = finish_light_flush(Some(&binding), current, || Ok(())).unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::VolumeWriteErrorSeen));
+        assert_eq!(
+            err.message,
+            "vol: previous write failure recorded (WRITE_ERROR_SEEN)"
+        );
+        let err = finish_light_flush(Some(&binding), current, || {
+            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        })
+        .unwrap_err();
+        assert_eq!(err.errno, libc::ENOSPC);
+        assert_eq!(err.code, None);
+        assert!(err.message.starts_with("device fsync failed:"));
+
+        let mut after = binding.clone();
+        let err = finish_light_flush(
+            Some(&binding),
+            || {
+                let snapshot = after.clone();
+                after.gen += 1;
+                Ok(Some(snapshot))
+            },
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.errno, libc::ESTALE);
+        let err = finish_light_flush(Some(&binding), current, || {
+            fs::remove_file(path).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::DaemonUnavailable));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn light_flush_times_out_on_unresponsive_daemon() {
+        let path = env::temp_dir().join(format!("lf-stall-{}-{}.ctl", process::id(), mono_ns()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (_sock, _) = listener.accept().unwrap();
+            let _ = wait.recv_timeout(cubestor::control::CONTROL_IO_TIMEOUT * 3);
+        });
+        let err = try_check_write(path.to_str().unwrap(), "vol", process::id()).unwrap_err();
+        drop(done);
+        server.join().unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(err.1, libc::ETIMEDOUT);
+    }
+
+    #[test]
+    fn light_flush_unix_control_checks_owner_and_propagates_errors() {
+        let path = env::temp_dir().join(format!(
+            "cubestor-check-{}-{}.ctl",
+            process::id(),
+            mono_ns()
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let control = path.to_str().unwrap();
+        let server = thread::spawn(move || {
+            let (mut wrong, _) = listener.accept().unwrap();
+            assert_eq!(wrong.read(&mut [0]).unwrap(), 0);
+            for reply in [
+                "ok\nend\n",
+                "error errno=28 write failed\n",
+                "error code=VOLUME_NOT_FOUND errno=2 vol: not attached\n",
+                "error code=FUTURE_CODE_2 errno=28 vol: disk full\n",
+                "ok\n",
+            ] {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut command = [0; b"CHECK_WRITE vol\n".len()];
+                sock.read_exact(&mut command).unwrap();
+                assert_eq!(&command, b"CHECK_WRITE vol\n");
+                sock.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        assert_eq!(
+            try_check_write(control, "vol", process::id() + 1)
+                .unwrap_err()
+                .1,
+            libc::ESTALE
+        );
+        try_check_write(control, "vol", process::id()).unwrap();
+        assert_eq!(
+            try_check_write(control, "vol", process::id())
+                .unwrap_err()
+                .1,
+            libc::ENOSPC
+        );
+        assert_eq!(
+            try_check_write(control, "vol", process::id()).unwrap_err(),
+            (
+                Some(ErrorCode::VolumeNotFound),
+                libc::ENOENT,
+                "vol: not attached".into()
+            )
+        );
+        assert_eq!(
+            try_check_write(control, "vol", process::id()).unwrap_err(),
+            (None, libc::ENOSPC, "vol: disk full".into())
+        );
+        assert_eq!(
+            try_check_write(control, "vol", process::id())
+                .unwrap_err()
+                .1,
+            libc::EPROTO
+        );
+        server.join().unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn control_response_recognizes_only_structured_error_fields() {
+        let parse = |line: &str| {
+            validate_control_response("/run/test.sock", &format!("error {line}\n")).unwrap_err()
+        };
+        for line in [
+            "code= errno=2 empty code",
+            "code=bad-name errno=2 invalid code",
+            "code=VOLUME_WRITE_ERROR_SEEN missing errno",
+            "code=VOLUME_WRITE_ERROR_SEEN errno=0 invalid errno",
+            "code=VOLUME_WRITE_ERROR_SEEN errno=-1 invalid errno",
+            "code=VOLUME_WRITE_ERROR_SEEN errno=2147483648 overflow",
+            "code=UNKNOWN code=VOLUME_WRITE_ERROR_SEEN errno=5 duplicate code",
+        ] {
+            assert_eq!(parse(line), (None, libc::EIO, line.to_string()));
+        }
+        let message = "code=VOLUME_WRITE_ERROR_SEEN errno=5 in message";
+        assert_eq!(
+            parse(&format!("errno=2 {message}")),
+            (None, libc::ENOENT, message.to_string())
+        );
+    }
+
+    #[test]
     fn control_response_rejects_truncated_and_invalid_replies() {
         assert!(validate_control_response("/run/test.sock", "ok\nenabled 1\nend\n").is_ok());
         assert_eq!(
             validate_control_response("/run/test.sock", "ok\nenabled 1\nworker nbd-w0\n")
                 .unwrap_err()
-                .0,
+                .1,
             libc::EPROTO
         );
         assert_eq!(
             validate_control_response("/run/test.sock", "error bad op\n")
                 .unwrap_err()
-                .0,
+                .1,
             libc::EIO
         );
         assert_eq!(
@@ -14640,12 +15541,20 @@ end
                 &format!("error errno={} vol: unpublished writes\n", libc::EINVAL),
             )
             .unwrap_err(),
-            (libc::EINVAL, "vol: unpublished writes".to_string())
+            (None, libc::EINVAL, "vol: unpublished writes".to_string())
+        );
+        assert_eq!(
+            validate_control_response(
+                "/run/test.sock",
+                "error errno=5 WRITE_ERROR_SEEN: read failed\n"
+            )
+            .unwrap_err(),
+            (None, libc::EIO, "WRITE_ERROR_SEEN: read failed".to_string())
         );
         assert_eq!(
             validate_control_response("/run/test.sock", "garbage\n")
                 .unwrap_err()
-                .0,
+                .1,
             libc::EPROTO
         );
     }
@@ -14757,8 +15666,9 @@ end
         assert!(create.contains("--type TYPE"));
         assert!(create.contains("mutually exclusive") || create.contains("Cannot be combined"));
         let detach = help_text(&["detach".to_string(), "--help".to_string()]);
-        assert!(detach.contains("--light"));
-        assert!(detach.contains("does not call fsync"));
+        assert!(!detach.contains("--light"));
+        assert!(detach.contains("sync_file_range"));
+        assert!(detach.contains("flush --device PATH"));
         assert!(detach.contains("/dev/nvmeXnY"));
 
         assert_eq!(kernel_device_kind("/dev/nbd0"), Some(KernelDevice::Nbd));
@@ -14793,8 +15703,152 @@ end
     }
 
     #[test]
+    fn nvme_detach_checks_state_and_propagates_device_errors() {
+        let dir = env::temp_dir().join(format!("nvme-detach-{}-{}", process::id(), mono_ns()));
+        fs::create_dir(&dir).unwrap();
+        let mut ns = NvmeNamespace {
+            controller: "nvme0".into(),
+            device: dir.join("missing").to_string_lossy().into_owned(),
+            name: "disk".into(),
+            nqn: cubestor::frontend::nvme::nqn_for_export("disk").unwrap(),
+            size: 4096,
+            blocksize: 512,
+            readonly: false,
+        };
+        for (state, errno) in [("connecting\n", libc::ENOTCONN), ("live\n", libc::ENOENT)] {
+            fs::write(dir.join("state"), state).unwrap();
+            let err = writeback_nvme_before_detach(&ns, &dir).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(errno));
+        }
+        ns.readonly = true;
+        writeback_nvme_before_detach(&ns, &dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nvme_delete_keeps_the_original_attribute_across_writeback() {
+        let dir = env::temp_dir().join(format!("nvme-delete-{}-{}", process::id(), mono_ns()));
+        fs::create_dir(&dir).unwrap();
+        let attr = dir.join("delete_controller");
+        let old = dir.join("original");
+        fs::write(&attr, b"").unwrap();
+        fs::write(dir.join("subsysnqn"), "original\n").unwrap();
+        nvme_delete_controller(&dir, "original", || {
+            fs::rename(&attr, &old).unwrap();
+            fs::write(&attr, b"").unwrap();
+            fs::write(dir.join("subsysnqn"), "replacement\n").unwrap();
+        })
+        .unwrap();
+        assert_eq!(fs::read(old).unwrap(), b"1");
+        assert!(fs::read(&attr).unwrap().is_empty());
+        wait_nvme_gone(&dir, "original", "disk").unwrap();
+        nvme_delete_controller(&dir, "original", || panic!("wrong controller")).unwrap();
+        assert!(fs::read(&attr).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+
+        for errno in [libc::ENOENT, libc::ENODEV, libc::ESHUTDOWN] {
+            assert!(nvme_delete_raced(&io::Error::from_raw_os_error(errno)));
+        }
+        assert!(!nvme_delete_raced(&io::Error::from_raw_os_error(libc::EIO)));
+    }
+
+    #[test]
+    fn nvme_detach_continues_after_delete_and_poll_errors() {
+        use cubestor::bindings::{read_binding, write_binding, DeviceBinding};
+
+        let root = env::temp_dir().join(format!("nvme-batch-{}-{}", process::id(), mono_ns()));
+        let bindings = root.join("bindings");
+        let mut namespaces = Vec::new();
+        for id in 0..3 {
+            let controller = format!("nvme{id}");
+            let dev = format!("{controller}n1");
+            let dir = root.join(&controller);
+            fs::create_dir_all(&dir).unwrap();
+            // First delete fails, second has vanished but cannot be verified,
+            // and the third is already gone and must still be cleaned up.
+            match id {
+                0 => fs::create_dir(dir.join("delete_controller")).unwrap(),
+                1 => fs::create_dir(dir.join("subsysnqn")).unwrap(),
+                _ => {}
+            }
+            let name = format!("disk{id}");
+            write_binding(
+                &bindings,
+                &DeviceBinding {
+                    major: 0,
+                    minor: id,
+                    frontend: "nvme".into(),
+                    dev: dev.clone(),
+                    sysfs_ino: 0,
+                    export: name.clone(),
+                    instance: "test".into(),
+                    control: String::new(),
+                    pid: 0,
+                    gen: 1,
+                },
+            )
+            .unwrap();
+            namespaces.push(NvmeNamespace {
+                controller,
+                device: root.join(dev).to_string_lossy().into_owned(),
+                nqn: cubestor::frontend::nvme::nqn_for_export(&name).unwrap(),
+                name,
+                size: 4096,
+                blocksize: 512,
+                readonly: false,
+            });
+        }
+        let selected: Vec<_> = namespaces.iter().collect();
+        let err =
+            disconnect_nvme_namespaces_at(&selected, root.to_str(), &root, &bindings).unwrap_err();
+        assert_eq!(err.errno, libc::EISDIR);
+        assert!(err.message.contains("nvme0/delete_controller"));
+        assert!(read_binding(&bindings, 0, 0).is_some());
+        assert!(read_binding(&bindings, 0, 1).is_some());
+        assert!(read_binding(&bindings, 0, 2).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nvme_sysfs_polling_backs_off_after_twenty_misses() {
+        assert_eq!(nvme_poll_delay(0), Duration::from_millis(1));
+        assert_eq!(nvme_poll_delay(19), Duration::from_millis(1));
+        assert_eq!(nvme_poll_delay(20), Duration::from_millis(5));
+        assert_eq!(nvme_poll_delay(1000), Duration::from_millis(5));
+    }
+
+    #[test]
+    fn nvme_named_scan_keeps_all_exact_matches_at_the_requested_endpoint() {
+        let root = env::temp_dir().join(format!("nvme-scan-{}-{}", process::id(), mono_ns()));
+        for (id, name, port) in [
+            (0, "disk", 4420),
+            (1, "disk-old", 4420),
+            (2, "disk", 4421),
+            (3, "disk", 4420),
+        ] {
+            let dir = root.join(format!("nvme/nvme{id}"));
+            fs::create_dir_all(dir.join(format!("nvme{id}n1"))).unwrap();
+            let nqn = cubestor::frontend::nvme::nqn_for_export(name).unwrap();
+            fs::write(dir.join("subsysnqn"), format!("{nqn}\n")).unwrap();
+            fs::write(
+                dir.join("address"),
+                format!("traddr=127.0.0.1,trsvcid={port}\n"),
+            )
+            .unwrap();
+        }
+        let listen = Some("127.0.0.1:4420");
+        let matches = scan_nvme_namespaces(&root, listen, Some("disk"));
+        let devices: Vec<_> = matches.iter().map(|ns| ns.device.as_str()).collect();
+        assert_eq!(devices, ["/dev/nvme0n1", "/dev/nvme3n1"]);
+        assert!(scan_nvme_namespaces(&root, listen, Some("missing")).is_empty());
+        assert_eq!(scan_nvme_namespaces(&root, listen, None).len(), 3);
+        assert_eq!(scan_nvme_namespaces(&root, None, Some("disk")).len(), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn nvme_fabrics_connect_format_and_reply_parsing() {
-        let minimal = format_nvme_fabrics_connect(&NvmeConnectOpts {
+        let minimal = NvmeConnectOpts {
             traddr: "127.0.0.1",
             trsvcid: 4420,
             nqn: "nqn.2026-11.io.cubestor:disk",
@@ -14804,11 +15858,16 @@ end
             ctrl_loss_tmo: None,
             keep_alive_tmo: None,
             nr_io_queues: None,
-        });
+        };
         assert_eq!(
-            minimal,
-            "transport=tcp,traddr=127.0.0.1,trsvcid=4420,nqn=nqn.2026-11.io.cubestor:disk"
+            format_nvme_fabrics_connect(&minimal),
+            "transport=tcp,traddr=127.0.0.1,trsvcid=4420,nqn=nqn.2026-11.io.cubestor:disk,keep_alive_tmo=120"
         );
+        assert!(format_nvme_fabrics_connect(&NvmeConnectOpts {
+            keep_alive_tmo: Some(0),
+            ..minimal
+        })
+        .ends_with(",keep_alive_tmo=0"));
 
         let full = format_nvme_fabrics_connect(&NvmeConnectOpts {
             traddr: "::1",
