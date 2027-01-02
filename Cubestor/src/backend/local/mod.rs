@@ -154,6 +154,10 @@ impl Backend for LocalBackend {
         self.state.begin_shutdown();
     }
 
+    fn is_stopping(&self) -> bool {
+        self.state.is_stopping()
+    }
+
     fn shutdown(&self) {
         if let Some(monitor) = crate::io_util::lock_unpoison(&self.emergency).take() {
             monitor.stop();

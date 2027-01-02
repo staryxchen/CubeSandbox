@@ -357,6 +357,10 @@ impl Backend for OverlayBackend {
         self.shutdown.trigger();
     }
 
+    fn is_stopping(&self) -> bool {
+        self.state.is_stopping()
+    }
+
     fn shutdown(&self) {
         self.shutdown.trigger();
         if let Some(monitor) = crate::io_util::lock_unpoison(&self.emergency).take() {

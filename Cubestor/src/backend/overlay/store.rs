@@ -3881,6 +3881,7 @@ pub struct CubestorState {
     volume_limits: RwLimit,
     storage: Arc<StorageRateLimit>,
     cache: Mutex<ImageCache>,
+    stopping: AtomicBool,
     open_cond: Condvar,
     shared_meta_cache: Arc<SharedMetaCache>,
     /// Dropped after the image cache so plugin volumes close before `dlclose`.
@@ -3940,6 +3941,7 @@ impl CubestorState {
                 openings: Vec::new(),
                 shutting_down: false,
             }),
+            stopping: AtomicBool::new(false),
             open_cond: Condvar::new(),
             shared_meta_cache: Arc::new(SharedMetaCache::new(DEFAULT_SHARED_META_CACHE_BYTES)),
         })
@@ -4097,6 +4099,7 @@ impl CubestorState {
                 openings: Vec::new(),
                 shutting_down: false,
             }),
+            stopping: AtomicBool::new(false),
             open_cond: Condvar::new(),
             shared_meta_cache: Arc::new(SharedMetaCache::new(0)),
         })
@@ -4799,7 +4802,12 @@ impl CubestorState {
 
     // Frontends drop sessions before flush_all_and_drain sees the cache.
     pub(crate) fn begin_shutdown(&self) {
+        self.stopping.store(true, Ordering::Release);
         lock_unpoison(&self.cache).shutting_down = true;
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
     }
 
     pub fn image_release(&self, entry: &Arc<ImageEntry>) {

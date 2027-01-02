@@ -154,6 +154,12 @@ impl UblkServer {
         backend: Arc<dyn Backend>,
         accept_queue: usize,
     ) -> Result<Self> {
+        if backend.is_stopping() {
+            return Err(Error::new(
+                libc::EINTR,
+                "ublk startup interrupted by shutdown signal",
+            ));
+        }
         if !cfg.listen.ip().is_loopback() {
             return Err(Error::einval(format!(
                 "ublk listen {} must be loopback",
@@ -214,6 +220,17 @@ impl UblkServer {
         });
 
         let recovered = recover_existing_devices(&shared);
+        if shared.backend.is_stopping() {
+            shared.pool.shutdown();
+            shared.backend.shutdown();
+            let mut tbl = lock_unpoison(&shared.table);
+            tbl.devices.clear();
+            tbl.by_export.clear();
+            return Err(Error::new(
+                libc::EINTR,
+                "ublk startup interrupted by shutdown signal",
+            ));
+        }
         observe::info(format_args!(
             "ublk listening {bound} threads {threads} accept-queue {accept_queue} io-queues {} queue-depth {} max-io-size {max_io_bytes_cap} readonly {} recovered {recovered}",
             cfg.io_queues, cfg.queue_depth, cfg.readonly
@@ -1203,6 +1220,9 @@ fn wait_block_device_ready(dev_id: u32, timeout: Duration) -> bool {
 /// runs on a 5-second cadence) are re-queued across passes so they never block
 /// recovery worker threads from taking over ready devices.
 fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
+    if shared.backend.is_stopping() {
+        return 0;
+    }
     let listen = shared.bound.to_string();
     let mut pending: Vec<UblkBinding> = list_bindings(&shared.bind_dir)
         .into_iter()
@@ -1216,6 +1236,9 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
     let recovered = AtomicUsize::new(0);
 
     while !pending.is_empty() {
+        if shared.backend.is_stopping() {
+            break;
+        }
         let workers = pending.len().min(shared.pool.worker_count().min(32)).max(1);
         let next = AtomicUsize::new(0);
         let deferred: Mutex<Vec<UblkBinding>> = Mutex::new(Vec::new());
@@ -1229,6 +1252,9 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
                 let recovered = &recovered;
                 let deferred = &deferred;
                 scope.spawn(move || {
+                    if shared.backend.is_stopping() {
+                        return;
+                    }
                     let mut ctrl = match UblkControl::open() {
                         Ok(c) => c,
                         Err(err) => {
@@ -1239,6 +1265,9 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
                         }
                     };
                     loop {
+                        if shared.backend.is_stopping() {
+                            break;
+                        }
                         let idx = next.fetch_add(1, Ordering::Relaxed);
                         let Some(binding) = pending_ref.get(idx) else {
                             break;
@@ -1249,13 +1278,17 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
                             }
                             Ok(RecoverStep::Removed) => {}
                             Ok(RecoverStep::WaitQuiesce) => {
-                                lock_unpoison(deferred).push(binding.clone());
+                                if !shared.backend.is_stopping() {
+                                    lock_unpoison(deferred).push(binding.clone());
+                                }
                             }
                             Err(err) => {
-                                observe::error(format_args!(
-                                    "ublk recovery failed for dev {} export {}: {err}",
-                                    binding.dev_id, binding.export
-                                ));
+                                if !shared.backend.is_stopping() {
+                                    observe::error(format_args!(
+                                        "ublk recovery failed for dev {} export {}: {err}",
+                                        binding.dev_id, binding.export
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1264,6 +1297,9 @@ fn recover_existing_devices(shared: &Arc<ServerShared>) -> usize {
         });
 
         pending = lock_unpoison(&deferred).drain(..).collect();
+        if shared.backend.is_stopping() {
+            break;
+        }
         if !pending.is_empty() {
             thread::sleep(Duration::from_millis(50));
         }
@@ -1278,12 +1314,43 @@ enum RecoverStep {
     WaitQuiesce,
 }
 
+fn open_backend_session_with_retry(
+    backend: &dyn Backend,
+    export: &str,
+    daemon_readonly: bool,
+    device_readonly: bool,
+    wait: Duration,
+) -> std::result::Result<(Arc<dyn crate::core::Session>, bool), String> {
+    let open_deadline = Instant::now() + wait;
+    loop {
+        if backend.is_stopping() {
+            return Err("daemon is stopping".to_string());
+        }
+        match open_backend_session(backend, export, daemon_readonly, device_readonly) {
+            Ok(opened) => return Ok(opened),
+            Err(err)
+                if matches!(err.errno, libc::EBUSY | libc::EAGAIN)
+                    && Instant::now() < open_deadline =>
+            {
+                if backend.is_stopping() {
+                    return Err("daemon is stopping".to_string());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(format!("open export '{export}': {}", err.message)),
+        }
+    }
+}
+
 fn recover_one(
     shared: &ServerShared,
     ctrl: &mut UblkControl,
     binding: &UblkBinding,
     allow_wait: bool,
 ) -> std::result::Result<RecoverStep, String> {
+    if shared.backend.is_stopping() {
+        return Err("daemon is stopping".to_string());
+    }
     let dev_id = binding.dev_id;
 
     // Verify `sysfs_ino` before touching the kernel device so a reused `dev_id`
@@ -1334,26 +1401,19 @@ fn recover_one(
         ));
     }
 
-    let open_deadline = Instant::now() + RECOVERY_OPEN_WAIT;
-    let (session, effective_ro) = loop {
-        match open_backend_session(
-            shared.backend.as_ref(),
-            &binding.export,
-            shared.readonly,
-            binding.readonly,
-        ) {
-            Ok(opened) => break opened,
-            Err(err)
-                if matches!(err.errno, libc::EBUSY | libc::EAGAIN)
-                    && Instant::now() < open_deadline =>
-            {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(err) => return Err(format!("open export '{}': {}", binding.export, err.message)),
-        }
-    };
+    let (session, effective_ro) = open_backend_session_with_retry(
+        shared.backend.as_ref(),
+        &binding.export,
+        shared.readonly,
+        binding.readonly,
+        RECOVERY_OPEN_WAIT,
+    )?;
 
     let info = session.info();
+
+    if shared.backend.is_stopping() {
+        return Err("daemon is stopping".to_string());
+    }
 
     // Linux 6.6 `ublk_quiesce_dev` transitions `state = QUIESCED` before
     // `ublk_ch_release` finishes clearing `UB_STATE_OPEN` from async `io_uring`
@@ -2029,5 +2089,67 @@ mod tests {
             let _ = h.join();
         }
         shared.pool.shutdown();
+    }
+
+    #[test]
+    fn ublk_recovery_aborts_promptly_when_backend_is_stopping() {
+        use std::sync::{mpsc, Barrier};
+
+        struct BusyBackend {
+            stopping: AtomicBool,
+            entered: Arc<Barrier>,
+            signaled: AtomicBool,
+        }
+
+        impl Backend for BusyBackend {
+            fn name(&self) -> &'static str {
+                "busy"
+            }
+            fn list_exports(&self) -> Result<Vec<String>> {
+                Ok(vec!["vol0".to_string()])
+            }
+            fn open(&self, _export_name: &str, _force_readonly: bool) -> Result<Arc<dyn Session>> {
+                if !self.signaled.swap(true, Ordering::AcqRel) {
+                    self.entered.wait();
+                }
+                Err(Error::new(libc::EBUSY, "locked by exiting daemon"))
+            }
+            fn begin_shutdown(&self) {
+                self.stopping.store(true, Ordering::Release);
+            }
+            fn is_stopping(&self) -> bool {
+                self.stopping.load(Ordering::Acquire)
+            }
+            fn shutdown(&self) {}
+        }
+
+        let entered = Arc::new(Barrier::new(2));
+        let busy_backend = Arc::new(BusyBackend {
+            stopping: AtomicBool::new(false),
+            entered: Arc::clone(&entered),
+            signaled: AtomicBool::new(false),
+        });
+        let worker_backend = Arc::clone(&busy_backend);
+        let (res_tx, res_rx) = mpsc::sync_channel(1);
+        let retry_thread = thread::spawn(move || {
+            let res = open_backend_session_with_retry(
+                worker_backend.as_ref(),
+                "vol0",
+                false,
+                false,
+                Duration::from_secs(30),
+            );
+            let _ = res_tx.send(res.err());
+        });
+
+        entered.wait();
+        busy_backend.begin_shutdown();
+
+        let err = res_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("open_backend_session_with_retry must abort promptly on backend stop")
+            .expect("expected stop error");
+        assert_eq!(err, "daemon is stopping");
+        retry_thread.join().unwrap();
     }
 }

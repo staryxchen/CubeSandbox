@@ -144,6 +144,10 @@ pub trait Backend: Send + Sync + 'static {
     /// worker pools are joined. Backends with blocking retry loops use this to
     /// wake and abort in-flight waits so `pool.shutdown()` cannot deadlock.
     fn begin_shutdown(&self) {}
+    /// Return whether `begin_shutdown` has been called on this backend.
+    fn is_stopping(&self) -> bool {
+        false
+    }
     fn shutdown(&self);
 }
 
