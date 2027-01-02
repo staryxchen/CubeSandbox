@@ -33,6 +33,7 @@ test-lua:
 		luajit tests/port_scheme_test.lua && \
 		luajit tests/port_scheme_extra_test.lua && \
 		luajit tests/metrics_test.lua && \
+		luajit tests/policy_cache_test.lua && \
 		luajit tests/bpf_session_test.lua && \
 		luajit tests/bpf_seccomp_filter_test.lua && \
 		luajit tests/l3_fallback_test.lua && \
